@@ -23,6 +23,7 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import com.authrec.CameraActivity
+import com.authrec.ExposureSlider
 import com.authrec.camera.AeMode
 import com.authrec.camera.AfMode
 import com.authrec.color.LogProfile
@@ -30,6 +31,9 @@ import com.authrec.gl.GlassRect
 import com.authrec.record.VideoCodec
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+/** The settings sheet's side padding (dp). */
+private const val SHEET_PAD_DP = 18
 
 /**
  * The Glass layout. Controls live in the black margins beside the 4:3 image where they can:
@@ -578,7 +582,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         place(settingsChip, WRAP_CONTENT, WRAP_CONTENT, bottom or start, left = a.dp(20), bottom = a.dp(16))
 
         // Right margin: the EV slider against the image, then the lens column / record / flip.
-        place(a.exposureSlider, sliderW, (screenH * 0.66f).toInt(), Gravity.CENTER_VERTICAL or end, right = rightColumnW)
+        place(a.exposureSlider, sliderW + ExposureSlider.LABEL_ROOM, (screenH * 0.66f).toInt(), Gravity.CENTER_VERTICAL or end, right = rightColumnW)
         place(recordButton, recSize, recSize, top or end, right = (rightColumnW - recSize) / 2, top = recTop)
         place(lensColumn, rightColumnW, WRAP_CONTENT, top or end, top = lensTop)
         val roundRight = (rightColumnW - a.dp(46)) / 2
@@ -603,11 +607,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         val shift = (adjustLeft - adjustRight) / 2
         place(adjustPanel, WRAP_CONTENT, WRAP_CONTENT, bottom or centreH, left = maxOf(shift, 0), right = maxOf(-shift, 0), bottom = aboveBar)
         place(settingsSheet, minOf(a.dp(560), imageW - a.dp(24)), MATCH_PARENT, centreH, top = a.dp(12), bottom = a.dp(12))
-        settingsLines.forEach { line ->
-            line.orientation = LinearLayout.HORIZONTAL
-            line.gravity = Gravity.CENTER_VERTICAL
-            (line.getChildAt(1).layoutParams as? LinearLayout.LayoutParams)?.topMargin = 0
-        }
+        fitSettingsLines(minOf(a.dp(560), imageW - a.dp(24)))
         // Over the image's left side, beside the column with the Look chip (which stays lit).
         place(lookSheet, minOf(a.dp(320), imageW - a.dp(24)), MATCH_PARENT, start, left = side + a.dp(8), top = a.dp(12), bottom = a.dp(12))
     }
@@ -662,7 +662,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         place(torchButton, a.dp(40), a.dp(40), top or start, left = smallLeft, top = recCentre - a.dp(20))
 
         val sliderH = (imageW * 0.6f).toInt()
-        place(a.exposureSlider, sliderW, sliderH, top or end, top = imgTop + (imageW - sliderH) / 2 - a.dp(30))
+        place(a.exposureSlider, sliderW + ExposureSlider.LABEL_ROOM, sliderH, top or end, top = imgTop + (imageW - sliderH) / 2 - a.dp(30))
         // Tighter chips, so the whole bar fits the width (FPS and RESET were scrolled out of sight).
         tightenProBar(true)
         place(proBarScroll, WRAP_CONTENT, WRAP_CONTENT, bottom or centreH, left = a.dp(4), right = a.dp(4), bottom = below + a.dp(10))
@@ -677,11 +677,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         place(adjustPanel, WRAP_CONTENT, WRAP_CONTENT, bottom or centreH, bottom = aboveBar)
         // Both sheets over the image only: across the bands they covered the controls there.
         place(settingsSheet, w - a.dp(24), imageW, top or centreH, top = imgTop)
-        settingsLines.forEach { line ->
-            line.orientation = LinearLayout.VERTICAL
-            line.gravity = Gravity.START
-            (line.getChildAt(1).layoutParams as? LinearLayout.LayoutParams)?.topMargin = a.dp(4)
-        }
+        fitSettingsLines(w - a.dp(24))
         place(lookSheet, w - a.dp(24), imageW, top or centreH, top = imgTop)
     }
 
@@ -855,14 +851,34 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         update()
     }
 
+    /**
+     * Each settings row on one line where its options fit beside its name in a sheet [sheetW]
+     * wide, else the options under the name: upright, every row used to take two lines whatever
+     * its width, and the sheet ran to twice the screen (owner, 2026-12-19: "a bit large").
+     */
+    private fun fitSettingsLines(sheetW: Int) {
+        val room = sheetW - 2 * a.dp(SHEET_PAD_DP)
+        val unspecified = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        settingsLines.forEach { line ->
+            val name = line.getChildAt(0)
+            val options = line.getChildAt(1)
+            name.measure(unspecified, unspecified)
+            options.measure(unspecified, unspecified)
+            val beside = name.measuredWidth + options.measuredWidth <= room
+            line.orientation = if (beside) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            line.gravity = if (beside) Gravity.CENTER_VERTICAL else Gravity.START
+            (options.layoutParams as? LinearLayout.LayoutParams)?.topMargin = if (beside) 0 else a.dp(3)
+        }
+    }
+
     private fun buildSettings(): View {
         val content = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
         fun row(label: String, pro: Boolean, control: View): View {
             val r = LinearLayout(a).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, a.dp(5), 0, a.dp(5))
-                addView(kit.label(label, 13f).apply { minWidth = a.dp(110) })
+                setPadding(0, a.dp(3), 0, a.dp(3))
+                addView(kit.label(label, 13f).apply { minWidth = a.dp(96) })
                 addView(control)
             }
             settingsLines += r
@@ -970,7 +986,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         return LinearLayout(a).apply {
             orientation = LinearLayout.VERTICAL
             background = GlassDrawable(a.dp(24).toFloat(), solid = true).apply { baseColor = 0x99101418.toInt() }
-            setPadding(a.dp(20), a.dp(14), a.dp(20), a.dp(8))
+            setPadding(a.dp(SHEET_PAD_DP), a.dp(10), a.dp(SHEET_PAD_DP), a.dp(6))
             visibility = View.GONE
             addView(header)
             addView(rows, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))

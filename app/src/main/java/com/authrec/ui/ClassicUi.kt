@@ -156,7 +156,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
             setMargins(0, 0, 0, 170)
         })
         // Beside the right-hand buttons, in the black margin next to the 4:3 image.
-        addView(a.exposureSlider, FrameLayout.LayoutParams(170, (a.resources.displayMetrics.heightPixels * 0.62f).toInt(),
+        addView(a.exposureSlider, FrameLayout.LayoutParams(170 + com.authrec.ExposureSlider.LABEL_ROOM, (a.resources.displayMetrics.heightPixels * 0.62f).toInt(),
             Gravity.CENTER_VERTICAL or Gravity.END))
         addView(a.priorityPanel, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
             setMargins(0, 0, 0, 170)

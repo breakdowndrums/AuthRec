@@ -51,6 +51,30 @@ class ExposureSlider(context: Context, private val glass: Boolean = false, priva
     }
     private val title = Paint(label).apply { textSize = 28f; textAlign = Paint.Align.CENTER }
 
+    /**
+     * 0..1: how far the value's number has grown and moved left, away from the thumb, while the
+     * slider is dragged (owner, 2026-12-19: "so a person can actually see how much they are
+     * changing it"). It eases back shortly after the finger lifts.
+     */
+    private var grow = 0f
+    private var growAnimator: android.animation.ValueAnimator? = null
+
+    private fun growTo(target: Float, delayMs: Long, durationMs: Long) {
+        growAnimator?.cancel()
+        growAnimator = android.animation.ValueAnimator.ofFloat(grow, target).apply {
+            startDelay = delayMs
+            duration = durationMs
+            addUpdateListener { grow = it.animatedValue as Float; invalidate() }
+            start()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        growAnimator?.cancel()
+        grow = 0f
+        super.onDetachedFromWindow()
+    }
+
     private val pad = 56f
     /** Glass has its "EV" inside the capsule: the track starts under it (at +8 the knob covered it). */
     private val topPad = if (glass) 84f else pad
@@ -94,7 +118,8 @@ class ExposureSlider(context: Context, private val glass: Boolean = false, priva
         c.drawCircle(x, y, 20f, knob)
         if (glass) c.drawCircle(x, y, 20f, knobRing)
         label.color = if (warn) AMBER else Color.WHITE
-        c.drawText("%+.1f".format(value), x - 34f, y + 12f, label)
+        label.textSize = 36f + 30f * grow
+        c.drawText("%+.1f".format(value), x - 34f - 44f * grow, y + 12f + 10f * grow, label)
     }
 
     private var downY = 0f
@@ -105,6 +130,8 @@ class ExposureSlider(context: Context, private val glass: Boolean = false, priva
     override fun onTouchEvent(e: MotionEvent): Boolean {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                // The room kept for the grown number isn't the slider's to touch.
+                if (e.x < LABEL_ROOM - 40f) return false
                 downY = e.y
                 downValue = value
                 moved = false
@@ -112,13 +139,15 @@ class ExposureSlider(context: Context, private val glass: Boolean = false, priva
             }
             MotionEvent.ACTION_MOVE -> {
                 if (!moved && abs(e.y - downY) < 12f) return true
+                if (!moved) growTo(1f, 0, 120)
                 moved = true
                 val perPx = 2 * range / (height - pad - topPad)
                 val v = ((downValue + (downY - e.y) * perPx) * 10).roundToInt() / 10f
                 set(v.coerceIn(-range, range))
             }
-            MotionEvent.ACTION_UP -> {
-                if (!moved) {
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (moved) growTo(0f, 500, 250)
+                if (!moved && e.actionMasked == MotionEvent.ACTION_UP) {
                     if (e.eventTime - lastTapMs < 350) {
                         set(0f)
                         lastTapMs = 0
@@ -142,5 +171,7 @@ class ExposureSlider(context: Context, private val glass: Boolean = false, priva
 
     companion object {
         const val AMBER = 0xFFFFB300.toInt()
+        /** Width (px) the layouts add on the slider's left for the number as it grows while dragged. */
+        const val LABEL_ROOM = 130
     }
 }

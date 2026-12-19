@@ -366,7 +366,7 @@ internal class UiKit(val context: Context, val glass: Boolean) {
         }
         val buttons = options.mapIndexed { i, o ->
             button(o) { onPick(i) }.apply {
-                if (glass) setPadding(context.dp(12), context.dp(7), context.dp(12), context.dp(7))
+                if (glass) setPadding(context.dp(11), context.dp(6), context.dp(11), context.dp(6))
                 textSize = if (glass) 12f else 11f
             }.also { row.addView(it, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = context.dp(6) }) }
         }
