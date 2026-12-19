@@ -160,7 +160,7 @@ def render_batch(lin, P):
 # ---------- features ----------
 
 def features(srgb):
-    """sRGB [B, H, W, 3] → [B, 269] colour statistics (no gradient needed)."""
+    """sRGB [B, H, W, 3] → [B, 272] colour statistics (no gradient needed)."""
     B = srgb.shape[0]
     lab = colour.lab(srgb).reshape(B, -1, 3)
     L, a, b = lab.unbind(-1)

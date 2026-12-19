@@ -59,5 +59,13 @@
             android:taskAffinity="com.authrec.bench"
             android:label="AuthRec Bench"
             android:screenOrientation="portrait" />
+        <!-- Prototype: a look from words or a picture (lookgen/). Opened over adb only:
+             adb shell am start -n com.authrec/.lookgen.LookGenActivity -->
+        <activity
+            android:name=".lookgen.LookGenActivity"
+            android:exported="true"
+            android:taskAffinity="com.authrec.lookgen"
+            android:label="AuthRec Look from words"
+            android:windowSoftInputMode="adjustResize" />
     </application>
 </manifest>
