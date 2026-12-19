@@ -79,12 +79,25 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     private val leftW = side.coerceAtLeast(a.dp(150))
     // The Adjust panel sits between the left column's chips and the EV slider: centred on the
     // screen at its old size it reached over both (the look chip, the slider's "+0.0": QA, 2026-11-13).
-    private val adjustLeft = a.dp(20) + leftW - a.dp(44) + a.dp(8)
-    private val adjustRight = rightColumnW + sliderW + a.dp(6)
+    private val adjustGapLeft = a.dp(20) + leftW - a.dp(44) + a.dp(8)
+    private val adjustGapRight = rightColumnW + sliderW + a.dp(6)
+    /**
+     * It is centred on the screen, so on the image: as much room either side as the tighter side
+     * leaves (the slider's). In the middle of the gap instead it sat 11 dp left of the image's
+     * middle and 16 dp out over the left margin (owner, X14, 2026-12-19: "isn't centred on the x
+     * axis"). Only a screen where even its smallest size wouldn't fit that way keeps the gap's middle.
+     */
+    private val adjustCentred = screenW - 2 * maxOf(adjustGapLeft, adjustGapRight) >= a.dp(150 + 280 + 46)
+    private val adjustLeft = if (adjustCentred) maxOf(adjustGapLeft, adjustGapRight) else adjustGapLeft
+    private val adjustRight = if (adjustCentred) maxOf(adjustGapLeft, adjustGapRight) else adjustGapRight
     /** Room inside it: less its padding (16 dp a side) and the gap between curve and sliders (14 dp). */
     private val adjustInner = screenW - adjustLeft - adjustRight - a.dp(46)
     private val adjustCurveW = (adjustInner * 0.38f).toInt().coerceIn(a.dp(150), a.dp(210))
     private val adjustSlidersW = (adjustInner - adjustCurveW).coerceIn(a.dp(280), a.dp(336))
+    // Upright the screen's width is the limit, not the slider: the widths the whole gap gave, as before.
+    private val adjustGapInner = screenW - adjustGapLeft - adjustGapRight - a.dp(46)
+    private val adjustUprightCurveW = (adjustGapInner * 0.38f).toInt().coerceIn(a.dp(150), a.dp(210))
+    private val adjustUprightSlidersW = (adjustGapInner - adjustUprightCurveW).coerceIn(a.dp(280), a.dp(336))
     /** Width of a slider's label: the longest, "LUT strength 100%", is 105 dp. */
     private val sliderLabelW = a.dp(112)
     private val recSize = a.dp(78)
@@ -660,8 +673,10 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         place(a.focusBar, (imageW * 0.7f).toInt(), WRAP_CONTENT, bottom or centreH, bottom = aboveBar)
         place(a.priorityPanel, WRAP_CONTENT, WRAP_CONTENT, bottom or centreH, bottom = aboveBar + a.dp(130))
         adjustPanel.orientation = LinearLayout.HORIZONTAL
+        sizeAdjust(adjustCurveW, adjustSlidersW)
         curveBox.layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = a.dp(14) }
-        // In the middle of its room (a centred view moves by its left margin less its right).
+        // In the middle of its room, which is the screen's middle wherever it fits (a centred view
+        // moves by its left margin less its right).
         val shift = (adjustLeft - adjustRight) / 2
         place(adjustPanel, WRAP_CONTENT, WRAP_CONTENT, bottom or centreH, left = maxOf(shift, 0), right = maxOf(-shift, 0), bottom = aboveBar)
         // Tabbed, it's as tall as the open tab's rows (from the top, so the tabs stay put).
@@ -732,6 +747,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         place(a.priorityPanel, WRAP_CONTENT, WRAP_CONTENT, bottom or centreH, bottom = aboveBar + a.dp(130))
         // The curve over the sliders: side by side it's wider than the phone.
         adjustPanel.orientation = LinearLayout.VERTICAL
+        sizeAdjust(adjustUprightCurveW, adjustUprightSlidersW)
         curveBox.layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { bottomMargin = a.dp(10) }
         place(adjustPanel, WRAP_CONTENT, WRAP_CONTENT, bottom or centreH, bottom = aboveBar)
         // Both sheets over the image only: across the bands they covered the controls there.
@@ -884,6 +900,16 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     private fun ValueDial.sized(): View = this.apply { layoutParams = LinearLayout.LayoutParams(dialWidth, a.dp(64)); dialViews += this }
 
     private fun View.fullWidth(): View = this.apply { layoutParams = LinearLayout.LayoutParams(dialWidth, WRAP_CONTENT); dialViews += this }
+
+    /** The Adjust panel's curve and sliders at these widths (they differ between the poses). */
+    private fun sizeAdjust(curveW: Int, slidersW: Int) {
+        curve.layoutParams = (curve.layoutParams as LinearLayout.LayoutParams).apply { width = curveW }
+        for (bar in listOf(strengthBar, saturationBar, vibranceBar, adjWarmthBar, adjTintBar, textureBar, clarityBar, dehazeBar)) {
+            bar.layoutParams = (bar.layoutParams as LinearLayout.LayoutParams).apply { width = slidersW - sliderLabelW }
+        }
+        val sliders = adjustPanel.getChildAt(1)
+        sliders.layoutParams = (sliders.layoutParams as LinearLayout.LayoutParams).apply { width = slidersW }
+    }
 
     private fun sliderRow(label: TextView, bar: SeekBar, width: Int = a.dp(232), onChange: (Int) -> Unit) = LinearLayout(a).apply {
         orientation = LinearLayout.HORIZONTAL
