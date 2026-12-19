@@ -75,6 +75,14 @@ class ModelStore(private val context: Context) {
         }
     }
 
+    /**
+     * DownloadManager only takes requests from apps with the INTERNET permission, which AuthRec
+     * doesn't have (a camera that never goes online). Without it the browser fetches the file and
+     * the user imports it.
+     */
+    val canDownload get() = context.checkSelfPermission(android.Manifest.permission.INTERNET) ==
+        android.content.pm.PackageManager.PERMISSION_GRANTED
+
     fun download(wifiOnly: Boolean) {
         part.delete()
         val req = DownloadManager.Request(Uri.parse(info.url))

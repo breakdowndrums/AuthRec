@@ -17,6 +17,9 @@ sharable as a preset. Design, comparison and results: **DESIGN.md**.
 | `clip_guide.py` | text → look by CLIP guidance (directional loss), optionally from the LLM's answer |
 | `eval_image.py`, `eval_text.py` | the evaluations; results in `results/` |
 | `sheet.py` | contact sheets |
+| `export_android.py` | writes the phone prototype's assets: Gemma 4 prompt + grammar (`prompt.json`) and the picture model's weights (`ref_model.bin`) |
+| `check_ref.py` + `RefCheck.java` | compare the app's `RefModel.kt` with torch (looks agree to 0.0003) |
+| `score_cli.py` | scores `cpp/lookgen/lookgen_cli` (the phone's text → look code, built for the Mac or run over adb) with the desk checks |
 
 ## Setup (outside the repo: `~/Desktop/Android-Projects/AuthRec-ml/`)
 

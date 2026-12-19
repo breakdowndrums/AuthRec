@@ -117,7 +117,7 @@ The owner's three pictures (`owner.jpg`):
   Hence the slider in the recommendation.
 - The noise-only picture can't be expressed (no grain).
 
-## 3. Recommendation for stage 3 (not started: waiting for the owner)
+## 3. Recommendation for stage 3 (written before it; what was built is in section 4)
 
 1. **Picture → look first.** It's cheap, needs no download and is pure Kotlin. In the look
    editor, add "From a picture…":
@@ -197,6 +197,72 @@ The owner's three pictures (`owner.jpg`):
   - **The 6900XT box** (owner's LAN; available only from the next day): llama.cpp with the
     Vulkan backend (no ROCm needed). 16 GB VRAM, less than the Mac's 24 GB, but faster at
     inference: suits data generation with models up to ~14B Q4, not the 27B.
+
+## 4. Stage 3: the prototype on the phone (owner's go-ahead 2026-12-19, "go ahead with the phone prototype using E2B")
+
+**How to open it:** `adb shell am start -n com.authrec/.lookgen.LookGenActivity` (no launcher
+entry; app code in `app/src/main/java/com/authrec/lookgen/`, native in `app/src/main/cpp/lookgen/`).
+It makes a look from words or from a picture and opens it in the Look Editor on the last frame the
+camera gave the editor; save it there. The dials and grain the model proposes are listed on the
+screen (the editor has no dials).
+
+**Runtime: llama.cpp 1.2.0 (MIT), CPU only, vendored as source** like the codecs
+(`cpp/third_party/llama.cpp`: include, src, ggml with the CPU backend; Armv8.2 + dot products).
+- *Not LiteRT-LM:* no Arm64 command-line tool to time it without building it into the app; its
+  AAR plus dependencies is ~23 MB of prebuilt libraries plus gson, kotlin-reflect and coroutines
+  (the app has no Maven dependencies); its GPU accelerator is a binary (needs a GPL check); and I
+  found no grammar-constrained output in it. Its model card's numbers are faster on GPU (52
+  tokens/s decoding on a newer chip): worth a timed try later if speed matters more than these.
+- *Prompt:* rendered on the Mac with Gemma 4's own chat template (`export_android.py` →
+  `assets/lookgen/prompt.json`; llama.cpp's built-in chat formats don't know Gemma 4). The fixed
+  part (system prompt + examples, 1,427 tokens) is evaluated once at load and kept in the cache
+  (`swa_full`: Gemma 4's sliding-window layers must keep it too); each look adds the words.
+- *Grammar:* hand-written GBNF in `json.dumps` layout (same keys and ranges as the desk schema);
+  the answer always parses, values are clamped into the editor's ranges.
+- *Model file:* `ggml-org/gemma-4-E2B-it-GGUF`, `gemma-4-E2B-it-Q4_0.gguf`, 2.84 GB, Apache-2.0,
+  **not gated** (no Hugging Face login), SHA-256 `8e30dff3…6a52` (from the HF API, checked).
+
+**Getting the model:** AuthRec has no INTERNET permission, and Android's DownloadManager refuses
+requests from apps without it (found on the phone: crash, fixed). So without it, "Download…"
+opens the Hugging Face link in the browser (its own progress, resume, notification), and "Import a
+file…" picks the GGUF from Downloads, copies it into the app's files folder and checks its
+SHA-256. The DownloadManager path (Wi-Fi only or any network, with resume and notification) is in
+the code and used automatically if the owner adds the permission: **an owner decision** (one tap
+instead of two, but a camera app with network access). Delete removes it.
+
+**Picture → look:** the learned network from section 2 as plain Kotlin (`RefModel.kt`, 1.7 MB of
+weights). `check_ref.py` compares it with torch: looks agree to 0.0003 (Lab in float32 like torch:
+in double, greys on a histogram bin edge fell in the neighbouring bin).
+
+**Numbers:**
+
+| | Mac M4 Pro, CPU | X14 over adb | X14 in the app |
+|---|---|---|---|
+| Model load | 0.6–1.6 s | 2.4–4.1 s | 1.8 s |
+| Fixed prompt, once | 1.4 s | 11.5–12.3 s | 9.9 s |
+| A look (130–200 tokens) | 3.8–5.7 s | 21–32 s | 14–22 s (~9 tokens/s) |
+| First look, from tap to editor | | | 27 s |
+| Picture → look | | | 0.1 s |
+
+- The answers on the phone are the same JSON as on the Mac (same seed).
+- **Checks, the phone's exact setup on the Mac (`score_cli.py`):** 84 % over three seeds (85.0,
+  82.5, 83.8; LM Studio's Q4_K_M with its own schema handling: 89 %). Sepia now comes out right
+  (mono plus warm toning).
+- **Forced keys (optional, off):** feeding the keys the grammar forces in one batch makes a look
+  ~1.5× faster on the Mac but passes ~4 points fewer checks over three seeds (79.4 %); the
+  batched path computes slightly different numbers. Forcing the space after the colon was worse:
+  the model writes it merged with the value (" -", " false"), and a lone space token pushed it away
+  from negative numbers and the mixer.
+- A build for newer cores (Armv8.6 i8mm) is no faster at writing the answer (memory-bound).
+- **APK:** +7.2 MB (5.6 MB library stored uncompressed, 1.6 MB picture model).
+- **Tested on the phone (2026-12-19, 12:13–12:19, 27–30 °C):** download sheet → browser path;
+  import from Downloads with checksum (copy + check < 8 s); describe twice (model stays loaded);
+  picture → editor; delete. Not tested: an actual browser download of 2.84 GB.
+
+**Next, if wanted:** speed (a look in 15–20 s is usable but slow): the forced keys (−4 points), a
+shorter answer format, llama.cpp's OpenCL backend for Adreno, or the teacher → student model
+(no long prompt, a 0.8–2B student). Then a real entry point (a "Describe a look" button in the
+Look menu or the editor) and the INTERNET decision.
 
 ## Caveats
 

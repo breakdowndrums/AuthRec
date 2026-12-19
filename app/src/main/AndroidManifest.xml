@@ -66,6 +66,8 @@
             android:exported="true"
             android:taskAffinity="com.authrec.lookgen"
             android:label="AuthRec Look from words"
+            android:screenOrientation="landscape"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:windowSoftInputMode="adjustResize" />
     </application>
 </manifest>

@@ -167,15 +167,23 @@ class LookGenActivity : Activity() {
 
     private fun askDownload() {
         val i = store.info
-        AlertDialog.Builder(this)
-            .setTitle("Download the look model?")
-            .setMessage("${i.name}, ${ModelStore.gb(i.size)}, from Hugging Face (${i.repo}). " +
-                "Licence ${i.licence}. Made by Google; it runs on this phone only, nothing you type leaves it.\n\n" +
-                "Wi-Fi recommended. The download continues in the background, with a notification.")
-            .setPositiveButton("On Wi-Fi") { _, _ -> store.download(wifiOnly = true); main.post(poll) }
-            .setNeutralButton("Now, any network") { _, _ -> store.download(wifiOnly = false); main.post(poll) }
-            .setNegativeButton("Cancel", null)
-            .show()
+        val about = "${i.name}, ${ModelStore.gb(i.size)}, from Hugging Face (${i.repo}). Licence ${i.licence}. " +
+            "Made by Google; it runs on this phone only, nothing you type leaves it.\n\n"
+        val b = AlertDialog.Builder(this).setTitle("Download the look model?").setNegativeButton("Cancel", null)
+        if (store.canDownload) {
+            b.setMessage(about + "Wi-Fi recommended. The download continues in the background, with a notification.")
+                .setPositiveButton("On Wi-Fi") { _, _ -> store.download(wifiOnly = true); main.post(poll) }
+                .setNeutralButton("Now, any network") { _, _ -> store.download(wifiOnly = false); main.post(poll) }
+        } else {
+            b.setMessage(about + "AuthRec doesn't go online itself: your browser downloads the file (Wi-Fi " +
+                "recommended). When it's done, come back, tap \"Import a file…\" and pick ${i.file} from " +
+                "Downloads. AuthRec checks it and keeps its own copy; you can then delete the one in Downloads.")
+                .setPositiveButton("Open in the browser") { _, _ ->
+                    runCatching { startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(i.url))) }
+                        .onFailure { result.text = "No browser to open ${i.url}" }
+                }
+        }
+        b.show()
     }
 
     private fun askDelete() {
@@ -249,6 +257,7 @@ class LookGenActivity : Activity() {
                 }
                 main.post {
                     r.onSuccess { (p, ms) ->
+                        android.util.Log.i("lookgen", "picture: %.0f ms %s".format(ms, summary(p)))
                         result.text = "From the picture (%.0f ms): %s".format(ms, summary(p))
                         openEditor("From a picture", p)
                     }.onFailure { result.text = "Couldn't read the picture: ${it.message}" }
@@ -273,6 +282,7 @@ class LookGenActivity : Activity() {
                 busy = false
                 showModel()
                 r.onSuccess {
+                    android.util.Log.i("lookgen", "\"$text\": ${it.stats} ${it.json}")
                     result.text = "“$text”\n${summary(it.params)}\nDials: Texture ${it.texture}, Clarity ${it.clarity}, " +
                         "Dehaze ${it.dehaze}, grain ${it.grain} (no grain dial yet)\n\n${it.stats}\n\n${it.json}"
                     openEditor(text.take(40), it.params)
