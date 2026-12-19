@@ -28,6 +28,7 @@ internal object About {
             "• x264, the H.264 encoder by the VideoLAN project and contributors (videolan.org), GPL-2.0 or later\n" +
             "• SVT-AV1 4.2.0, the AV1 encoder © Alliance for Open Media and contributors, BSD-3-Clause-Clear " +
             "with the Alliance for Open Media Patent License 1.0\n" +
+            "The look-from-words prototype uses llama.cpp 1.2.0 © the ggml authors (github.com/ggml-org/llama.cpp), MIT\n" +
             "Their source is included in AuthRec's."
         if (kit != null && kit.glass) {
             GlassDialog.message(activity, kit, title, text, listOf(

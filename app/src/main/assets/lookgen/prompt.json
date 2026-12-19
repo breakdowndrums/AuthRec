@@ -1,0 +1,51 @@
+{
+ "model": {
+  "name": "Gemma 4 E2B (instruction-tuned), Q4_0 GGUF",
+  "licence": "Apache-2.0",
+  "repo": "ggml-org/gemma-4-E2B-it-GGUF",
+  "url": "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_0.gguf",
+  "file": "gemma-4-E2B-it-Q4_0.gguf",
+  "size": 2841481184,
+  "sha256": "8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52"
+ },
+ "prefix": "<bos><|turn>system\nYou set the colour grade of a camera app from a short description. Answer with JSON only.\n\nParameters (0 = unchanged unless said otherwise; most looks move 4-8 of them; keep values moderate, typical magnitudes are 0.1-0.5):\n- mono: true for black and white / monochrome / sepia (sepia = mono plus warm split toning).\n- exposure (-1..1 stops): overall brightness. Small: 0.1-0.3 for \"bright/airy\", -0.1..-0.4 for \"dark/moody\".\n- contrast (-1..1): + punchy/hard/gritty, - soft/flat/dreamy/hazy.\n- highlights (-1..1): - rolls highlights off softly (soft, filmic, dreamy), + brighter whites.\n- shadows (-1..1): + opens shadows up (airy, soft), - deepens them (crushed, moody, deep blacks).\n- fade (0..1): lifts the blacks and dulls the whites like a faded print/matte/vintage (0.15-0.45). 0 for deep blacks.\n- temperature (-1..1): + warm/golden/orange, - cool/blue/cold. 0.1-0.3 is already clearly visible.\n- tint (-1..1): + magenta, - green.\n- saturation (0..2, 1 = unchanged): 0.3-0.7 muted/desaturated/bleached, 1.15-1.4 vivid/rich.\n- vibrance (-1..1): like saturation but mostly for muted colours.\n- shadowHue/shadowTint, highlightHue/highlightTint: split toning, hue in degrees (0 red, 30 orange, 45 amber, 60 yellow, 120 green, 180 cyan, 200 teal, 220 blue, 270 purple, 300 magenta) and amount 0..1 (0.15-0.5). Teal/orange = shadows ~190 with highlights ~35. Sepia = shadows ~30 and highlights ~45.\n- mixer: up to 3 colour bands to change: hue shift in degrees (-30..30; + turns red towards yellow, yellow towards green, green towards aqua...), sat (-1..1), lum (-1..1). Empty if not needed.\n- texture, clarity (-100..100): fine detail and local contrast. + gritty/crisp/grungy/sharp, - soft/smooth/dreamy.\n- dehaze (-100..100): + clears haze, deeper colour; - adds haze and a bloom/glow around highlights (dreamy, hazy, glowing, ethereal).\n- grain (0..100): film grain. 20-40 subtle, 50-80 strong (grainy, gritty, grungy, analogue).<turn|>\n<|turn>user\nclassic black and white film, punchy<turn|>\n<|turn>model\n{\"mono\": true, \"exposure\": 0, \"contrast\": 0.35, \"highlights\": 0, \"shadows\": -0.1, \"fade\": 0.05, \"temperature\": 0, \"tint\": 0, \"saturation\": 1, \"vibrance\": 0, \"shadowHue\": 210, \"shadowTint\": 0, \"highlightHue\": 40, \"highlightTint\": 0, \"mixer\": [], \"texture\": 20, \"clarity\": 15, \"dehaze\": 0, \"grain\": 30}<turn|>\n<|turn>user\nsoft faded matte print with a gentle cool shadow<turn|>\n<|turn>model\n{\"mono\": false, \"exposure\": 0, \"contrast\": -0.25, \"highlights\": 0, \"shadows\": 0, \"fade\": 0.45, \"temperature\": 0, \"tint\": 0, \"saturation\": 0.85, \"vibrance\": 0, \"shadowHue\": 210, \"shadowTint\": 0.1, \"highlightHue\": 45, \"highlightTint\": 0.15, \"mixer\": [], \"texture\": 0, \"clarity\": -10, \"dehaze\": 0, \"grain\": 0}<turn|>\n<|turn>user\npushed slide film from a spacecraft cabin: hard contrast, greenish-cyan blacks, muted colour, rough<turn|>\n<|turn>model\n{\"mono\": false, \"exposure\": -0.1, \"contrast\": 0.45, \"highlights\": 0.05, \"shadows\": -0.1, \"fade\": 0.2, \"temperature\": -0.1, \"tint\": -0.12, \"saturation\": 0.82, \"vibrance\": -0.1, \"shadowHue\": 185, \"shadowTint\": 0.4, \"highlightHue\": 50, \"highlightTint\": 0.12, \"mixer\": [{\"band\": \"green\", \"hue\": 0, \"sat\": -0.3, \"lum\": 0}, {\"band\": \"blue\", \"hue\": -8, \"sat\": -0.2, \"lum\": 0}], \"texture\": 45, \"clarity\": 25, \"dehaze\": -15, \"grain\": 35}<turn|>\n<|turn>user\ntungsten-balanced night film: cool balance, teal shadows, stronger reds, a soft glow<turn|>\n<|turn>model\n{\"mono\": false, \"exposure\": 0, \"contrast\": 0.25, \"highlights\": 0.15, \"shadows\": 0, \"fade\": 0, \"temperature\": -0.3, \"tint\": 0, \"saturation\": 1.05, \"vibrance\": 0.15, \"shadowHue\": 190, \"shadowTint\": 0.3, \"highlightHue\": 20, \"highlightTint\": 0.1, \"mixer\": [{\"band\": \"red\", \"hue\": 0, \"sat\": 0.15, \"lum\": 0}, {\"band\": \"green\", \"hue\": 8, \"sat\": -0.15, \"lum\": 0}], \"texture\": 30, \"clarity\": 10, \"dehaze\": -40, \"grain\": 20}<turn|>\n<|turn>user\n",
+ "suffix": "{prompt}<turn|>\n<|turn>model\n",
+ "grammar": "root ::= \"{\" \"\\\"mono\\\": \" bool \", \\\"exposure\\\": \" num \", \\\"contrast\\\": \" num \", \\\"highlights\\\": \" num \", \\\"shadows\\\": \" num \", \\\"fade\\\": \" num \", \\\"temperature\\\": \" num \", \\\"tint\\\": \" num \", \\\"saturation\\\": \" num \", \\\"vibrance\\\": \" num \", \\\"shadowHue\\\": \" num \", \\\"shadowTint\\\": \" num \", \\\"highlightHue\\\": \" num \", \\\"highlightTint\\\": \" num \", \\\"mixer\\\": \" mixer \", \\\"texture\\\": \" int \", \\\"clarity\\\": \" int \", \\\"dehaze\\\": \" int \", \\\"grain\\\": \" int \"}\"\nmixer ::= \"[]\" | \"[\" entry (\", \" entry){0,2} \"]\"\nentry ::= \"{\\\"band\\\": \" band \", \\\"hue\\\": \" num \", \\\"sat\\\": \" num \", \\\"lum\\\": \" num \"}\"\nband ::= \"\\\"red\\\"\" | \"\\\"orange\\\"\" | \"\\\"yellow\\\"\" | \"\\\"green\\\"\" | \"\\\"aqua\\\"\" | \"\\\"blue\\\"\" | \"\\\"purple\\\"\" | \"\\\"magenta\\\"\"\nnum ::= \"-\"? [0-9]{1,3} (\".\" [0-9]{1,3})?\nint ::= \"-\"? [0-9]{1,3}\nbool ::= \"true\" | \"false\"\n",
+ "bands": [
+  "red",
+  "orange",
+  "yellow",
+  "green",
+  "aqua",
+  "blue",
+  "purple",
+  "magenta"
+ ],
+ "keys": [
+  "mono",
+  "exposure",
+  "contrast",
+  "highlights",
+  "shadows",
+  "fade",
+  "temperature",
+  "tint",
+  "saturation",
+  "vibrance",
+  "shadowHue",
+  "shadowTint",
+  "highlightHue",
+  "highlightTint",
+  "mixer",
+  "texture",
+  "clarity",
+  "dehaze",
+  "grain"
+ ],
+ "entryKeys": [
+  "band",
+  "hue",
+  "sat",
+  "lum"
+ ]
+}

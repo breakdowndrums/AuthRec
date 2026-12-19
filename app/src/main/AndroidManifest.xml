@@ -7,6 +7,10 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <!-- The recordings list: clips an earlier install made (this install's own need nothing). -->
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <!-- Only for fetching the look model on request (lookgen.ModelStore, through the system's
+         DownloadManager, which needs it): the owner's choice of one tap over browser + import
+         (2026-12-19). Nothing else in the app goes online. -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <uses-feature android:name="android.hardware.camera" android:required="true" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
@@ -76,5 +80,15 @@
             android:taskAffinity="com.authrec.bench"
             android:label="AuthRec Bench"
             android:screenOrientation="portrait" />
+        <!-- Prototype: a look from words or a picture (lookgen/). Opened over adb only:
+             adb shell am start -n com.authrec/.lookgen.LookGenActivity -->
+        <activity
+            android:name=".lookgen.LookGenActivity"
+            android:exported="true"
+            android:taskAffinity="com.authrec.lookgen"
+            android:label="AuthRec Look from words"
+            android:screenOrientation="landscape"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:windowSoftInputMode="adjustResize" />
     </application>
 </manifest>
