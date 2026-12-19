@@ -1056,15 +1056,69 @@ class Renderer(
             val pick = if (ready >= 0) ready else pending.lastIndex.takeIf { it >= 0 && readyToDevelop(pending.first(), PREVIEW_FRAME_NS, MAX_PENDING) }
             if (pick != null) {
                 repeat(pick) { pending.removeFirst().close() }
-                meta = processFrame(pending.removeFirst())
+                val shown = pending.removeFirst()
+                val ts = shown.timestamp
+                meta = processFrame(shown)
                 processed++
                 drawView(null)
+                notePacing(ts, pick)
             }
         }
         if (processed == 0) return
         // More are waiting: come back after whatever else was posted meanwhile.
         if (behind && frameQueued.compareAndSet(false, true)) post { renderFrames() }
         updateStats((SystemClock.elapsedRealtimeNanos() - t0) / 1e6 / processed, meta, processed)
+    }
+
+    /**
+     * The viewfinder's first ten seconds on a lens, for the event log: how many of the camera's
+     * frames it showed and how evenly (owner, 2026-12-19: the 2.6x "can seem choppy" for a while
+     * after switching to it, handheld; propped on a desk every lens paced alike, so the log has
+     * to catch it where it happens). Two spans, the first 3 s and the 7 s after: frames shown,
+     * camera frames passed over, the longest time between shown frames by the sensor's clock and
+     * between draws, and how many draws came a quarter frame sooner or later than the frames were taken.
+     */
+    private class Pacing {
+        var shown = 0
+        var skipped = 0
+        var longestCaptureMs = 0.0
+        var longestDrawMs = 0.0
+        var uneven = 0
+        override fun toString() = "$shown shown, $skipped passed over, longest gap %.0f ms (drawn %.0f ms), $uneven draws off pace"
+            .format(longestCaptureMs, longestDrawMs)
+    }
+
+    /** What the lens is called in the pacing line; set before the first frame. */
+    @Volatile var pacingLabel: String? = null
+    private val pacing = arrayOf(Pacing(), Pacing())
+    private var pacingFirstTs = 0L
+    private var pacingLastTs = 0L
+    private var pacingLastDrawNs = 0L
+    private var pacingLogged = false
+
+    private fun notePacing(timestamp: Long, skipped: Int) {
+        if (pacingLogged) return
+        val now = SystemClock.elapsedRealtimeNanos()
+        if (pacingFirstTs == 0L) pacingFirstTs = timestamp
+        val since = timestamp - pacingFirstTs
+        if (since >= PACING_SPAN_NS[1]) {
+            pacingLogged = true
+            EventLog.log("Viewfinder ${pacingLabel ?: "?"}: first 3 s ${pacing[0]}; next 7 s ${pacing[1]}")
+            return
+        }
+        val p = pacing[if (since < PACING_SPAN_NS[0]) 0 else 1]
+        p.shown++
+        p.skipped += skipped
+        if (pacingLastTs != 0L) {
+            val drawMs = (now - pacingLastDrawNs) / 1e6
+            val captureMs = (timestamp - pacingLastTs) / 1e6
+            p.longestCaptureMs = maxOf(p.longestCaptureMs, captureMs)
+            p.longestDrawMs = maxOf(p.longestDrawMs, drawMs)
+            // Off pace: drawn a quarter frame sooner or later than the frames were taken apart.
+            if (abs(drawMs - captureMs) > PREVIEW_FRAME_NS / 4e6) p.uneven++
+        }
+        pacingLastTs = timestamp
+        pacingLastDrawNs = now
     }
 
     /** Draws the preview of the frame just developed (if there's a screen to draw on). */
@@ -2783,6 +2837,8 @@ class Renderer(
         @Volatile var debugPhotoEdge = true
         /** For the preview's waiting rule (recordings use their own frame rate). */
         private const val PREVIEW_FRAME_NS = 33_333_333L
+        /** Where notePacing's two spans end, from the first frame shown. */
+        private val PACING_SPAN_NS = longArrayOf(3_000_000_000L, 10_000_000_000L)
         /** Time spent on recorded frames before the GL thread looks at its other work again. */
         private const val PASS_BUDGET_NS = 500_000_000L
         /** Frames the auto gain needs to settle on a new lens (~1.5 s at 30 fps). */

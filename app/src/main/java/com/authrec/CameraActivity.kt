@@ -2273,6 +2273,7 @@ class CameraActivity : Activity() {
         }
         if (recordingLimits?.tenBit == false) r.tenBitRecording = false
         rendererLens = lenses.getOrNull(lensIndex)?.key
+        r.pacingLabel = rendererLens
         r.seedAutoGain(rendererLens?.let { prefs.getFloat(autoGainKey(it), Float.NaN) } ?: Float.NaN)
         cam.reader.setOnImageAvailableListener({ r.onFrameAvailable() }, cameraHandler)
         cam.onResult = { r.onFrameAvailable() } // a frame waiting for its capture result
