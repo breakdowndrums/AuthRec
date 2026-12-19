@@ -7,6 +7,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.RectF
@@ -22,11 +23,12 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
+import com.authrec.gl.GlassBackdrop
 
 /**
  * The "Glass" look: clear glass capsules that bend the image behind them (GL, GlassBackdrop) with
- * a hairline rim, an accent for whatever is switched on (a pill that slides between choices), red
- * for recording.
+ * a fine rim that shines at its lit corner ([GlassSheen]) and catches the scene's colour (GL), an
+ * accent for whatever is switched on (a pill that slides between choices), red for recording.
  */
 internal object Glass {
     const val ACCENT = 0xFF4FD8FF.toInt()
@@ -46,12 +48,93 @@ internal fun Context.dp(v: Number): Int = (v.toFloat() * resources.displayMetric
 internal fun View.dp(v: Number): Int = context.dp(v)
 
 /**
+ * What makes a flat shape read as glass, shared by everything the views draw in the Glass look
+ * (capsules, panels, dialogs, the EV slider, the lit pills): a fine rim whose light runs round the
+ * shape instead of a uniform outline (brightest at the lit top-left corner, fading along the top
+ * and down the side, a second fainter light at the far corner; owner's reference panel,
+ * 2026-12-19), and for lit shapes a fill that is a touch lighter towards the light. The curve is
+ * [GlassBackdrop.sheen], which the GL glass under top-level controls draws too (plus the scene's
+ * colour, which only GL can see). One per shape: it keeps the gradients, placed on the shape's box.
+ */
+internal class GlassSheen {
+    private val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val body = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val matrix = Matrix()
+    private var rimShader: LinearGradient? = null
+    private var bodyShader: LinearGradient? = null
+    private var bodyColor = 0
+    private val density = android.content.res.Resources.getSystem().displayMetrics.density
+
+    /** The rim's width in px. */
+    val width get() = density * if (GlassBackdrop.rimStyle == 0) 1f else RIM_DP
+
+    private fun place(shader: Shader, r: RectF) {
+        // The gradients are made on a unit square, corner to corner: on the shape's box that is
+        // "how far from the lit corner" whatever its proportions.
+        matrix.setScale(r.width(), r.height())
+        matrix.postTranslate(r.left, r.top)
+        shader.setLocalMatrix(matrix)
+    }
+
+    /** The rim of the rounded rectangle [r] ([strength]: 1 = normal; dimmer disabled, brighter pressed). */
+    fun drawRim(c: Canvas, r: RectF, radius: Float, strength: Float = 1f) {
+        rim.strokeWidth = width
+        if (GlassBackdrop.rimStyle == 0) {
+            // The hairline of before: top to bottom, the same along each edge.
+            rim.shader = LinearGradient(0f, r.top, 0f, r.bottom, 0x66FFFFFF, 0x14FFFFFF, Shader.TileMode.CLAMP)
+            rim.alpha = (255 * strength.coerceAtMost(1f)).toInt()
+        } else {
+            val shader = rimShader ?: LinearGradient(0f, 0f, 1f, 1f, IntArray(STOPS) { i ->
+                // u: 1 at the lit corner, -1 at the far one. Full strength; the paint's alpha scales it.
+                val a = GlassBackdrop.sheen(1f - 2f * i / (STOPS - 1)) / GlassBackdrop.SHEEN_PEAK
+                Color.argb((255 * a).toInt(), Color.red(RIM_LIGHT), Color.green(RIM_LIGHT), Color.blue(RIM_LIGHT))
+            }, null, Shader.TileMode.CLAMP).also { rimShader = it }
+            place(shader, r)
+            rim.shader = shader
+            rim.alpha = (255 * (GlassBackdrop.SHEEN_PEAK * strength).coerceAtMost(1f)).toInt()
+        }
+        c.drawRoundRect(r, radius, radius, rim)
+    }
+
+    /** A lit shape's fill: [color], a touch lighter at the lit corner and deeper at the far one. */
+    fun drawLit(c: Canvas, r: RectF, radius: Float, color: Int, alpha: Int) {
+        if (GlassBackdrop.rimStyle < 2) {
+            body.shader = null
+            body.color = color
+        } else {
+            if (bodyShader == null || bodyColor != color) {
+                bodyColor = color
+                bodyShader = LinearGradient(0f, 0f, 1f, 1f, intArrayOf(blend(color, Color.WHITE, 0.13f), color, blend(color, Color.BLACK, 0.10f)),
+                    floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP)
+            }
+            place(bodyShader!!, r)
+            body.shader = bodyShader
+        }
+        body.alpha = alpha
+        c.drawRoundRect(r, radius, radius, body)
+    }
+
+    companion object {
+        /** A hair under a dp: the line reads finer, and still covers two pixels on a 3× screen. */
+        const val RIM_DP = 0.85f
+        /** The sheen's colour: white with a breath of the accent's blue. */
+        const val RIM_LIGHT = 0xFFEAF6FF.toInt()
+        private const val STOPS = 17
+
+        fun blend(a: Int, b: Int, t: Float) = Color.rgb(
+            (Color.red(a) + (Color.red(b) - Color.red(a)) * t).toInt(),
+            (Color.green(a) + (Color.green(b) - Color.green(a)) * t).toInt(),
+            (Color.blue(a) + (Color.blue(b) - Color.blue(a)) * t).toInt())
+    }
+}
+
+/**
  * A glass capsule's view layer. The glass itself (the image behind, bent at the rim, with its
- * specular line) is drawn by GL underneath ([com.authrec.gl.GlassBackdrop]); this adds only a light
- * tint, so the shape reads on the black margins and white labels over bright scenes, and a
- * hairline rim. [accent] fills it with the accent colour (a switch that is on), fading in and
- * out; pressed brightens it. The owner found the earlier body gradient and big top gloss too
- * strong to pass for glass.
+ * rim's inner glow and the scene's colour on it) is drawn by GL underneath
+ * ([com.authrec.gl.GlassBackdrop]); this adds only a light tint, so the shape reads on the black
+ * margins and white labels over bright scenes, and the fine rim ([GlassSheen]). [accent] fills it
+ * with the accent colour (a switch that is on), fading in and out; pressed brightens it and its
+ * rim. The owner found the earlier body gradient and big top gloss too strong to pass for glass.
  */
 internal class GlassDrawable(
     /** Corner radius in px (also what the backdrop glass behind it uses). */
@@ -61,9 +144,8 @@ internal class GlassDrawable(
     private val solid: Boolean = false,
 ) : Drawable() {
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val sheen = GlassSheen()
     private val r = RectF()
-    private val hairline = android.content.res.Resources.getSystem().displayMetrics.density
     private var pressed = false
     private var enabled = true
     /** Tint under the label when there is no accent (null = the default for [solid]). */
@@ -102,7 +184,7 @@ internal class GlassDrawable(
     override fun draw(c: Canvas) {
         val b = bounds
         if (b.isEmpty) return
-        val stroke = hairline
+        val stroke = sheen.width
         r.set(b.left + stroke / 2, b.top + stroke / 2, b.right - stroke / 2, b.bottom - stroke / 2)
         val rad = radius.coerceAtMost(minOf(r.height(), r.width()) / 2)
         val a = if (enabled) 1f else 0.45f
@@ -115,21 +197,14 @@ internal class GlassDrawable(
             c.drawRoundRect(r, rad, rad, fill)
             fill.color = Color.argb((0x14 * a).toInt(), 255, 255, 255)
             c.drawRoundRect(r, rad, rad, fill)
-            if (accentLevel > 0f) {
-                fill.color = shownAccent
-                fill.alpha = (0xE6 * accentLevel * a).toInt()
-                c.drawRoundRect(r, rad, rad, fill)
-            }
+            if (accentLevel > 0f) sheen.drawLit(c, r, rad, shownAccent, (0xE6 * accentLevel * a).toInt())
         }
         if (pressed) {
             fill.color = Color.argb(0x22, 255, 255, 255)
             c.drawRoundRect(r, rad, rad, fill)
         }
 
-        rim.strokeWidth = stroke
-        rim.shader = LinearGradient(0f, r.top, 0f, r.bottom,
-            Color.argb((0x66 * a).toInt(), 255, 255, 255), Color.argb((0x14 * a).toInt(), 255, 255, 255), Shader.TileMode.CLAMP)
-        c.drawRoundRect(r, rad, rad, rim)
+        sheen.drawRim(c, r, rad, a * if (pressed) 1.35f else 1f)
     }
 
     override fun isStateful() = true
@@ -156,7 +231,7 @@ internal class GlassDrawable(
  * in or out when there's no choice (the lens chips while the front camera is on).
  */
 internal class SelectionLayout(context: Context) : LinearLayout(context) {
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val sheen = GlassSheen()
     private var chosen: View? = null
     private val cur = RectF()
     private val from = RectF()
@@ -246,7 +321,7 @@ internal class SelectionLayout(context: Context) : LinearLayout(context) {
         tmp.set(0, 0, v.width, v.height)
         offsetDescendantRectToMyCoords(v, tmp)
         out.set(tmp)
-        val inset = resources.displayMetrics.density / 2
+        val inset = sheen.width / 2
         out.inset(inset, inset)
     }
 
@@ -270,9 +345,7 @@ internal class SelectionLayout(context: Context) : LinearLayout(context) {
     override fun dispatchDraw(canvas: Canvas) {
         val v = chosen
         if (shown > 0f && !cur.isEmpty) {
-            paint.color = color
-            paint.alpha = (0xE6 * shown * (if (v == null || v.isEnabled) 1f else 0.45f)).toInt()
-            canvas.drawRoundRect(cur, curRadius, curRadius, paint)
+            sheen.drawLit(canvas, cur, curRadius, color, (0xE6 * shown * (if (v == null || v.isEnabled) 1f else 0.45f)).toInt())
         }
         super.dispatchDraw(canvas)
     }

@@ -16,7 +16,8 @@ import kotlin.math.min
 
 /**
  * The big record button: a white ring around a flat red core, with clear glass between them (the
- * GL backdrop, see [glassBox]). Recording turns the core into a rounded square; while the pipeline
+ * GL backdrop, see [glassBox]). The ring carries the Glass rim's light ([GlassSheen]): white at
+ * the lit top-left, a shade deeper half way round, lighter again at the far side. Recording turns the core into a rounded square; while the pipeline
  * warms up or the file is being saved the ring dims and a white arc runs round it (a press while
  * starting cancels; saving ignores presses). Replaces a glossy core with a pulsing halo that the
  * owner found scuffed. In Photo mode ([photo]) the core is white, a shutter; SAVING is the photo
@@ -65,6 +66,17 @@ internal class RecordButton(context: Context, private val onPress: () -> Unit) :
         strokeCap = Paint.Cap.ROUND
     }
     private val rect = RectF()
+    private var ringSheen: LinearGradient? = null
+    private var ringSheenSize = 0f
+
+    /** The ring's light: the rim's sheen on a thick white ring, so only a shade (it must stay the white ring). */
+    private fun ringSheen(cx: Float, cy: Float, outer: Float): LinearGradient {
+        ringSheen?.takeIf { ringSheenSize == outer }?.let { return it }
+        val d = outer * 0.7071f
+        ringSheenSize = outer
+        return LinearGradient(cx - d, cy - d, cx + d, cy + d, intArrayOf(Color.WHITE, 0xFFDAE1E9.toInt(), 0xFFF0F4F8.toInt()),
+            floatArrayOf(0.1f, 0.58f, 1f), Shader.TileMode.CLAMP).also { ringSheen = it }
+    }
 
     init {
         contentDescription = "Record"
@@ -99,6 +111,7 @@ internal class RecordButton(context: Context, private val onPress: () -> Unit) :
         val en = if (isEnabled) 1f else 0.45f
 
         ring.strokeWidth = ringW
+        ring.shader = if (com.authrec.gl.GlassBackdrop.rimStyle == 0) null else ringSheen(cx, cy, outer)
         ring.alpha = ((if (busy) 0.35f else 0.95f) * en * 255).toInt()
         c.drawCircle(cx, cy, outer - ringW / 2, ring)
         if (busy) {

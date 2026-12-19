@@ -529,10 +529,12 @@ class CameraActivity : Activity() {
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
                 surface = Triple(holder, width, height)
                 attachSurface()
+                stage?.attach(holder.surface, width, height)
             }
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 surface = null
                 renderer?.detachSurface()
+                stage?.detach()
             }
         })
         // Tap: focus and meter there, and keep tracking it. Long-press: lock focus there.
@@ -903,6 +905,28 @@ class CameraActivity : Activity() {
     internal fun setGlassRects(rects: List<com.authrec.gl.GlassRect>) {
         glassRects = rects
         renderer?.glassRects = rects
+        stage?.glassRects = rects
+    }
+
+    /** Debug (adb `scene` + `stage`): a picture in the camera's place, the camera off. See [com.authrec.gl.SceneStage]. */
+    private var stage: com.authrec.gl.SceneStage? = null
+
+    private fun enterStage(path: String) {
+        // The camera and its renderer go for good (until the activity is made anew): the stage
+        // draws on the preview surface, and a surface takes one EGL window surface at a time.
+        info.removeCallbacks(retryCamera)
+        retryPending = false
+        camera?.close()
+        renderer?.release()
+        renderer = null
+        camera?.release()
+        camera = null
+        stage?.release()
+        stage = com.authrec.gl.SceneStage(path).also { s ->
+            s.glassRects = glassRects
+            surface?.let { (holder, w, h) -> s.attach(holder.surface, w, h) }
+        }
+        showMessage("Simulated scene: ${java.io.File(path).name} (no camera)")
     }
 
     /** eDR shapes looks and LUTs; the plain log view shows the log as recorded. */
@@ -2297,7 +2321,7 @@ class CameraActivity : Activity() {
     }
 
     private fun setupPipeline() {
-        if (camera != null) return
+        if (camera != null || stage != null) return
         lateinit var cam: RawCamera
         cam = try {
             if (SystemClock.elapsedRealtime() < debugGoneUntilMs) throw IllegalArgumentException("unknown device (camgone test)")
@@ -2501,6 +2525,7 @@ class CameraActivity : Activity() {
     override fun onDestroy() {
         getSystemService(android.hardware.camera2.CameraManager::class.java).unregisterAvailabilityCallback(availabilityCallback)
         renderer?.release()
+        stage?.release()
         camera?.release()
         cameraThread.quitSafely()
         super.onDestroy()
@@ -3248,6 +3273,11 @@ class CameraActivity : Activity() {
      * ui = glass | classic (rebuilds the screen),
      * edrhint = reset (the one-time eDR suggestion may come again) | show (show it now),
      * aspect = 4:3 | 16:9 | 2:1 | 2.39:1 (recorded frame), glasstiming = true (log the backdrop's GPU time),
+     * glassrim = 0..3 (`--ei`: the Glass rim: the old hairline | sheen | sheen + the scene's light (default) | that stronger),
+     * scene = <image file> | off (a picture in the camera image's place, to look at the controls over any scene;
+     *   a bare name is a file in the app's external files folder: `adb push x.jpg /sdcard/Android/data/com.authrec/files/`),
+     * stage = true (with scene: no camera at all, the picture and the controls' glass only; works on the emulator;
+     *   until the app is stopped),
      * pipetiming = true (log each pipeline stage's time, with glFinish between them),
      * nrdebug = true (log colour NR's frame-wide motion measure every 30 frames),
      * bakedview = false (view math per pixel instead of the baked view LUT, to compare),
@@ -3373,6 +3403,22 @@ class CameraActivity : Activity() {
         if (extras.getBoolean("afreset", false)) resetFocusToAuto()
         if (extras.containsKey("fullpreview")) renderer?.previewFullRes = extras.getBoolean("fullpreview")
         if (extras.containsKey("glasstiming")) renderer?.glassTiming = extras.getBoolean("glasstiming")
+        extras.getString("scene")?.let {
+            com.authrec.gl.Renderer.scenePath = when {
+                it == "off" -> null
+                it.startsWith("/") -> it
+                else -> java.io.File(getExternalFilesDir(null), it).path
+            }
+            if (extras.getBoolean("stage", false) || stage != null) com.authrec.gl.Renderer.scenePath?.let { path -> enterStage(path) }
+        }
+        if (extras.containsKey("glassrim")) {
+            com.authrec.gl.GlassBackdrop.rimStyle = extras.getInt("glassrim")
+            fun redraw(v: android.view.View) {
+                v.invalidate()
+                (v as? android.view.ViewGroup)?.let { for (i in 0 until it.childCount) redraw(it.getChildAt(i)) }
+            }
+            redraw(window.decorView)
+        }
         if (extras.containsKey("pipetiming")) renderer?.pipeTiming = extras.getBoolean("pipetiming")
         if (extras.containsKey("nrdebug")) renderer?.nrDebug = extras.getBoolean("nrdebug")
         if (extras.containsKey("nightiso")) renderer?.nightKneeIso = extras.getInt("nightiso").toFloat()
