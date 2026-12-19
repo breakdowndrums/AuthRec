@@ -3204,6 +3204,7 @@ class CameraActivity : Activity() {
      * true|false (`--ez`: a DNG too), photoframes = burst length (`--ei`, 0 = default),
      * photomerge = false (`--ez`: no burst merge, to compare), photoalign = false (`--ez`: merged
      * without aligning), photoshake = quads (`--ei`: each burst frame read that far off, 0 = off),
+     * photoedge = false (`--ez`: merge burst frames past their own edge too, the smeared bands of before 2026-12-19),
      * texture / clarity / dehaze = −100..100 (`--ei`: Photo mode's dials), cmd = snap (a still while recording),
      * presetsave / preset / presetdelete = name (save the current settings as a profile, apply one, delete one),
      * presetshare = name (write it as a file and open the share sheet), presetimport = uri (import that file),
@@ -3332,6 +3333,7 @@ class CameraActivity : Activity() {
         if (extras.containsKey("photomerge")) Renderer.debugPhotoMerge = extras.getBoolean("photomerge")
         if (extras.containsKey("photoalign")) Renderer.debugPhotoAlign = extras.getBoolean("photoalign")
         if (extras.containsKey("photoshake")) Renderer.debugPhotoShake = extras.getInt("photoshake")
+        if (extras.containsKey("photoedge")) Renderer.debugPhotoEdge = extras.getBoolean("photoedge")
         if (extras.containsKey("texture") || extras.containsKey("clarity") || extras.containsKey("dehaze")) {
             setPhotoFinish(extras.getInt("texture", photoTexture), extras.getInt("clarity", photoClarity), extras.getInt("dehaze", photoDehaze))
         }

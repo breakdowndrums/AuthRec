@@ -2326,6 +2326,7 @@ class Renderer(
         GLES30.glUniform1f(Gl.uniform(prog, "uGain"), gain)
         GLES30.glUniform2i(Gl.uniform(prog, "uRedOffset"), sensor.redOffset.first, sensor.redOffset.second)
         GLES30.glUniform2i(Gl.uniform(prog, "uDebugShift"), shake[0], shake[1])
+        GLES30.glUniform1i(Gl.uniform(prog, "uEdgeGuard"), if (debugPhotoEdge) 1 else 0)
     }
 
     /** PipelineShaders.photoDiff: each quad's z² against the reference, for the merge's weights. */
@@ -2778,6 +2779,8 @@ class Renderer(
         @Volatile var debugPhotoAlign = true
         /** Debug (adb photoshake=quads): each burst frame read that far off (a known shake for the alignment to undo). */
         @Volatile var debugPhotoShake = 0
+        /** Debug (adb photoedge=false): burst frames merged past their own edge too (as before 2026-12-19: smeared bands). */
+        @Volatile var debugPhotoEdge = true
         /** For the preview's waiting rule (recordings use their own frame rate). */
         private const val PREVIEW_FRAME_NS = 33_333_333L
         /** Time spent on recorded frames before the GL thread looks at its other work again. */

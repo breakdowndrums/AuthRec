@@ -921,6 +921,7 @@ internal object PipelineShaders {
         void main() {
             ivec2 q = ivec2(gl_GlobalInvocationID.xy);
             if (q.x >= imageSize(uOut).x || q.y >= imageSize(uOut).y) return;
+            // As photoCommon's quadPos: the frame as if it had moved, its own edge repeated past it.
             ivec2 p = clamp(q + uDebugShift, ivec2(0), textureSize(uLinear, 0) / 2 - 1) * 2;
             float s = texelFetch(uLinear, p, 0).r + texelFetch(uLinear, p + ivec2(1, 0), 0).r +
                 texelFetch(uLinear, p + ivec2(0, 1), 0).r + texelFetch(uLinear, p + ivec2(1, 1), 0).r;
@@ -1179,12 +1180,18 @@ internal object PipelineShaders {
         uniform float uGain;      // the reference's exposure over this frame's
         uniform ivec2 uRedOffset;
         uniform ivec2 uDebugShift; // debug (adb photoshake): this frame read that many quads off, a known shake
+        uniform bool uEdgeGuard;   // debug (adb photoedge=false): merge past a frame's edge as before 2026-12-19
 
         const float SHIFT_TILE = $PHOTO_SHIFT_TILE.0;  // quads per side of photoAlign's last tiles
 
         float cur[4];
         float ref[4];
         float curVar;   // the share of one sample's noise variance left in cur
+        // This frame doesn't reach the quad (the phone moved: the reference's edge is past its own).
+        // Reads there are clamped to its last row or column, and in a dark scene that repeated
+        // noise passed for a match: merged, it left bands of noise smeared into lines along the
+        // photo's edges, as wide as the shake (owner, 2026-12-02: 36 px off, a ~90 px band).
+        bool curOutside;
 
         /** This frame's offset from the reference at quad [q] (quads), between the tiles' centres. */
         vec2 shiftAt(ivec2 q) {
@@ -1206,21 +1213,36 @@ internal object PipelineShaders {
             return vec4(-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);
         }
 
+        /** Where quad [q] is in this frame (quads), and whether that's past its edge. */
+        vec2 alignedAt(ivec2 q, ivec2 qLast) {
+            vec2 at = vec2(q) + shiftAt(q);
+            curOutside = any(lessThan(at, vec2(0.0))) || any(greaterThan(at, vec2(qLast)));
+            // The debug shake has nothing past the real frame's edge either.
+            vec2 real = at + vec2(uDebugShift);
+            curOutside = curOutside || any(lessThan(real, vec2(0.0))) || any(greaterThan(real, vec2(qLast)));
+            return at;
+        }
+
+        /** The frame's quad [a] as a RAW position; the debug shake reads it that far off, as if the frame had moved. */
+        ivec2 quadPos(ivec2 a, ivec2 qLast) {
+            return clamp(clamp(a, ivec2(0), qLast) + uDebugShift, ivec2(0), qLast) * 2;
+        }
+
         /**
          * Quad [q]'s samples of this frame where the reference has them, times uGain, into [cur],
          * Catmull-Rom between quads (each colour's own samples): bilinear left what's averaged in
          * ~0.8 px softer (by a fraction of a quad, 2 px, that varies frame to frame).
          */
         void fetchAlignedSharp(ivec2 q, ivec2 size) {
-            vec2 at = vec2(q + uDebugShift) + shiftAt(q);
+            ivec2 qLast = size / 2 - 1;
+            vec2 at = alignedAt(q, qLast);
             ivec2 a = ivec2(floor(at));
             vec2 f = at - vec2(a);
             vec4 wx = catmullRom(f.x);
             vec4 wy = catmullRom(f.y);
-            ivec2 qLast = size / 2 - 1;
             for (int i = 0; i < 4; i++) cur[i] = 0.0;
             for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
-                ivec2 p = clamp(a + ivec2(x - 1, y - 1), ivec2(0), qLast) * 2;
+                ivec2 p = quadPos(a + ivec2(x - 1, y - 1), qLast);
                 float w = wx[x] * wy[y];
                 for (int i = 0; i < 4; i++) cur[i] += w * texelFetch(uLinear, p + ivec2(i & 1, i >> 1), 0).r;
             }
@@ -1229,14 +1251,14 @@ internal object PipelineShaders {
 
         /** Quad [q]'s samples of this frame where the reference has them, times uGain, into [cur] (bilinear: for the tests). */
         void fetchAligned(ivec2 q, ivec2 size) {
-            vec2 at = vec2(q + uDebugShift) + shiftAt(q);
+            ivec2 qLast = size / 2 - 1;
+            vec2 at = alignedAt(q, qLast);
             ivec2 a = ivec2(floor(at));
             vec2 f = at - vec2(a);
-            ivec2 qLast = size / 2 - 1;
-            ivec2 p00 = clamp(a, ivec2(0), qLast) * 2;
-            ivec2 p10 = clamp(a + ivec2(1, 0), ivec2(0), qLast) * 2;
-            ivec2 p01 = clamp(a + ivec2(0, 1), ivec2(0), qLast) * 2;
-            ivec2 p11 = clamp(a + ivec2(1, 1), ivec2(0), qLast) * 2;
+            ivec2 p00 = quadPos(a, qLast);
+            ivec2 p10 = quadPos(a + ivec2(1, 0), qLast);
+            ivec2 p01 = quadPos(a + ivec2(0, 1), qLast);
+            ivec2 p11 = quadPos(a + ivec2(1, 1), qLast);
             for (int i = 0; i < 4; i++) {
                 ivec2 o = ivec2(i & 1, i >> 1);
                 float top = mix(texelFetch(uLinear, p00 + o, 0).r, texelFetch(uLinear, p10 + o, 0).r, f.x);
@@ -1274,7 +1296,9 @@ internal object PipelineShaders {
             if (q0.x + 1 >= size.x || q0.y + 1 >= size.y) return;
             for (int i = 0; i < 4; i++) ref[i] = imageLoad(uRef, q0 + ivec2(i & 1, i >> 1)).r;
             fetchAligned(q, size);
-            imageStore(uZ2, q, vec4(quadZ2(q0, size)));
+            // Past this frame's edge: no match, whatever the clamped read says (the 3×3 mean in
+            // photoMerge then leaves the quads next to it to the first frame as well).
+            imageStore(uZ2, q, vec4(curOutside && uEdgeGuard ? 1e6 : quadZ2(q0, size)));
         }
     """.trimIndent()
 
@@ -1359,7 +1383,7 @@ internal object PipelineShaders {
                 for (int i = 0; i < 4; i++) ref[i] = imageLoad(uRef, q0 + ivec2(i & 1, i >> 1)).r;
                 fetchAligned(q0 / 2, size);
                 float z2 = quadZ2(q0, size);
-                atomicAdd(sHist[clamp(int(floor(log2(max(z2, 1e-6)) * 4.0)) + 32, 0, 63)], 1u);
+                if (!curOutside) atomicAdd(sHist[clamp(int(floor(log2(max(z2, 1e-6)) * 4.0)) + 32, 0, 63)], 1u);
             }
             memoryBarrierShared();
             barrier();
