@@ -1056,6 +1056,9 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         videoRows += choice("Colour NR", true, listOf("Quality" to false, "Fast" to true), { a.nrFast }, usable = { a.cleanup >= 2 }) { a.setNrFast(it) }
         // How readily EVO darkens the picture to hold bright surfaces (the chip by eDR switches it on).
         choice("EVO", false, listOf("Gentle" to 0, "Balanced" to 1, "Strong" to 2, "Extra" to 3), { a.evoStrength }) { a.setEvoStrength(it) }
+        // Looks that jump between neighbouring colours (LutSoften): as made, or with the jumps spread
+        // out. As in the flat list; the tabbed sheet had lost it in the merge (found at 1.0).
+        choice("Hard looks", false, listOf("As made" to false, "Softened" to true), { a.lutSoften }) { a.setLutSoften(it) }
         divider(true)
         action(true, "Import .cube LUT") { a.pickLut() }
         action(true, "Edit look / make LUT") { a.openLookEditor() }
