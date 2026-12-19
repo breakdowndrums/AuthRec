@@ -570,7 +570,8 @@ class LookGenActivity : Activity() {
                     s.reason.isNotEmpty() -> " (${s.reason})"
                     left >= 0 -> " · %.0f MB/s · %s left".format(speed / 1e6, duration(left))
                     else -> ""
-                } + ". It carries on if you leave this screen."
+                } + if (s.inApp) ". Keep AuthRec open; if it stops, it carries on from there when you come back here."
+                    else ". It carries on if you leave this screen."
                 modelBar.visibility = View.VISIBLE
                 modelBar.isIndeterminate = s.done == 0L
                 modelBar.progress = (s.done * 1000 / s.total.coerceAtLeast(1)).toInt()
@@ -610,8 +611,9 @@ class LookGenActivity : Activity() {
         val i = store.info
         GlassDialog.message(this, kit, "Download the look model?",
             "${i.name.substringBefore(" (")} by Google, licence ${i.licence}: ${ModelStore.gb(i.size)} from Hugging Face " +
-                "(${i.repo}). On mobile data that much counts against your plan.\n\nThe download carries on in the " +
-                "background with a notification; AuthRec checks the file when it's done.",
+                "(${i.repo}). On mobile data that much counts against your plan.\n\nNow: straight away on any " +
+                "network, while AuthRec is open (it carries on where it stopped). On Wi-Fi: waits for Wi-Fi and " +
+                "goes on in the background with a notification. AuthRec checks the file when it's done.",
             listOf(
                 GlassDialog.Action("Cancel"),
                 GlassDialog.Action("On Wi-Fi") { store.download(wifiOnly = true); main.post(poll) },
