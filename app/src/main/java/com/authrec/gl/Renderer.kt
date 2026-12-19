@@ -613,7 +613,9 @@ class Renderer(
      * us, and a frame queued behind the teardown crashed on the destroyed context (EGL_BAD_CONTEXT
      * on a 2.6x → 1x switch, which replaces the renderer: another RAW size).
      */
-    private var released = false
+    /** Set on the GL thread as [release] begins there: nothing posted before it runs any more. */
+    @Volatile var released = false
+        private set
 
     private lateinit var egl: EglCore
     private var windowSurface: EGLSurface = EGL14.EGL_NO_SURFACE

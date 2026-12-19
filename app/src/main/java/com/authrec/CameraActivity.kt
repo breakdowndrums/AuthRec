@@ -529,7 +529,7 @@ class CameraActivity : Activity() {
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
                 surface = Triple(holder, width, height)
                 attachSurface()
-                stage?.attach(holder.surface, width, height)
+                if (stageReady) stage?.attach(holder.surface, width, height)
             }
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 surface = null
@@ -910,6 +910,8 @@ class CameraActivity : Activity() {
 
     /** Debug (adb `scene` + `stage`): a picture in the camera's place, the camera off. See [com.authrec.gl.SceneStage]. */
     private var stage: com.authrec.gl.SceneStage? = null
+    /** The renderer before the stage has let go of the surface (see [enterStage]). */
+    private var stageReady = false
 
     private fun enterStage(path: String) {
         // The camera and its renderer go for good (until the activity is made anew): the stage
@@ -917,15 +919,30 @@ class CameraActivity : Activity() {
         info.removeCallbacks(retryCamera)
         retryPending = false
         camera?.close()
-        renderer?.release()
+        val old = renderer
+        old?.release()
         renderer = null
         camera?.release()
         camera = null
         stage?.release()
-        stage = com.authrec.gl.SceneStage(path).also { s ->
-            s.glassRects = glassRects
-            surface?.let { (holder, w, h) -> s.attach(holder.surface, w, h) }
-        }
+        val s = com.authrec.gl.SceneStage(path)
+        s.glassRects = glassRects
+        stage = s
+        stageReady = false
+        // A renderer still starting up (seconds on the emulator, longer than release() waits) has
+        // the surface's attach waiting on its thread; had the stage taken the surface by then, that
+        // attach failed and took the app down (EGL_BAD_ALLOC). So the stage waits for it to be gone.
+        object : Runnable {
+            override fun run() {
+                if (stage !== s) return
+                if (old != null && !old.released) {
+                    info.postDelayed(this, 100)
+                    return
+                }
+                stageReady = true
+                surface?.let { (holder, w, h) -> s.attach(holder.surface, w, h) }
+            }
+        }.run()
         showMessage("Simulated scene: ${java.io.File(path).name} (no camera)")
     }
 

@@ -48,8 +48,14 @@ internal class SceneStage(private val path: String) {
         }
     }
 
-    fun attach(surface: Surface, width: Int, height: Int) = handler.post {
-        if (released) return@post
+    fun attach(surface: Surface, width: Int, height: Int) {
+        handler.removeCallbacksAndMessages(ATTACH)
+        handler.post { attachNow(surface, width, height, tries = 20) }
+    }
+
+    /** The renderer before us may be a moment from giving the surface back: tried again for 3 s. */
+    private fun attachNow(surface: Surface, width: Int, height: Int, tries: Int) {
+        if (released) return
         runCatching {
             val e = egl ?: EglCore().also { egl = it }
             dropWindow()
@@ -61,10 +67,17 @@ internal class SceneStage(private val path: String) {
             loadPicture(upright = height > width)
             handler.removeCallbacks(tick)
             tick.run()
-        }.onFailure { Log.w("AuthRec", "scene stage: ${it.message}") }
+        }.onFailure {
+            Log.w("AuthRec", "scene stage: ${it.message}")
+            runCatching { dropWindow() }
+            if (tries > 0 && surface.isValid) handler.postAtTime({ attachNow(surface, width, height, tries - 1) }, ATTACH, android.os.SystemClock.uptimeMillis() + 150)
+        }
     }
 
-    fun detach() = handler.post { dropWindow() }
+    fun detach() {
+        handler.removeCallbacksAndMessages(ATTACH)
+        handler.post { dropWindow() }
+    }
 
     fun release() {
         handler.post {
@@ -130,6 +143,8 @@ internal class SceneStage(private val path: String) {
     }
 
     companion object {
+        /** Token of a waiting attach retry. */
+        private val ATTACH = Any()
         private val PICTURE_FRAGMENT = """
             #version 300 es
             precision mediump float;
