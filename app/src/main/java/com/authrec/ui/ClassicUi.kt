@@ -342,6 +342,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
         if (!a.scanning) menu.menu.add(0, 3, 3, "Run capability bench")
         if (!a.scanning && a.recordingLimits != null) menu.menu.add(0, 6, 4, "Re-check recording")
         menu.menu.add(0, 7, 5, if (a.haptics) "Haptics: on" else "Haptics: off")
+        menu.menu.add(0, 8, 5, if (a.lutSoften) "Hard looks: softened" else "Hard looks: as made")
         menu.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 0 -> a.setClassicUi(false)
@@ -352,6 +353,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
                 5 -> com.authrec.About.show(a, a.kit)
                 6 -> a.recheckRecording()
                 7 -> a.setHaptics(!a.haptics)
+                8 -> a.setLutSoften(!a.lutSoften)
             }
             true
         }

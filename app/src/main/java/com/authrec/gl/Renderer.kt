@@ -306,6 +306,7 @@ class Renderer(
     private val evoMeasure = Evo.Measure()
     private val gridX = FloatArray(GRID_COLS * GRID_ROWS)
     private val gridShade = FloatArray(GRID_COLS * GRID_ROWS)
+    private var gridLine = ShortArray(0)
 
     private fun updateEvo(meta: FrameMeta?, dt: Float) {
         val mode = evoMode
@@ -564,22 +565,33 @@ class Renderer(
      * average time of each, so the GPU's share of each pass shows. Slows everything down a little.
      */
     @Volatile var pipeTiming = false
-    private val stageNs = LongArray(6)
+    /**
+     * Debug (adb pipefinish=false, with pipetiming): the stages timed as the GL thread spends
+     * them, without the glFinish: where the thread itself waits (an upload, the encoder's
+     * hand-over), which the GPU's share per pass doesn't show.
+     */
+    @Volatile var pipeFinish = true
+    private val stageNs = LongArray(7)
     private var stageFrames = 0
     private var stageMark = 0L
 
     private fun stage(i: Int) {
-        if (!pipeTiming) return
-        GLES30.glFinish()
+        val rec = recording
+        if (!pipeTiming && rec == null) return
+        if (pipeTiming && pipeFinish) GLES30.glFinish()
         val now = SystemClock.elapsedRealtimeNanos()
-        if (i >= 0) stageNs[i] += now - stageMark
+        if (i >= 0) {
+            if (pipeTiming) stageNs[i] += now - stageMark
+            // A clip's own sums for the event log (no glFinish: the thread's time as it was spent).
+            if (rec != null && !rec.preroll && !rec.recorder.pauses.paused) rec.stageNs[i] += now - stageMark
+        }
         stageMark = now
     }
 
     private fun logStages() {
         if (!pipeTiming || ++stageFrames < 60) return
         val t = developTarget()
-        android.util.Log.i("AuthRec", "pipeline %s%s%s: CPU reads %.1f, upload %.1f, prep %.1f, change test %.1f, develop %.1f, encode %.1f ms".format(
+        android.util.Log.i("AuthRec", "pipeline %s%s%s%s: CPU reads %.1f, upload %.1f, prep %.1f, change test %.1f, develop %.1f, encode %.1f (hand-over %.1f of it) ms".format(
             when (t.program) {
                 superpixelProgram, fastSuperpixelProgram -> "superpixel"
                 scaledProgram, fastScaledProgram -> "scaled ${t.width}x${t.height}"
@@ -587,7 +599,8 @@ class Renderer(
             } + if (fastNr()) " (fast NR)" else "",
             if (recording != null) " recording" else "",
             if (activeCleanup() >= 2) " colour NR" else "",
-            *intArrayOf(0, 1, 2, 4, 3, 5).map { stageNs[it] / 60 / 1e6 }.toTypedArray()))
+            if (pipeFinish) "" else ", thread time",
+            *intArrayOf(0, 1, 2, 4, 3, 5, 6).map { stageNs[it] / 60 / 1e6 }.toTypedArray()))
         stageNs.fill(0)
         stageFrames = 0
     }
@@ -603,7 +616,10 @@ class Renderer(
     @Volatile private var pendingLut: CubeLut? = null
     @Volatile private var lutEnabled = false
 
-    private val thread = HandlerThread("gl").apply { start() }
+    // Video priority: the thread uploads, develops and hands every frame to the encoder, and at
+    // the default it was scheduled like any background worker (X14: a warm phone's 4K frames took
+    // 21–28 ms of it, most of that its own CPU work: the upload and the exposure sums).
+    private val thread = HandlerThread("gl", android.os.Process.THREAD_PRIORITY_VIDEO).apply { start() }
     private val handler = Handler(thread.looper)
     private val frameQueued = AtomicBoolean(false)
     /** Show the image left-right mirrored (selfie style); recordings keep what was set at their start. */
@@ -733,6 +749,9 @@ class Renderer(
         var clipFrames = 0
         var viewFrames = 0
         var clipMs = 0.0
+        /** Where [clipMs] went, by [stage]; and how much of it the GL thread itself was computing. */
+        val stageNs = LongArray(6)
+        var clipCpuNs = 0L
         /** Frames this thread let go undeveloped to keep the camera supplied (see fillPending). */
         var skipped = 0
 
@@ -791,7 +810,21 @@ class Renderer(
             (if (skipped > 0) ", $skipped skipped here to keep the camera supplied" else "") +
             ", average frame %.1f ms, slowest frame %.0f ms at %.2f s, slowest encoder hand-over %.0f ms, slowest pre-roll frame %.0f ms (%d lost), preview showed %d of %d frames"
                 .format(if (clipFrames > 0) clipMs / clipFrames else 0.0, slowestFrameMs, slowestFrameAt, slowestSwapMs, prerollSlowestMs, prerollLost, viewFrames, clipFrames) +
-            exposureSummary()
+            stageSummary() + exposureSummary()
+
+        /**
+         * Where the average frame's time went on the GL thread, and the share of it the thread was
+         * computing (the rest it waited: for the driver, the GPU, the encoder). A 4K frame's time is
+         * mostly this thread's own work (reading the RAW for the exposure sums, the upload), and
+         * clips in the field ran 3× slower than the same settings on a desk (X14 2.6x, 2026-12).
+         */
+        private fun stageSummary(): String {
+            if (clipFrames == 0 || clipMs <= 0.0) return ""
+            val ms = { i: Int -> stageNs[i] / 1e6 / clipFrames }
+            val other = clipMs / clipFrames - stageNs.sum() / 1e6 / clipFrames
+            return " (sums %.1f, upload %.1f, prep %.1f, develop %.1f, encoder %.1f, other %.1f ms; %d %% of it computing)"
+                .format(ms(0), ms(1), ms(2), ms(3) + ms(4), ms(5), other, Math.round(clipCpuNs / 1e4 / clipMs))
+        }
     }
 
     private var frameCount = 0
@@ -830,6 +863,30 @@ class Renderer(
         sourceLut = lut
         pendingLut = lut
         lutEnabled = lut != null
+        hardCells = null
+    }
+
+    /**
+     * The view LUT's cells with a hard step in them (LutSoften.hardCells of the baked view, so
+     * with the look's strength and eDR as shown), or null: the look has none, or isn't baked yet.
+     */
+    @Volatile private var hardCells: Pair<Int, BooleanArray>? = null
+
+    /** Whether the look in use has hard steps at all (see [measureHardSteps]). */
+    val lookHasHardSteps get() = hardCells != null
+
+    /**
+     * The share of the picture that sits in the look's hard steps right now, to [onResult] on the
+     * GL thread: one frame's log image, read back small. Nothing happens for a look without them.
+     */
+    fun measureHardSteps(onResult: (Float) -> Unit) {
+        val (size, cells) = hardCells ?: return
+        captureLogFrame(96) { bmp ->
+            val pixels = IntArray(bmp.width * bmp.height)
+            bmp.getPixels(pixels, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+            bmp.recycle()
+            onResult(com.authrec.color.LutSoften.hardShare(cells, size, pixels))
+        }
     }
 
     // ---- The view LUT with eDR, the LUT's input conversion and strength folded in (ViewLut) ----
@@ -861,6 +918,7 @@ class Renderer(
             if (bakeWanted != key) return@post // a newer request follows
             val lut = runCatching { ViewLut.bake(key.source, key.profile, key.lutInput, key.hi, key.lo, key.strength) }.getOrNull()
                 ?: return@post
+            hardCells = runCatching { com.authrec.color.LutSoften.hardCells(lut) }.getOrNull()?.let { lut.size to it }
             pendingBaked = key to lut
         }
     }
@@ -1028,6 +1086,7 @@ class Renderer(
                 if (!readyToDevelop(image, rec.frameNs, WAIT_RECORDING)) break // its capture result wakes us
                 pending.removeFirst()
                 val f0 = SystemClock.elapsedRealtimeNanos()
+                val cpu0 = android.os.Debug.threadCpuTimeNanos()
                 val ts = image.timestamp
                 meta = processFrame(image)
                 if (debugSlowFrameMs > 0) SystemClock.sleep(debugSlowFrameMs.toLong())
@@ -1038,6 +1097,7 @@ class Renderer(
                     rec.prerollSlowestMs = maxOf(rec.prerollSlowestMs, ms)
                 } else if (!rec.recorder.pauses.paused) {
                     rec.clipMs += ms
+                    rec.clipCpuNs += android.os.Debug.threadCpuTimeNanos() - cpu0
                     if (ms > rec.slowestFrameMs) {
                         rec.slowestFrameMs = ms
                         rec.slowestFrameAt = (ts - rec.firstTimestamp) / 1e9
@@ -1385,6 +1445,7 @@ class Renderer(
         val swapped = EGL14.eglSwapBuffers(egl.display, rec.surface)
         val swapError = if (swapped) EGL14.EGL_SUCCESS else EGL14.eglGetError()
         val swapMs = (SystemClock.elapsedRealtimeNanos() - s0) / 1e6
+        if (pipeTiming) stageNs[6] += (swapMs * 1e6).toLong()
         if (!rec.preroll) rec.slowestSwapMs = maxOf(rec.slowestSwapMs, swapMs)
         egl.makeCurrent(windowSurface)
         drawn?.let {
@@ -1417,7 +1478,11 @@ class Renderer(
     private fun rawLogAverage(image: Image, meta: FrameMeta?): Float? {
         meta ?: return null
         val plane = image.planes[0]
-        val buf = plane.buffer
+        // Each grid row copied out whole: sample by sample through the ByteBuffer this took 2 ms a
+        // frame on the X14's debug build (2961 samples), a fifth of a 4K frame's time on this thread.
+        val pixels = plane.buffer.asShortBuffer() // keeps the buffer's (native) byte order
+        val strideShorts = plane.rowStride / 2
+        if (gridLine.size < w) gridLine = ShortArray(w)
         val (rx, ry) = sensor.redOffset
         val black = meta.blackLevel[0]
         val range = meta.whiteLevel - black
@@ -1427,17 +1492,21 @@ class Renderer(
         var recoverable = 0
         val gain = currentGain()
         val shading = meta.shading?.takeIf { meta.shadingCols > 0 && meta.shadingRows > 0 && it.size >= meta.shadingCols * meta.shadingRows * 4 }
-        for (gy in 1..GRID_ROWS) for (gx in 1..GRID_COLS) {
-            // Green on a red row: red's row, the other column parity.
-            val x = ((w * gx / (GRID_COLS + 1)) and 1.inv()) + (1 - rx)
+        for (gy in 1..GRID_ROWS) {
             val y = ((h * gy / (GRID_ROWS + 1)) and 1.inv()) + ry
-            val v = ((buf.getShort(y * plane.rowStride + x * 2).toInt() and 0xFFFF) - black) / range
-            sum += Math.log(v.coerceAtLeast(0f) + 1e-4)
-            if (v > 0.9f) clipped++ else if (v * gain > 2f) recoverable++
-            gridX[n] = v
-            gridShade[n] = if (shading == null) 1f else
-                shading[((gy * meta.shadingRows / (GRID_ROWS + 1)) * meta.shadingCols + gx * meta.shadingCols / (GRID_COLS + 1)) * 4 + 1].coerceAtLeast(1f)
-            n++
+            pixels.position(y * strideShorts)
+            pixels.get(gridLine, 0, w)
+            for (gx in 1..GRID_COLS) {
+                // Green on a red row: red's row, the other column parity.
+                val x = ((w * gx / (GRID_COLS + 1)) and 1.inv()) + (1 - rx)
+                val v = ((gridLine[x].toInt() and 0xFFFF) - black) / range
+                sum += Math.log(v.coerceAtLeast(0f) + 1e-4)
+                if (v > 0.9f) clipped++ else if (v * gain > 2f) recoverable++
+                gridX[n] = v
+                gridShade[n] = if (shading == null) 1f else
+                    shading[((gy * meta.shadingRows / (GRID_ROWS + 1)) * meta.shadingCols + gx * meta.shadingCols / (GRID_COLS + 1)) * 4 + 1].coerceAtLeast(1f)
+                n++
+            }
         }
         rawClipFraction = clipped.toFloat() / n
         recoverableClipFraction = recoverable.toFloat() / n

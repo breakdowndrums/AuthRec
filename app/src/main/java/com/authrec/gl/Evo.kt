@@ -172,6 +172,7 @@ class Evo {
     private val avg = Measure()
     private var started = false
     private var wished = false
+    private var sinceSearch = 0
     private var viewTarget = 0f
     private var viewHeld = 0f
     private var viewSpeed = 0f
@@ -209,14 +210,20 @@ class Evo {
             started = true
             // The wish stays where it is until another shift is clearly better: a sky at the edge of
             // what can be held flipped between −2 and −0.3 as the light drifted (X14, 2026-11-12).
-            val best = bestView(gain, tone, allowPush)
-            if (!wished || viewCost(gain, tone, viewWanted) - viewCost(gain, tone, best) > STICK) viewWanted = best
-            wished = true
-            sensorWanted = (sensorActualEv + bestSensor(noiseFloor, sensorActualEv, max(viewWanted, 0f), sensorLo, sensorHi,
-                log2(gain / recordedWhite) + viewWanted))
-                .coerceIn(max(-MAX_DOWN, sensorLo), min(MAX_UP, sensorHi))
-            blownNow = blown(gain, tone, viewEv)
-            blownWithout = blown(gain, tone, 0f)
+            // The search over shifts every third frame (10 a second): its answer is calmed over
+            // most of a second below, and every frame it cost the GL thread ~5 ms on a warm X14's
+            // debug build (a quarter of a 4K frame's time there).
+            if (!wished || ++sinceSearch >= SEARCH_EVERY) {
+                sinceSearch = 0
+                val best = bestView(gain, tone, allowPush)
+                if (!wished || viewCost(gain, tone, viewWanted) - viewCost(gain, tone, best) > STICK) viewWanted = best
+                wished = true
+                sensorWanted = (sensorActualEv + bestSensor(noiseFloor, sensorActualEv, max(viewWanted, 0f), sensorLo, sensorHi,
+                    log2(gain / recordedWhite) + viewWanted))
+                    .coerceIn(max(-MAX_DOWN, sensorLo), min(MAX_UP, sensorHi))
+                blownNow = blown(gain, tone, viewEv)
+                blownWithout = blown(gain, tone, 0f)
+            }
         } else {
             started = false
             wished = false
@@ -394,6 +401,8 @@ class Evo {
 
     companion object {
         const val BINS = 64
+        /** Frames between searches for the best shift (see [update]). */
+        private const val SEARCH_EVERY = 3
         /** Bins are quarter stops from 14 stops under the clip point to 2 over (shading gain lifts corners past it). */
         private const val LOW = -14f
         private const val BIN = 0.25f

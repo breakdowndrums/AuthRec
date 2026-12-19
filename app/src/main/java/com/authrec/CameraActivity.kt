@@ -133,6 +133,12 @@ class CameraActivity : Activity() {
     /** The taps at REC, stop, pause and a photo (Settings → Haptics). */
     internal var haptics = true
         private set
+    /**
+     * Looks with hard steps between neighbouring colours are shown, recorded and photographed
+     * with those steps spread out (LutSoften; Settings → Hard looks). Smooth looks aren't changed.
+     */
+    internal var lutSoften = false
+        private set
     /** A photo's burst is being taken: the shutter, lenses and modes wait for it (saving doesn't hold them). */
     internal var photoBusy = false
         private set
@@ -426,6 +432,7 @@ class CameraActivity : Activity() {
         photo = !simple && prefs.getBoolean("photo", false)
         photoRaw = prefs.getBoolean("photoRaw", false)
         haptics = prefs.getBoolean("haptics", true)
+        lutSoften = prefs.getBoolean("lutSoften", false)
         photoNr = prefs.getInt("photoNr", 2).coerceIn(0, 3)
         photoTexture = prefs.getInt("photoTexture", 0)
         photoClarity = prefs.getInt("photoClarity", 0)
@@ -477,6 +484,7 @@ class CameraActivity : Activity() {
             .putBoolean("photo", photo)
             .putBoolean("photoRaw", photoRaw)
             .putBoolean("haptics", haptics)
+            .putBoolean("lutSoften", lutSoften)
             .putInt("photoNr", photoNr)
             .putInt("photoTexture", photoTexture)
             .putInt("photoClarity", photoClarity)
@@ -1016,6 +1024,13 @@ class CameraActivity : Activity() {
 
     internal fun setHaptics(on: Boolean) {
         haptics = on
+        settingsChanged()
+    }
+
+    internal fun setLutSoften(on: Boolean) {
+        if (on == lutSoften) return
+        lutSoften = on
+        applyView()
         settingsChanged()
     }
 
@@ -3119,8 +3134,13 @@ class CameraActivity : Activity() {
                 .getOrNull()
         }
         r.lutInput = (views.getOrNull(viewIndex) as? ViewEntry.CubeFile)?.let { lutInputOf(it.file) }
-        r.setLut(lut)
-        viewLut = lut
+        val shown = if (lutSoften) lut?.let { com.authrec.color.LutSoften.soften(it) } else lut
+        if (shown !== lut) EventLog.log("Look %s softened: steps of up to %.2f a node now %.2f".format(
+            lut?.name, com.authrec.color.LutSoften.maxStep(lut!!), com.authrec.color.LutSoften.maxStep(shown!!)))
+        r.setLut(shown)
+        viewLut = shown
+        hardChecks = 0
+        hardSeen = 0
         applyEvo()
     }
 
@@ -3139,6 +3159,7 @@ class CameraActivity : Activity() {
         droppedFrames = stats.droppedWhileRecording
         lastEffectiveIso = effectiveIso
         maybeSuggestEdr()
+        maybeSuggestSoften()
         ui.onStats()
         info.text = unbroken(buildString {
             heatNote()?.let { append(it) }
@@ -3218,6 +3239,38 @@ class CameraActivity : Activity() {
         showEdrHint()
     }
 
+    /** Stats updates since the look changed, and checks in a row that found the scene in its hard steps. */
+    private var hardChecks = 0
+    private var hardSeen = 0
+
+    private fun softenHintKey() = "softenHint:" + (views.getOrNull(viewIndex)?.label ?: "")
+
+    /**
+     * Once per look: when the look in use has hard steps between neighbouring colours and a good
+     * part of the scene sits in them (flat patches with hard borders; LutSoften), offer to soften
+     * the look. Checked every third stats update, on a small copy of one frame, and only until
+     * the look has had its hint.
+     */
+    private fun maybeSuggestSoften() {
+        val r = renderer ?: return
+        if (lutSoften || viewLut == null || recorder != null || photoBusy || !r.lookHasHardSteps) return
+        if (++hardChecks % 3 != 0 || prefs.getBoolean(softenHintKey(), false)) return
+        val key = softenHintKey()
+        r.measureHardSteps { share ->
+            runOnUiThread {
+                if (key != softenHintKey() || lutSoften) return@runOnUiThread
+                hardSeen = if (share > SOFTEN_HINT_SHARE) hardSeen + 1 else 0
+                if (hardSeen < 2) return@runOnUiThread
+                prefs.edit().putBoolean(key, true).apply()
+                EventLog.log("Suggested softening the look (%.0f%% of the view in its hard steps)".format(share * 100))
+                showSoftenHint()
+            }
+        }
+    }
+
+    private fun showSoftenHint() = ui.showHint("This look has hard steps between colours, and they show in this scene as flat patches.",
+        "Soften the look", onAction = { setLutSoften(true) })
+
     private fun showEdrHint() = ui.showHint("Bright parts are blowing out. eDR brings them back and lifts the shadows a little.",
         "Turn on eDR", onAction = { setEdr(true) })
 
@@ -3248,7 +3301,8 @@ class CameraActivity : Activity() {
      * ui = glass | classic (rebuilds the screen),
      * edrhint = reset (the one-time eDR suggestion may come again) | show (show it now),
      * aspect = 4:3 | 16:9 | 2:1 | 2.39:1 (recorded frame), glasstiming = true (log the backdrop's GPU time),
-     * pipetiming = true (log each pipeline stage's time, with glFinish between them),
+     * pipetiming = true (log each pipeline stage's time, with glFinish between them; pipefinish = false: without it,
+     * the GL thread's own time per stage),
      * nrdebug = true (log colour NR's frame-wide motion measure every 30 frames),
      * bakedview = false (view math per pixel instead of the baked view LUT, to compare),
      * recdebug = split | dropkey | bars | off (encoder output handling: deliver frames in pieces /
@@ -3272,7 +3326,8 @@ class CameraActivity : Activity() {
      * presetshare = name (write it as a file and open the share sheet), presetimport = uri (import that file),
      * turn = 0 | 90 | 180 | 270 (`--ei`: as if the phone were held that many degrees clockwise from landscape: the
      * screen turns; -1 = follow the sensor again), layerturn = the same for the controls' layer alone (as before 2026-12-19),
-     * torch = true|false (`--ez`), haptics = true|false (`--ez`: the taps at REC, stop, pause and a photo).
+     * torch = true|false (`--ez`), haptics = true|false (`--ez`: the taps at REC, stop, pause and a photo),
+     * lutsoften = true|false (`--ez`: hard looks softened), softenhint = reset | show (the offer to soften a look).
      */
     private fun handleCommands(intent: Intent?) {
         // Launchers add their own extras (Xiaomi's sends e.g. "profile"); only adb-style intents
@@ -3357,6 +3412,11 @@ class CameraActivity : Activity() {
         if (extras.containsKey("explog")) renderer?.expLogFrames = extras.getInt("explog")
         if (extras.containsKey("evodim")) renderer?.evoDimWeight = extras.getFloat("evodim")
         if (extras.getBoolean("evodump")) info.postDelayed({ renderer?.evoDump = true }, 3000)
+        if (extras.containsKey("lutsoften")) setLutSoften(extras.getBoolean("lutsoften"))
+        when (extras.getString("softenhint")) {
+            "reset" -> prefs.edit().apply { prefs.all.keys.filter { it.startsWith("softenHint:") }.forEach { remove(it) } }.apply()
+            "show" -> showSoftenHint()
+        }
         when (extras.getString("edrhint")) {
             "reset" -> prefs.edit().remove("edrHintShown").apply()
             "show" -> showEdrHint()
@@ -3374,6 +3434,7 @@ class CameraActivity : Activity() {
         if (extras.containsKey("fullpreview")) renderer?.previewFullRes = extras.getBoolean("fullpreview")
         if (extras.containsKey("glasstiming")) renderer?.glassTiming = extras.getBoolean("glasstiming")
         if (extras.containsKey("pipetiming")) renderer?.pipeTiming = extras.getBoolean("pipetiming")
+        if (extras.containsKey("pipefinish")) renderer?.pipeFinish = extras.getBoolean("pipefinish")
         if (extras.containsKey("nrdebug")) renderer?.nrDebug = extras.getBoolean("nrdebug")
         if (extras.containsKey("nightiso")) renderer?.nightKneeIso = extras.getInt("nightiso").toFloat()
         if (extras.containsKey("bakedview")) renderer?.bakeViewLut = extras.getBoolean("bakedview")
@@ -3492,6 +3553,8 @@ class CameraActivity : Activity() {
         const val EDR_SHADOWS = 30
         /** Share of the view blown out (but held by the RAW) that makes Simple suggest eDR. */
         private const val EDR_HINT_CLIP = 0.04f
+        /** Share of the view in a look's hard steps from which softening is offered. */
+        private const val SOFTEN_HINT_SHARE = 0.03f
         /** ± range of the EV slider. */
         const val EV_RANGE = 8f
         /** Half-size of a tapped contrast-AF region (0..1 of the image; the measure weights its centre). */
