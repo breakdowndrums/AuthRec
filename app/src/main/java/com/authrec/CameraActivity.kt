@@ -137,6 +137,13 @@ class CameraActivity : Activity() {
     internal var haptics = true
         private set
     /**
+     * Zooming past the next lens's field of view switches to it, also inside a clip (Settings →
+     * Zoom changes lens; owner: "feel like that could be a toggle, automatically enabled"). Off:
+     * the zoom stays on the lens in use.
+     */
+    internal var zoomLens = true
+        private set
+    /**
      * Looks with hard steps between neighbouring colours are shown, recorded and photographed
      * with those steps spread out (LutSoften; Settings → Hard looks). Smooth looks aren't changed.
      */
@@ -440,6 +447,7 @@ class CameraActivity : Activity() {
         photo = !simple && prefs.getBoolean("photo", false)
         photoRaw = prefs.getBoolean("photoRaw", false)
         haptics = prefs.getBoolean("haptics", true)
+        zoomLens = prefs.getBoolean("zoomLens", true)
         lutSoften = prefs.getBoolean("lutSoften", false)
         photoNr = prefs.getInt("photoNr", 2).coerceIn(0, 3)
         photoTexture = prefs.getInt("photoTexture", 0)
@@ -493,6 +501,7 @@ class CameraActivity : Activity() {
             .putBoolean("photo", photo)
             .putBoolean("photoRaw", photoRaw)
             .putBoolean("haptics", haptics)
+            .putBoolean("zoomLens", zoomLens)
             .putBoolean("lutSoften", lutSoften)
             .putInt("photoNr", photoNr)
             .putInt("photoTexture", photoTexture)
@@ -1124,6 +1133,11 @@ class CameraActivity : Activity() {
 
     internal fun setHaptics(on: Boolean) {
         haptics = on
+        settingsChanged()
+    }
+
+    internal fun setZoomLens(on: Boolean) {
+        zoomLens = on
         settingsChanged()
     }
 
@@ -2259,7 +2273,8 @@ class CameraActivity : Activity() {
     /**
      * Digital zoom on the lens in use (Renderer.zoom): 1 = the lens's whole frame. A pinch on the
      * picture or a drag along the lens chips moves it; past the next lens's field of view that
-     * lens takes over at the matching zoom, and under 1 the shorter one does (between recordings).
+     * lens takes over at the matching zoom, and under 1 the shorter one does ([zoomLens]; inside a
+     * clip too, as a lens change there).
      */
     internal var zoom = 1f
         private set
@@ -2282,10 +2297,16 @@ class CameraActivity : Activity() {
         val cur = lenses.getOrNull(lensIndex) ?: return
         if (photoBusy || scanning) return
         val z = wish.coerceIn(0.5f, MAX_ZOOM)
-        // Not while recording: a lens change holds the picture for a second and a half there, which
-        // a zoom shouldn't do unasked (a tap on the lens does it).
-        val mayChangeLens = recorder == null && !stopping && !warmingUp && !cur.front &&
-            SystemClock.elapsedRealtime() - lensHandoverMs > 900
+        // Inside a clip the change is switchLens's lens change, which holds the picture for about
+        // a second (the X14 can't run two back cameras at once): so it waits longer before the
+        // next one, and going back to the shorter lens takes a firmer pinch out (the wish runs
+        // under 1 while the picture stays at the whole frame), or a zoom wobbling round the
+        // crossover would hold the picture again and again. Not while the ISP source records (no
+        // lens change there) or a lens change is still under way.
+        val inClip = recorder != null
+        val mayChangeLens = zoomLens && !stopping && !warmingUp && !cur.front &&
+            (!inClip || (recording && !ispRunning && pendingHandover == null)) &&
+            SystemClock.elapsedRealtime() - lensHandoverMs > (if (inClip) 2000 else 900)
         if (mayChangeLens) {
             val back = lensOrder().filter { !lenses[it].front }
             val pos = back.indexOf(lensIndex)
@@ -2293,11 +2314,11 @@ class CameraActivity : Activity() {
             val shorter = back.getOrNull(pos - 1)
             if (pos >= 0 && longer != null) {
                 val ratio = lenses[longer].equivFocalMm / cur.equivFocalMm
-                if (ratio > 1.05f && z >= ratio) return handOverTo(longer, z / ratio)
+                if (ratio > 1.05f && z >= ratio && handOverTo(longer, z / ratio)) return
             }
-            if (pos >= 0 && shorter != null && z < 0.94f) {
+            if (pos >= 0 && shorter != null && z < (if (inClip) 0.85f else 0.94f)) {
                 val ratio = cur.equivFocalMm / lenses[shorter].equivFocalMm
-                if (ratio > 1.05f) return handOverTo(shorter, z * ratio)
+                if (ratio > 1.05f && handOverTo(shorter, z * ratio)) return
             }
         }
         zoomWish = z
@@ -2307,12 +2328,18 @@ class CameraActivity : Activity() {
         ui.onZoom()
     }
 
-    private fun handOverTo(index: Int, z: Float) {
+    /** Lens [index] takes over at zoom [z]; false (zoom untouched) when switchLens declined. */
+    private fun handOverTo(index: Int, z: Float): Boolean {
+        val before = zoom to zoomWish
         lensHandoverMs = SystemClock.elapsedRealtime()
         zoomWish = z.coerceIn(1f, MAX_ZOOM)
         zoom = zoomWish
-        EventLog.log("Zoom hands over to ${lenses[index].label} at %.2f×".format(zoom))
+        EventLog.log("Zoom hands over to ${lenses[index].label} at %.2f×${if (recorder != null) " (in the clip)" else ""}".format(zoom))
         switchLens(index, keepZoom = true)
+        if (lensIndex == index) return true
+        zoom = before.first
+        zoomWish = before.second
+        return false
     }
 
     /** Switches to lens [index] with a fresh start (failure count, session layout). */
@@ -4062,6 +4089,7 @@ class CameraActivity : Activity() {
         if (extras.containsKey("photoshake")) Renderer.debugPhotoShake = extras.getInt("photoshake")
         if (extras.containsKey("photoedge")) Renderer.debugPhotoEdge = extras.getBoolean("photoedge")
         if (extras.containsKey("haptics")) setHaptics(extras.getBoolean("haptics"))
+        if (extras.containsKey("zoomlens")) setZoomLens(extras.getBoolean("zoomlens"))
         if (extras.containsKey("photonr")) setPhotoNr(extras.getInt("photonr"))
         if (extras.containsKey("photonrold")) Renderer.debugPhotoNrOld = extras.getBoolean("photonrold")
         if (extras.containsKey("photodemosaic")) Renderer.debugPhotoDemosaic = extras.getBoolean("photodemosaic")

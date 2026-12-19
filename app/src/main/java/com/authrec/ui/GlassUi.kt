@@ -1041,6 +1041,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
 
         // App.
         into = app.content
+        // Zooming past the next lens's field of view switches to it (in a clip too), or stays on this lens.
+        choice("Zoom changes lens", false, listOf("On" to true, "Off" to false), { a.zoomLens }) { a.setZoomLens(it) }
         choice("Haptics", false, listOf("On" to true, "Off" to false), { a.haptics }) { a.setHaptics(it) }
         choice("Layout", false, listOf("Glass" to false, "Classic" to true), { a.classicUi }) { a.setClassicUi(it) }
         divider(false)
@@ -1205,6 +1207,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         choice("EVO", false, listOf("Gentle" to 0, "Balanced" to 1, "Strong" to 2, "Extra" to 3), { a.evoStrength }) { a.setEvoStrength(it) }
         // Looks that jump between neighbouring colours (LutSoften): as made, or with the jumps spread out.
         choice("Hard looks", false, listOf("As made" to false, "Softened" to true), { a.lutSoften }) { a.setLutSoften(it) }
+        choice("Zoom changes lens", false, listOf("On" to true, "Off" to false), { a.zoomLens }) { a.setZoomLens(it) }
         choice("Haptics", false, listOf("On" to true, "Off" to false), { a.haptics }) { a.setHaptics(it) }
         choice("Layout", false, listOf("Glass" to false, "Classic" to true), { a.classicUi }) { a.setClassicUi(it) }
         fun buttons(pro: Boolean, vararg items: Pair<String, () -> Unit>) {
