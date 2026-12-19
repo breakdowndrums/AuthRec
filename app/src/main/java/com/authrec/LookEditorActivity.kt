@@ -140,7 +140,9 @@ class LookEditorActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // The way up the camera's screen was; from then on the phone's pose (below), where the camera's does.
-        requestedOrientation = intent.getIntExtra(EXTRA_ORIENTATION, ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE)
+        // (An opener that never set one has "unspecified", which would hand the choice to the system.)
+        requestedOrientation = intent.getIntExtra(EXTRA_ORIENTATION, ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
+            .takeIf { it != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED } ?: ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         intent.getStringExtra(EXTRA_PROFILE)?.let { name -> runCatching { LogProfile.valueOf(name) }.onSuccess { profile = it } }
         intent.getStringExtra(EXTRA_LOOK)?.let { path ->
             runCatching { Look.load(File(path)) }.onSuccess {
@@ -279,6 +281,7 @@ class LookEditorActivity : Activity() {
             addView(hint, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START).apply {
                 setMargins(dp(8), dp(8), dp(8), dp(8))
             })
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> placeHint() }
         }
         showHint()
 
@@ -439,6 +442,14 @@ class LookEditorActivity : Activity() {
         main.removeCallbacks(clearMessage)
         if (!stay) main.postDelayed(clearMessage, 4500)
         showHint()
+    }
+
+    /** The line sits in the picture's own corner, not the corner of the room left for it. */
+    private fun placeHint() {
+        if (sourceW == 0 || pictureBox.width == 0) return
+        val scale = minOf(pictureBox.width / sourceW.toFloat(), pictureBox.height / sourceH.toFloat())
+        hint.translationX = (pictureBox.width - sourceW * scale) / 2
+        hint.translationY = -(pictureBox.height - sourceH * scale) / 2
     }
 
     private fun showHint() {
@@ -794,6 +805,8 @@ class LookEditorActivity : Activity() {
             }
         }
         image.clipToOutline = true
+        image.invalidateOutline()
+        placeHint()
         render()
     }
 
