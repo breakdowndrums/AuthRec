@@ -152,6 +152,8 @@ class RawCamera(
 
     /** Capture results in the current session, and when the current open was requested (elapsedRealtime). */
     @Volatile var resultsSeen = 0
+    private var activeLens: String? = null
+    private var activeLensChanges = 0
         private set
     @Volatile var openRequestedMs = 0L
         private set
@@ -760,6 +762,17 @@ class RawCamera(
                 EventLog.log("$name: first frame ${sinceOpenMs()} ms after opening" +
                     (result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)?.let { ", active lens $it" } ?: "") +
                     (if (hasOis) ", OIS " + if (result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE) == CaptureResult.LENS_OPTICAL_STABILIZATION_MODE_ON) "on" else "off" else ""))
+            }
+            // A logical camera changing the sensor behind it re-arranges its pipeline while our RAW
+            // stream runs (X14 2.6x through camera 5: slow and choppy in the hand, never on a desk):
+            // each change goes to the log, the first twenty of a session.
+            val active = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+            if (resultsSeen == 1) {
+                activeLens = active
+                activeLensChanges = 0
+            } else if (active != activeLens) {
+                if (++activeLensChanges <= 20) EventLog.log("$name: the logical camera went from lens $activeLens to $active (frame $resultsSeen, ${sinceOpenMs()} ms after opening)")
+                activeLens = active
             }
             val now = SystemClock.elapsedRealtime()
             if (now - afLogged > (if (afVerbose) 0 else 2000)) {
