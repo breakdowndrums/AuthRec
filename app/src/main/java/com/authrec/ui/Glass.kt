@@ -564,7 +564,9 @@ internal class UiKit(val context: Context, val glass: Boolean) {
                 setTextColor(Glass.TEXT_DIM)
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 gravity = Gravity.CENTER
-                isSingleLine = true
+                // Not isSingleLine: a centred single-line TextView scrolls itself half a million
+                // pixels sideways, and the pill, placed from the cell's rectangle, slid off after it.
+                maxLines = 1
                 setPadding(context.dp(if (tabs) 16 else 11), context.dp(if (tabs) 7 else 6), context.dp(if (tabs) 16 else 11), context.dp(if (tabs) 7 else 6))
                 setOnClickListener { onPick(i) }
                 pressAnimation(this)
