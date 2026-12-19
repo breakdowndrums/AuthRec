@@ -41,6 +41,12 @@ private const val SHEET_PAD_DP = 18
  */
 internal var tabbedSettings = true
 
+/**
+ * adb `--es fakelenses "0.6x,1x,2.6x"`: the lens control drawn for these back lenses instead of the
+ * phone's (a tap only moves the pill), to look at one, three or four lenses on any device.
+ */
+internal var fakeLensLabels: List<String>? = null
+
 /** The tab the settings sheet was left on; it reopens there until the app's process ends. */
 private var lastSettingsTab = 0
 
@@ -79,8 +85,11 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     /** Width of a slider's label: the longest, "LUT strength 100%", is 105 dp. */
     private val sliderLabelW = a.dp(112)
     private val recSize = a.dp(78)
-    /** The record button sits a little below the middle, where the right thumb rests. */
-    private val recTop = screenH / 2 + a.dp(24) - recSize / 2
+    /**
+     * The record button's centre is the screen's middle, level with the EV slider's knob at 0
+     * beside it (it sat 24 dp lower, for the thumb, and looked misaligned: owner, 2026-12-19).
+     */
+    private val recTop = screenH / 2 - recSize / 2
     private val lensTop = a.dp(14)
     /** Width of the ISO / shutter dials (declared before the panels that use it). */
     private val dialWidth = minOf(a.dp(520), imageW - a.dp(60))
@@ -115,7 +124,9 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         contentDescription = "Torch"
     }
     private var lensKeys = emptyList<String>()
-    private val lensChips = mutableMapOf<Int, Button>()
+    /** Which of [fakeLensLabels] is "in use" (their chips are keyed -1, -2, …). */
+    private var fakeLens = -2
+    private val lensChips = mutableMapOf<Int, TextView>()
     /** Back lens to return to from the front camera. */
     private var lastBack: String? = null
 
@@ -611,7 +622,6 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         // Right margin: the EV slider against the image, then the lens column / record / flip.
         place(a.exposureSlider, sliderW + ExposureSlider.LABEL_ROOM, (screenH * 0.66f).toInt(), Gravity.CENTER_VERTICAL or end, right = rightColumnW)
         place(recordButton, recSize, recSize, top or end, right = (rightColumnW - recSize) / 2, top = recTop)
-        place(lensColumn, rightColumnW, WRAP_CONTENT, top or end, top = lensTop)
         val roundRight = (rightColumnW - a.dp(46)) / 2
         place(flipButton, a.dp(46), a.dp(46), bottom or end, right = roundRight, bottom = a.dp(18))
         place(pauseButton, a.dp(46), a.dp(46), bottom or end, right = roundRight, bottom = a.dp(18))
@@ -680,7 +690,6 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
 
         val recCentre = imgBottom + below / 2 + a.dp(10)
         place(recordButton, recSize, recSize, top or centreH, top = recCentre - recSize / 2)
-        place(lensColumn, WRAP_CONTENT, WRAP_CONTENT, top or centreH, top = imgBottom + a.dp(10))
         val beside = w / 2 + recSize / 2  // right of the record button
         val roundLeft = beside + (w - beside - a.dp(46)) / 2
         place(flipButton, a.dp(46), a.dp(46), top or start, left = roundLeft, top = recCentre - a.dp(23))
@@ -1216,47 +1225,74 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     private fun lensChipText(label: String) = label.split(" ").let { parts -> parts.firstOrNull { it.endsWith("MP") } ?: parts[0] }.replace("x", "×")
 
     private fun rebuildLenses() {
-        val order = a.lensOrder().filter { !a.lenses[it].front }
-        val keys = order.map { a.lenses[it].key }
+        val fake = fakeLensLabels
+        val order = fake?.indices?.map { -1 - it } ?: a.lensOrder().filter { !a.lenses[it].front }
+        val keys = fake?.map { "fake $it" } ?: order.map { a.lenses[it].key }
+        fun label(i: Int) = if (i < 0) fake!![-1 - i] else a.lenses[i].label
+        fun pick(i: Int) {
+            if (i < 0) { fakeLens = i; update() } else if (i != a.lensIndex) a.switchLens(i)
+        }
         if (keys == lensKeys && lensChips.size == order.size) return
         lensKeys = keys
         lensColumn.reset()
         lensColumn.removeAllViews()
         lensChips.clear()
-        // Upright: one row over the record button.
-        lensColumn.orientation = if (upright) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-        if (upright) {
-            order.forEachIndexed { k, i ->
-                val chip = roundChip(lensChipText(a.lenses[i].label)) { if (i != a.lensIndex) a.switchLens(i) }
-                chip.setOnLongClickListener { a.showLensMenu(it); true }
-                lensChips[i] = chip
-                lensColumn.addView(chip, LinearLayout.LayoutParams(a.dp(44), a.dp(44)).apply { if (k > 0) marginStart = a.dp(10) })
-            }
-            if (order.isEmpty()) lensColumn.addView(kit.button("Lens") { a.showLensMenu(lensColumn) })
+        val imgBottom = side + imageW  // upright: the image's lower edge
+        if (order.isEmpty()) {
+            lensColumn.background = null
+            lensColumn.setPadding(0, 0, 0, 0)
+            lensColumn.addView(kit.button("Lens") { a.showLensMenu(lensColumn) })
+            if (upright) place(lensColumn, WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = imgBottom + a.dp(10))
+            else place(lensColumn, rightColumnW, WRAP_CONTENT, Gravity.TOP or Gravity.END, top = lensTop)
             return
         }
-        // The chips fit between the top edge and the record button, keeping a clear gap above it so
-        // a lens tap can't land on record. A short screen (15 Ultra: ~384 dp tall) or a fourth back
-        // lens would squeeze one column below a comfortable size, so then they go two abreast.
-        val gap = a.dp(7)
-        val room = recTop - a.dp(16) - lensTop
-        val n = order.size.coerceAtLeast(1)
-        val cols = if (n == 1 || room / n - gap >= a.dp(40)) 1 else 2
-        val rows = (n + cols - 1) / cols
-        val size = minOf(a.dp(44), room / rows - gap, (rightColumnW - gap) / cols - gap)
-        order.chunked(cols).forEach { rowLenses ->
-            val row = LinearLayout(a).apply { orientation = LinearLayout.HORIZONTAL }
-            rowLenses.forEachIndexed { k, i ->
-                val chip = roundChip(lensChipText(a.lenses[i].label)) { if (i != a.lensIndex) a.switchLens(i) }
-                chip.setOnLongClickListener { a.showLensMenu(it); true }
-                lensChips[i] = chip
-                row.addView(chip, LinearLayout.LayoutParams(size, size).apply { if (k > 0) marginStart = gap })
-            }
-            lensColumn.addView(row, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { bottomMargin = gap })
+        // One track with the lenses as its segments and the pill sliding between them (the
+        // settings rows' control, top-level here: one glass shape instead of a chip per lens).
+        // No gaps, so three fit one column above the record button now that it sits in the
+        // middle: X14 131 dp of room, 15 Ultra 123. The room ends 16 dp above the button, so a
+        // lens tap can't land on record. Segments under 36 dp (a fourth back lens) go two abreast.
+        val pad = a.dp(3)
+        val n = order.size
+        val cols: Int
+        val cellW: Int
+        val cellH: Int
+        if (upright) {
+            // A row over the record button.
+            cols = n
+            cellW = minOf(a.dp(48), (screenH - a.dp(48) - 2 * pad) / n)
+            cellH = a.dp(40)
+        } else {
+            val room = recTop - a.dp(16) - lensTop - 2 * pad
+            cols = if (room / n >= a.dp(36)) 1 else 2
+            cellW = minOf(a.dp(46), (rightColumnW - a.dp(8) - 2 * pad) / cols)
+            cellH = minOf(a.dp(44), room / ((n + cols - 1) / cols))
         }
-        if (order.isEmpty()) {
-            lensColumn.addView(kit.button("Lens") { a.showLensMenu(lensColumn) })
+        lensColumn.orientation = if (upright) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        lensColumn.background = GlassDrawable((minOf(cellW, cellH) / 2 + pad).toFloat()).apply { baseColor = Glass.TRACK }
+        lensColumn.setPadding(pad, pad, pad, pad)
+        fun cell(i: Int) = TextView(a).apply {
+            text = lensChipText(label(i))
+            textSize = 13f
+            setTextColor(Glass.TEXT)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setShadowLayer(3f, 0f, 1f, 0x80000000.toInt())
+            gravity = Gravity.CENTER
+            maxLines = 1
+            setOnClickListener { pick(i) }
+            setOnLongClickListener { a.showLensMenu(it); true }
+            UiKit.pressAnimation(this)
+            lensChips[i] = this
         }
+        if (cols == 1 || upright) order.forEach { lensColumn.addView(cell(it), LinearLayout.LayoutParams(cellW, cellH)) }
+        else order.chunked(cols).forEach { rowLenses ->
+            lensColumn.addView(LinearLayout(a).apply {
+                orientation = LinearLayout.HORIZONTAL
+                rowLenses.forEach { addView(cell(it), LinearLayout.LayoutParams(cellW, cellH)) }
+            }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        }
+        val trackW = cols * cellW + 2 * pad
+        if (upright) place(lensColumn, WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = imgBottom + a.dp(10))
+        else place(lensColumn, WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END, right = (rightColumnW - trackW) / 2, top = lensTop)
     }
 
     private fun flipCamera() {
@@ -1313,9 +1349,12 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         rebuildLenses()
         val current = a.lenses.getOrNull(a.lensIndex)
         if (current != null && !current.front) lastBack = current.key
-        lensChips.values.forEach { it.isEnabled = !busy && !a.scanning }
+        lensChips.values.forEach {
+            it.isEnabled = !busy && !a.scanning
+            it.alpha = if (it.isEnabled) 1f else 0.45f
+        }
         // The accent pill rides from the old lens to the new one (none on the front camera).
-        lensColumn.select(lensChips[a.lensIndex])
+        lensColumn.select(lensChips[if (fakeLensLabels != null) fakeLens else a.lensIndex])
         flipButton.visibility = if (a.lenses.any { it.front } && !recording) View.VISIBLE else View.GONE
         kit.setOn(flipButton, current?.front == true)
         pauseButton.visibility = if (recording) View.VISIBLE else View.GONE

@@ -3308,6 +3308,7 @@ class CameraActivity : Activity() {
      * turn = 0 | 90 | 180 | 270 (`--ei`: as if the phone were held that many degrees clockwise from landscape: the
      * screen turns; -1 = follow the sensor again), layerturn = the same for the controls' layer alone (as before 2026-12-19),
      * torch = true|false (`--ez`), haptics = true|false (`--ez`: the taps at REC, stop, pause and a photo),
+     * fakelenses = "0.6x,1x,2.6x" | off (Glass's lens control drawn for these back lenses, to look at its layout),
      * settingssheet = 1 | 0 (`--ei`: Glass's settings sheet with tabs, or the flat list before 2026-12-19, to compare;
      * until the process ends. On a running app the screen is rebuilt for it and the intent's other extras are dropped:
      * send them in a second command).
@@ -3447,6 +3448,7 @@ class CameraActivity : Activity() {
         if (extras.containsKey("fakeheat")) {
             info.postDelayed({ onHeat(extras.getFloat("fakeheat"), thermalStatus) }, extras.getInt("fakeheatdelay", 500).toLong())
         }
+        extras.getString("fakelenses")?.let { v -> com.authrec.ui.fakeLensLabels = if (v == "off") null else v.split(",").map { it.trim() } }
         savePrefs()
         updateUi()
         extras.getString("aspect")?.let { v -> FrameAspect.entries.firstOrNull { it.label == v || it.name == v }?.let { setAspect(it) } }
