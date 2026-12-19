@@ -101,7 +101,12 @@ data class LookParams(
 /** A named look; user looks live as `<name>.look.json` in the app's luts folder. */
 data class Look(val name: String, val params: LookParams, val file: File? = null) {
 
-    fun toLut(profile: LogProfile, size: Int = 33): CubeLut = Looks.bake(name, params, profile, size)
+    /** The look as a LUT for [profile]'s log. The last one baked is kept: a lens switch asks for the same again. */
+    fun toLut(profile: LogProfile, size: Int = 33): CubeLut {
+        val key = Triple(this, profile, size)
+        synchronized(Look) { if (lastKey == key) lastLut?.let { return it } }
+        return Looks.bake(name, params, profile, size).also { synchronized(Look) { lastKey = key; lastLut = it } }
+    }
 
     fun save(dir: File): File {
         val f = File(dir, "${safeName(name)}$SUFFIX")
@@ -111,6 +116,8 @@ data class Look(val name: String, val params: LookParams, val file: File? = null
 
     companion object {
         const val SUFFIX = ".look.json"
+        private var lastKey: Triple<Look, LogProfile, Int>? = null
+        private var lastLut: CubeLut? = null
 
         fun load(f: File): Look {
             val j = JSONObject(f.readText())

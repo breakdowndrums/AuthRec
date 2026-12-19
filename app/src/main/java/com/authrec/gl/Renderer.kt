@@ -582,6 +582,22 @@ class Renderer(
     }
 
     /** [crop] (x, y, width, height; null = all) narrowed to its middle 1/[zoom]. */
+    /**
+     * adb recshake=px: the recorded frame wanders by up to that many pixels, as a hand-held lens
+     * does (a slow sway and a faster tremble), so a phone on a stand gives the encoder the moving
+     * picture it gets in the field. The frame is drawn 4 % closer to have the room.
+     */
+    private fun shaken(crop: FloatArray?, rec: Recording, timestampNs: Long): FloatArray? {
+        val px = debugShakePx
+        if (px <= 0) return crop
+        val c = crop ?: floatArrayOf(0f, 0f, 1f, 1f)
+        val t = timestampNs / 1e9
+        val amp = minOf(px.toFloat() / rec.outW, 0.02f)
+        val dx = amp * (0.7 * Math.sin(2 * Math.PI * 1.3 * t) + 0.3 * Math.sin(2 * Math.PI * 7.1 * t + 1.0)).toFloat()
+        val dy = amp * (0.7 * Math.sin(2 * Math.PI * 0.9 * t + 2.0) + 0.3 * Math.sin(2 * Math.PI * 8.3 * t)).toFloat()
+        return floatArrayOf(c[0] + c[2] * (0.02f + dx), c[1] + c[3] * (0.02f + dy), c[2] * 0.96f, c[3] * 0.96f)
+    }
+
     private fun zoomed(crop: FloatArray?): FloatArray? {
         val z = zoom
         if (z <= 1.0005f) return crop
@@ -1575,7 +1591,7 @@ class Renderer(
         drawTexture(
             recFinish?.out ?: if (rec.bakeLut) target.view else target.log,
             rotationQuarterTurns = rec.quarterTurns,
-            crop = zoomed(rec.crop),
+            crop = shaken(zoomed(rec.crop), rec, timestamp),
             // A lens whose frame isn't the encoder's size (a clip carried over from another lens):
             // nearly 1:1, where plain bilinear makes the noise beat.
             smooth = zoom <= 1.0005f && beatsWithNoise(target.width * rec.crop[2] / rec.outW),
@@ -3261,6 +3277,8 @@ class Renderer(
         private const val WAIT_RECORDING = 5
         /** Debug (adb slowframe=ms): each recorded frame holds this thread that much longer, as a hot phone's GPU would. */
         @Volatile var debugSlowFrameMs = 0
+        /** See [shaken]. */
+        @Volatile var debugShakePx = 0
         /** Debug (adb photomerge=false): photos without the burst merge. */
         @Volatile var debugPhotoMerge = true
         /** Debug (adb photoalign=false): the burst merged without aligning its frames (as before 2026-11-02). */

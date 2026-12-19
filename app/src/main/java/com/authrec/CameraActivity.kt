@@ -3260,6 +3260,9 @@ class CameraActivity : Activity() {
         settingsChanged()
     }
 
+    private var softenedFrom: CubeLut? = null
+    private var softened: CubeLut? = null
+
     private fun applyView() {
         val r = renderer ?: return
         val lut = when (val v = views.getOrNull(viewIndex)) {
@@ -3271,9 +3274,18 @@ class CameraActivity : Activity() {
                 .getOrNull()
         }
         r.lutInput = (views.getOrNull(viewIndex) as? ViewEntry.CubeFile)?.let { lutInputOf(it.file) }
-        val shown = if (lutSoften) lut?.let { com.authrec.color.LutSoften.soften(it) } else lut
-        if (shown !== lut) EventLog.log("Look %s softened: steps of up to %.2f a node now %.2f".format(
-            lut?.name, com.authrec.color.LutSoften.maxStep(lut!!), com.authrec.color.LutSoften.maxStep(shown!!)))
+        // The same LUT softened once (a lens switch applies the view again, and the softening is
+        // a sixth of a second of work on the phone).
+        val shown = when {
+            !lutSoften || lut == null -> lut
+            softenedFrom === lut -> softened
+            else -> com.authrec.color.LutSoften.soften(lut).also {
+                softenedFrom = lut
+                softened = it
+                if (it !== lut) EventLog.log("Look %s softened: steps of up to %.2f a node now %.2f".format(
+                    lut.name, com.authrec.color.LutSoften.maxStep(lut), com.authrec.color.LutSoften.maxStep(it)))
+            }
+        }
         r.setLut(shown)
         viewLut = shown
         hardChecks = 0
@@ -3594,6 +3606,7 @@ class CameraActivity : Activity() {
         if (extras.containsKey("recsize")) debugRecSize = extras.getString("recsize")?.split("x")?.mapNotNull { it.toIntOrNull() }
             ?.takeIf { it.size == 2 && it[0] > 0 && it[1] > 0 }?.let { it[0] to it[1] }
         if (extras.containsKey("slowframe")) Renderer.debugSlowFrameMs = extras.getInt("slowframe")
+        if (extras.containsKey("recshake")) Renderer.debugShakePx = extras.getInt("recshake")
         if (extras.containsKey("photoframes")) debugPhotoFrames = extras.getInt("photoframes")
         if (extras.containsKey("photomerge")) Renderer.debugPhotoMerge = extras.getBoolean("photomerge")
         if (extras.containsKey("photoalign")) Renderer.debugPhotoAlign = extras.getBoolean("photoalign")
