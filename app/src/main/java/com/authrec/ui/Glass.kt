@@ -409,7 +409,7 @@ internal class SheetPager(context: Context) : android.widget.FrameLayout(context
             it.translationX = -dir * shift * v
         }
         current?.let {
-            it.alpha = ((v - 0.2f) / 0.8f).coerceIn(0f, 1f)
+            it.alpha = ((v - 0.4f) / 0.6f).coerceIn(0f, 1f)
             it.translationX = dir * shift * (1f - v)
         }
         if (fromHeight != targetHeight) requestLayout()
