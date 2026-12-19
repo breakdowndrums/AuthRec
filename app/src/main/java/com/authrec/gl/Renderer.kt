@@ -617,6 +617,38 @@ class Renderer(
      * hand-over), which the GPU's share per pass doesn't show.
      */
     @Volatile var pipeFinish = true
+    /**
+     * Debug (adb knock=N): parts of a frame's GPU work left out, to see what each costs at the
+     * clock the governor really runs (the picture is garbage, the rest of the load is real).
+     * Bits: 1 the RAW upload (the last frame stays), 2 the prep pass, 4 the encoder draw reads
+     * a 1×1 texture, 8 the develop pass, 16 the viewfinder's draw, 32 the develop pass's log
+     * goes to a 1×1 image (its writes fall away), 64 the viewfinder's picture isn't made from the
+     * log (recording log: the screen draws the last one), 128 nothing is drawn for the encoder (a
+     * gap in the clip). With [knockCycle] (adb knockcycle=true) a
+     * recording walks through [KNOCK_ORDER], [KNOCK_NS] each, and logs when each began: one
+     * clip, one process, one temperature for all of them.
+     */
+    @Volatile var knock = 0
+    @Volatile var knockCycle = false
+    private var knockStartNs = 0L
+    private var knockIndex = -1
+    private var knockNow = 0
+    private var knockTex = 0
+
+    private fun pickKnock() {
+        if (!knockCycle) { knockNow = knock; knockStartNs = 0L; knockIndex = -1; return }
+        val rec = recording
+        if (rec == null || rec.preroll) { knockNow = 0; knockStartNs = 0L; knockIndex = -1; return }
+        val now = SystemClock.elapsedRealtimeNanos()
+        if (knockStartNs == 0L) knockStartNs = now
+        val i = ((now - knockStartNs) / KNOCK_NS).toInt()
+        knockNow = KNOCK_ORDER.getOrElse(i) { 0 }
+        if (i != knockIndex) {
+            knockIndex = i
+            android.util.Log.i("AuthRec", "knock %d step %d at %.3f s".format(if (i < KNOCK_ORDER.size) knockNow else -1, i, now / 1e9))
+        }
+    }
+
     private val stageNs = LongArray(7)
     private var stageFrames = 0
     private var stageMark = 0L
@@ -1337,8 +1369,10 @@ class Renderer(
     /** Draws the preview of the frame just developed (if there's a screen to draw on). */
     private fun drawView(rec: Recording?) {
         if (windowSurface == EGL14.EGL_NO_SURFACE) return
-        drawToScreen()
-        egl.swapWindow()
+        if (knockNow and 16 == 0) {
+            drawToScreen()
+            egl.swapWindow()
+        }
         lastViewNs = SystemClock.elapsedRealtimeNanos()
         viewCount++
         rec?.let { if (!it.preroll && !it.recorder.pauses.paused) it.viewFrames++ }
@@ -1456,9 +1490,10 @@ class Renderer(
             sharpnessTimestamp = timestamp
         }
         frameCounter++
+        pickKnock()
         stage(0)
         image.use {
-            uploadRaw(it) // glTexSubImage2D copies the data before returning
+            if (knockNow and 1 == 0) uploadRaw(it) // glTexSubImage2D copies the data before returning
             photo?.takeIf { p -> p.taken == 0 && p.keepRaw }?.let { p ->
                 p.raw = runCatching { copyRaw(it) }.onFailure { e -> EventLog.log("Photo: RAW not kept", e) }.getOrNull()
             }
@@ -1570,6 +1605,7 @@ class Renderer(
         rec.lastTimestamp = timestamp
         rec.lastWallNs = SystemClock.elapsedRealtimeNanos()
         if (!rec.preroll) rec.clipFrames++
+        if (knockNow and 128 != 0) return
 
         // A second context shares our textures: it waits on the GPU (not the CPU) for the compute
         // passes. The main context's own commands are in order anyway.
@@ -1590,8 +1626,9 @@ class Renderer(
         GLES30.glDisable(GLES30.GL_BLEND)
         GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
         GLES30.glViewport(0, 0, rec.outW, rec.outH)
+        if (knockNow and 4 != 0 && knockTex == 0) knockTex = Gl.texture2D(GLES30.GL_RGBA16F, 1, 1, linear = true)
         drawTexture(
-            recFinish?.out ?: if (rec.bakeLut) target.view else target.log,
+            if (knockNow and 4 != 0) knockTex else recFinish?.out ?: if (rec.bakeLut) target.view else target.log,
             rotationQuarterTurns = rec.quarterTurns,
             crop = shaken(zoomed(rec.crop), rec, timestamp),
             // A lens whose frame isn't the encoder's size (a clip carried over from another lens):
@@ -1871,7 +1908,8 @@ class Renderer(
         GLES30.glUniform1f(Gl.uniform(prep, "uWhite"), meta?.whiteLevel ?: 1023f)
         GLES30.glUniform4fv(Gl.uniform(prep, "uWb"), 1, prepWb, 0)
         GLES30.glUniform2i(Gl.uniform(prep, "uRedOffset"), sensor.redOffset.first, sensor.redOffset.second)
-        if (fix) GLES31.glDispatchCompute((w / 2 + 15) / 16, (h / 2 + 15) / 16, 1)
+        if (knockNow and 2 != 0) Unit
+        else if (fix) GLES31.glDispatchCompute((w / 2 + 15) / 16, (h / 2 + 15) / 16, 1)
         else GLES31.glDispatchCompute((w + 15) / 16, (h + 15) / 16, 1)
         GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT)
         stage(2)
@@ -1894,7 +1932,10 @@ class Renderer(
         Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, linearTex)
         if (prog == photoDevelopProgram) Gl.bindTexture(PipelineShaders.PHOTO_GREEN_UNIT, GLES30.GL_TEXTURE_2D, photoGreenTex)
         GLES31.glBindImageTexture(0, target.view, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
-        GLES31.glBindImageTexture(1, target.log, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
+        if (knockNow and 32 != 0) {
+            if (knockTex == 0) knockTex = Gl.texture2D(GLES30.GL_RGBA16F, 1, 1, linear = true)
+            GLES31.glBindImageTexture(1, knockTex, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
+        } else GLES31.glBindImageTexture(1, target.log, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
         if (prog == scaledProgram || prog == fastScaledProgram) GLES30.glUniform2f(Gl.uniform(prog, "uRawPerOut"), w.toFloat() / outW, h.toFloat() / outH)
         setViewUniforms(prog, p)
         setColourNr(prog, meta, outW, outH, p)
@@ -1903,7 +1944,7 @@ class Renderer(
         GLES30.glUniform1f(Gl.uniform(prog, "uExposure"), currentGain())
         GLES30.glUniform1i(Gl.uniform(prog, "uCurve"), p.shaderId)
         val g = PipelineShaders.DEVELOP_GROUP
-        GLES31.glDispatchCompute((outW + g - 1) / g, (outH + g - 1) / g, 1)
+        if (knockNow and 8 == 0) GLES31.glDispatchCompute((outW + g - 1) / g, (outH + g - 1) / g, 1)
         GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT or GLES31.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT)
         stage(3)
         if (activeCleanup() >= 2) logColourNrMotion()
@@ -2144,7 +2185,7 @@ class Renderer(
         val (vw, vh) = if (viewAspect > imgAspect) (viewH * imgAspect).toInt() to viewH else viewW to (viewW / imgAspect).toInt()
         val target = developTarget()
         val fromLog = viewFromLog()
-        if (fromLog) makeViewFromLog(target)
+        if (fromLog && knockNow and 64 == 0) makeViewFromLog(target)
         val texW = if (fromLog) w / 2 else target.width
         val texH = if (fromLog) h / 2 else target.height
         // The dials on the viewfinder (the photo just taken: its own finished image, once; a
@@ -3304,6 +3345,13 @@ class Renderer(
         /** Debug: an image file to show instead of the camera's picture (see [sceneTexture]); it outlives the renderer. */
         @Volatile var scenePath: String? = null
         private const val GLASS_REFRESH_RECORDING_NS = 500_000_000L
+        /** [knockCycle]'s steps (see [knock] for the bits; 0 is the whole pipeline) and how long each lasts. */
+        // Pairs that differ by one part and both sit at the GPU's lowest clock (18/22 the encoder
+        // draw's read, 18/26 develop, 18/50 the log's write, 36/38 prep, 36/52 the viewfinder,
+        // 36/100 its picture, 63/191 the encoder's surface itself): a part taken out of the
+        // whole pipeline lets the clock drop, and busy % × MHz then overstates it by about a third.
+        private val KNOCK_ORDER = intArrayOf(0, 18, 22, 26, 50, 0, 36, 38, 52, 100, 4, 20, 0, 63, 191, 0)
+        private const val KNOCK_NS = 6_000_000_000L
         /** Frames taken from the reader at most (it has 10; the camera needs some): preview, recording. */
         private const val MAX_PENDING = 4
         private const val MAX_PENDING_RECORDING = 8
