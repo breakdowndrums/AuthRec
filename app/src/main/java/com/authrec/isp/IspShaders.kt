@@ -39,6 +39,16 @@ internal object IspShaders {
         }
     """.trimIndent()
 
+    /** A plain copy of a 2D texture (the view kept for the Glass controls), with [vertex]. */
+    val copyFragment = """
+        #version 310 es
+        precision mediump float;
+        in highp vec2 vUv;
+        uniform sampler2D uImg;
+        out vec4 fragColor;
+        void main() { fragColor = vec4(texture(uImg, vUv).rgb, 1.0); }
+    """.trimIndent()
+
     /**
      * [y2y]: sample the stored Y'CbCr codes (GL_EXT_YUV_target) and convert them here; without it
      * the driver converts to R'G'B' by the buffer's dataspace.

@@ -38,6 +38,8 @@ data class IspModes(
     val evSteps: Int = 0,
     /** false: the plain 8-bit stream (to compare). */
     val hlg: Boolean = true,
+    val aeLock: Boolean = false,
+    val awbLock: Boolean = false,
 )
 
 /**
@@ -65,6 +67,13 @@ class IspCamera(
     val timestampsAreBoottime = characteristics.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
         CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
 
+    /** One AE compensation step in EV, and the steps the camera takes. */
+    val evStep = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: (1f / 3)
+    val evRange: Range<Int> = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: Range(0, 0)
+    /** Elapsed-realtime ms of the last [open], for the activity's watchdog. */
+    @Volatile var openRequestedMs = 0L
+        private set
+
     /** Whether this camera lists HLG10 (the stream is asked for either way: hidden ids may still take it). */
     val listsHlg10 = characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
         ?.supportedProfiles?.contains(DynamicRangeProfiles.HLG10) == true
@@ -86,6 +95,7 @@ class IspCamera(
 
     @SuppressLint("MissingPermission") // the activity checks CAMERA first
     fun open(target: Surface, modes: IspModes) = handler.post {
+        openRequestedMs = android.os.SystemClock.elapsedRealtime()
         this.target = target
         this.modes = modes
         val gen = ++generation
@@ -189,6 +199,8 @@ class IspCamera(
         set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(m.fps, m.fps))
         if (zoom != 1f) set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom)
         if (m.evSteps != 0) set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, m.evSteps)
+        if (m.aeLock) set(CaptureRequest.CONTROL_AE_LOCK, true)
+        if (m.awbLock) set(CaptureRequest.CONTROL_AWB_LOCK, true)
         m.noiseReduction?.let { set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
         m.edge?.let { set(CaptureRequest.EDGE_MODE, it) }
         m.tonemap?.let {
@@ -236,5 +248,25 @@ class IspCamera(
 
     companion object {
         private const val TAG = "AuthRec"
+
+        /**
+         * The stream a lens gives for 4K or 2K ([twoK]): the widest listed size of the sensor's
+         * own shape (4:3 on most) no wider than 4096 / 2048, so the frame is the RAW path's field
+         * of view (X14: 4096×3072 and 1920×1440). Null where the camera lists none.
+         */
+        fun streamSize(context: Context, id: String, twoK: Boolean): Size? {
+            val c = context.getSystemService(CameraManager::class.java).getCameraCharacteristics(id)
+            val sizes = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(android.graphics.SurfaceTexture::class.java) ?: return null
+            val array = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            val shape = if (array != null && array.height() > 0) array.width().toFloat() / array.height() else 4f / 3
+            val limit = if (twoK) 2048 else 4096
+            return sizes.filter { it.width <= limit && kotlin.math.abs(it.width.toFloat() / it.height - shape) < 0.02f }.maxByOrNull { it.width }
+        }
+
+        /** Whether camera [id] lists the 10-bit HLG video this source is built on. */
+        fun offersHlg10(context: Context, id: String): Boolean = android.os.Build.VERSION.SDK_INT >= 33 && runCatching {
+            context.getSystemService(CameraManager::class.java).getCameraCharacteristics(id)
+                .get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)?.supportedProfiles?.contains(DynamicRangeProfiles.HLG10) == true
+        }.getOrDefault(false)
     }
 }

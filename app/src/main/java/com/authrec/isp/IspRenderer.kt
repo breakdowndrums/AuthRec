@@ -19,6 +19,9 @@ import com.authrec.color.LogProfile
 import com.authrec.color.Primaries
 import com.authrec.gl.EglCore
 import com.authrec.gl.Gl
+import com.authrec.gl.GlassBackdrop
+import com.authrec.gl.GlassRect
+import com.authrec.gl.PipelineShaders
 import com.authrec.record.Recorder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -44,11 +47,13 @@ internal class IspRenderer(
     private val timestampsAreBoottime: Boolean,
     /** false: let the driver convert Y'CbCr → R'G'B' even when it can hand over the codes. */
     private val wantY2y: Boolean,
+    /** Bit depth of the one EGL config the viewfinder and the encoder share: the codec's. */
+    private val tenBit: Boolean,
     private val onStats: (Stats) -> Unit,
 ) {
     /** [glMs]: this thread's time per frame, of which [latchMs] taking the camera's frame, [encodeMs] the encoder draw + hand-over, [viewMs] the viewfinder draw + swap. */
     data class Stats(val fps: Double, val glMs: Double, val viewFps: Double, val frames: Long, val dataSpace: Int, val y2y: Boolean,
-                     val latchMs: Double, val encodeMs: Double, val viewMs: Double)
+                     val latchMs: Double, val encodeMs: Double, val viewMs: Double, val droppedWhileRecording: Int)
 
     @Volatile var profile = LogProfile.SLOG3
     /** Stops on top of the nominal HLG scale ([NOMINAL_GAIN]). */
@@ -66,6 +71,10 @@ internal class IspRenderer(
     @Volatile var fullRange: Boolean? = null
     @Volatile var rotation = 0
     @Volatile var mirror = false
+    /** Share of the image's height a recording keeps (its centre band, as Renderer.frameCrop); the viewfinder marks the rest. */
+    @Volatile var frameCrop = 1f
+    /** Glass controls over the viewfinder, drawn with the image behind them (as Renderer.glassRects). */
+    @Volatile var glassRects: List<GlassRect> = emptyList()
     /** Elapsed-realtime ms of the last frame, for the activity's watchdog and the probe. */
     @Volatile var lastFrameMs = 0L
         private set
@@ -113,7 +122,7 @@ internal class IspRenderer(
     private fun post(block: () -> Unit) = handler.post { if (!released) block() }
 
     private fun setupGl() {
-        egl = EglCore(preferTenBit = true)
+        egl = EglCore(preferTenBit = tenBit)
         val extensions = GLES30.glGetString(GLES30.GL_EXTENSIONS).orEmpty()
         y2y = wantY2y && "GL_EXT_YUV_target" in extensions
         program = Gl.renderProgram(IspShaders.vertex, IspShaders.fragment(y2y))
@@ -163,7 +172,7 @@ internal class IspRenderer(
 
     // ---- Recording ----
 
-    private class Recording(val recorder: Recorder, val bake: Boolean, val surface: EGLSurface, val frameNs: Long,
+    private class Recording(val recorder: Recorder, val bake: Boolean, val keep: Float, val surface: EGLSurface, val frameNs: Long,
                             val onFailed: (String) -> Unit) {
         var failed = false
         var preroll = true
@@ -182,11 +191,12 @@ internal class IspRenderer(
 
     private var recording: Recording? = null
 
-    fun startRecording(recorder: Recorder, fps: Int, bake: Boolean, onFailed: (String) -> Unit) = handler.post {
+    /** [keep]: the share of the image's height the frame holds (its centre band). */
+    fun startRecording(recorder: Recorder, fps: Int, bake: Boolean, keep: Float = 1f, onFailed: (String) -> Unit) = handler.post {
         if (released) return@post onFailed("camera closed")
         try {
             check(egl.recordableBits == (if (recorder.config.codec.tenBit) 10 else 8)) { "EGL config doesn't fit the codec's bit depth" }
-            recording = Recording(recorder, bake, egl.createWindowSurface(recorder.inputSurface), 1_000_000_000L / fps, onFailed)
+            recording = Recording(recorder, bake, keep.coerceIn(0.1f, 1f), egl.createWindowSurface(recorder.inputSurface), 1_000_000_000L / fps, onFailed)
         } catch (e: Exception) {
             onFailed(e.message ?: e.javaClass.simpleName)
         }
@@ -216,6 +226,8 @@ internal class IspRenderer(
             released = true
             recording?.takeIf { !it.failed }?.let { egl.destroySurface(it.surface) }
             recording = null
+            runCatching { backdrop?.release() }
+            backdrop = null
             releaseWindowSurface()
             runCatching {
                 surface?.release()
@@ -239,11 +251,16 @@ internal class IspRenderer(
     private var encodeNs = 0L
     private var viewNs = 0L
 
+    /** The shortest time a frame has taken from the sensor to here lately (the ISP's own delay, ~100 ms on the X14). */
+    private var minLagNs = Long.MAX_VALUE
+
     private fun onFrame() {
         val t0 = SystemClock.elapsedRealtimeNanos()
         egl.makeCurrent(windowSurface)
         surfaceTexture.updateTexImage()
         val timestamp = surfaceTexture.timestamp
+        val lag = t0 - timestamp
+        minLagNs = if (minLagNs == Long.MAX_VALUE) lag else minOf(minLagNs + 100_000L, lag)
         surfaceTexture.getTransformMatrix(texMatrix)
         updateBox()
         val t1 = SystemClock.elapsedRealtimeNanos()
@@ -265,8 +282,10 @@ internal class IspRenderer(
         if (rec != null) encodeFrame(rec, timestamp)
         val t3 = SystemClock.elapsedRealtimeNanos()
         // The viewfinder: every frame, unless frames are waiting behind this one while recording
-        // (then at least every 100 ms, as the RAW path does).
-        val late = timestampsAreBoottime && SystemClock.elapsedRealtimeNanos() - timestamp > 2_500_000_000L / 30
+        // (then at least every 100 ms, as the RAW path does). Waiting shows as a frame arriving
+        // later than they usually do: the ISP's own delay is in every frame (measured against the
+        // sensor's time alone, every frame counted as late and the viewfinder ran at 8 fps).
+        val late = timestampsAreBoottime && lag - minLagNs > 50_000_000L
         if (windowSurface != EGL14.EGL_NO_SURFACE && (rec == null || !late || SystemClock.elapsedRealtimeNanos() - lastViewNs >= 100_000_000L)) {
             drawView()
             EGL14.eglSwapBuffers(egl.display, windowSurface)
@@ -289,7 +308,7 @@ internal class IspRenderer(
         if (now - statsStart >= 1000) {
             val secs = (now - statsStart) / 1000.0
             onStats(Stats(statsFrames / secs, statsNs / 1e6 / statsFrames, statsViews / secs, frames, dataSpace, y2y,
-                latchNs / 1e6 / statsFrames, encodeNs / 1e6 / statsFrames, viewNs / 1e6 / statsFrames))
+                latchNs / 1e6 / statsFrames, encodeNs / 1e6 / statsFrames, viewNs / 1e6 / statsFrames, rec?.dropped ?: 0))
             statsStart = now
             statsFrames = 0
             statsViews = 0
@@ -360,18 +379,111 @@ internal class IspRenderer(
         GLES30.glUniform1f(Gl.uniform(program, "uVibrance"), if (out == 1) vibrance else 0f)
     }
 
+    private var backdrop: GlassBackdrop? = null
+    private var lastGlassNs = 0L
+    private var viewTex = 0
+    private var viewFbo = 0
+    private var viewTexW = 0
+    private var viewTexH = 0
+    private var copyProgram = 0
+    private var maskProgram = 0
+    private val density = android.content.res.Resources.getSystem().displayMetrics.density
+
     private fun drawView() {
         val quarter = rotation % 2 == 1
         val imgAspect = if (quarter) height.toFloat() / width else width.toFloat() / height
         val viewAspect = viewW.toFloat() / viewH
         val (vw, vh) = if (viewAspect > imgAspect) (viewH * imgAspect).toInt() to viewH else viewW to (viewW / imgAspect).toInt()
+        val letterbox = intArrayOf((viewW - vw) / 2, (viewH - vh) / 2, vw, vh)
+        val out = if (showLook) 1 else 0
+        val rects = glassRects
+        if (rects.isNotEmpty()) {
+            // The Glass controls show the image behind them (GlassBackdrop), which wants it as a
+            // texture: the view is made once at the size it has on screen (rows top first, like
+            // the RAW path's view textures) and the screen and the glass both draw from that.
+            val tw = (if (quarter) vh else vw).coerceAtLeast(2)
+            val th = (if (quarter) vw else vh).coerceAtLeast(2)
+            ensureViewTarget(tw, th)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, viewFbo)
+            GLES30.glViewport(0, 0, tw, th)
+            useProgram(out, 2, true) // upside down for GL: its row 0 gets the image's top
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+            val glass = backdrop ?: GlassBackdrop().also { backdrop = it }
+            val now = SystemClock.elapsedRealtimeNanos()
+            val refresh = now - lastGlassNs >= if (recording == null) 50_000_000L else 500_000_000L
+            if (refresh) lastGlassNs = now
+            glass.prepare(viewTex, tw, th, rotation, mirror, letterbox, viewW, viewH, frameCrop, refresh = refresh)
+            clearScreen()
+            GLES30.glViewport(letterbox[0], letterbox[1], vw, vh)
+            if (copyProgram == 0) copyProgram = Gl.renderProgram(IspShaders.vertex, IspShaders.copyFragment)
+            GLES30.glUseProgram(copyProgram)
+            Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, viewTex)
+            GLES30.glUniform1i(Gl.uniform(copyProgram, "uImg"), 0)
+            GLES30.glUniform1i(Gl.uniform(copyProgram, "uRotation"), rotation)
+            GLES30.glUniform1i(Gl.uniform(copyProgram, "uMirror"), if (mirror) 1 else 0)
+            GLES30.glUniform4f(Gl.uniform(copyProgram, "uCrop"), 0f, 0f, 1f, 1f)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+            drawFrameMask(letterbox[0], letterbox[1], vw, vh)
+            glass.drawShapes(rects, viewW, viewH, density)
+            return
+        }
+        clearScreen()
+        GLES30.glViewport(letterbox[0], letterbox[1], vw, vh)
+        useProgram(out, rotation, mirror)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+        drawFrameMask(letterbox[0], letterbox[1], vw, vh)
+    }
+
+    private fun clearScreen() {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glViewport(0, 0, viewW, viewH)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
-        GLES30.glViewport((viewW - vw) / 2, (viewH - vh) / 2, vw, vh)
-        useProgram(if (showLook) 1 else 0, rotation, mirror)
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+    }
+
+    private fun ensureViewTarget(w: Int, h: Int) {
+        if (w == viewTexW && h == viewTexH && viewTex != 0) return
+        if (viewTex != 0) GLES30.glDeleteTextures(1, intArrayOf(viewTex), 0)
+        if (viewFbo == 0) viewFbo = IntArray(1).also { GLES30.glGenFramebuffers(1, it, 0) }[0]
+        viewTex = Gl.texture2D(GLES30.GL_RGB10_A2, w, h, linear = true)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, viewFbo)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, viewTex, 0)
+        viewTexW = w
+        viewTexH = h
+    }
+
+    /** Darkens what a cropped frame leaves out and draws thin lines at its edges (as Renderer.drawFrameMask). */
+    private fun drawFrameMask(x: Int, y: Int, w: Int, h: Int) {
+        val keep = frameCrop
+        if (keep >= 0.999f) return
+        if (maskProgram == 0) maskProgram = Gl.renderProgram(PipelineShaders.displayVertex, PipelineShaders.solidFragment)
+        val horizontal = rotation % 2 == 0
+        val span = if (horizontal) h else w
+        val bar = ((1f - keep) / 2f * span).roundToInt()
+        GLES30.glUseProgram(maskProgram)
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
+        val color = Gl.uniform(maskProgram, "uColor")
+        fun fill(sx: Int, sy: Int, sw: Int, sh: Int, r: Float, g: Float, b: Float, a: Float) {
+            GLES30.glScissor(sx, sy, sw, sh)
+            GLES30.glUniform4f(color, r, g, b, a)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+        }
+        val line = 3
+        if (horizontal) {
+            fill(x, y, w, bar, 0f, 0f, 0f, 0.62f)
+            fill(x, y + h - bar, w, bar, 0f, 0f, 0f, 0.62f)
+            fill(x, y + bar, w, line, 1f, 1f, 1f, 0.55f)
+            fill(x, y + h - bar - line, w, line, 1f, 1f, 1f, 0.55f)
+        } else {
+            fill(x, y, bar, h, 0f, 0f, 0f, 0.62f)
+            fill(x + w - bar, y, bar, h, 0f, 0f, 0f, 0.62f)
+            fill(x + bar, y, line, h, 1f, 1f, 1f, 0.55f)
+            fill(x + w - bar - line, y, line, h, 1f, 1f, 1f, 0.55f)
+        }
+        GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+        GLES30.glDisable(GLES30.GL_BLEND)
     }
 
     private fun encodeFrame(rec: Recording, timestamp: Long) {
@@ -401,8 +513,10 @@ internal class IspRenderer(
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glDisable(GLES30.GL_BLEND)
         GLES30.glViewport(0, 0, rec.recorder.width, rec.recorder.height)
-        // Half turns baked in like the RAW path (a front camera is upside down in landscape).
-        useProgram(if (rec.bake) 1 else 0, if (rotation == 2) 2 else 0, mirror)
+        // Half turns baked in like the RAW path (a front camera is upside down in landscape);
+        // the frame's centre band of the image (open gate: all of it).
+        val keep = rec.keep
+        useProgram(if (rec.bake) 1 else 0, if (rotation == 2) 2 else 0, mirror, floatArrayOf(0f, (1f - keep) / 2f, 1f, keep))
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
         EGLExt.eglPresentationTimeANDROID(egl.display, rec.surface, timestamp - rec.originNs)
         val s0 = SystemClock.elapsedRealtimeNanos()

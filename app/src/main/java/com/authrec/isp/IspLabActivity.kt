@@ -58,7 +58,7 @@ import java.nio.ByteOrder
  *   view = a look's label as the app lists it, or "Log"; look = false (`--ez`: viewfinder shows the log),
  *   y2y = false (`--ez`: the driver's Y'CbCr → RGB instead of ours), range = full | limited,
  *   cmd = rec (with secs = clip length, `--ei`, default 10; bake = true `--ez` records the look;
- *     bitrate = Mbps `--ei`; audio = false `--ez`) | probe (with set = sizes | modes | one).
+ *     bitrate = Mbps `--ei`; codec = HEVC_10 | HEVC_8 | AVC_8; audio = false `--ez`) | probe (with set = sizes | modes | one).
  * Every `am start` pauses and resumes the activity (the camera reopens), so a recording is timed
  * by `secs`, not stopped by a second command. Results: logcat tag AuthRec, lines "ISPLAB …".
  */
@@ -90,6 +90,7 @@ class IspLabActivity : Activity() {
     private var recSecs = 10
     private var recBake = false
     private var recBitrate = 0
+    private var recCodec = VideoCodec.HEVC_10
     private var recAudio: Boolean? = null
     private var probeSet = "one"
 
@@ -154,6 +155,7 @@ class IspLabActivity : Activity() {
         recSecs = x.getInt("secs", 10)
         recBake = x.getBoolean("bake", false)
         recBitrate = x.getInt("bitrate", 0)
+        recCodec = x.getString("codec")?.let { c -> VideoCodec.entries.firstOrNull { it.name == c } } ?: VideoCodec.HEVC_10
         recAudio = if (x.containsKey("audio")) x.getBoolean("audio") else null
         probeSet = x.getString("set") ?: "one"
     }
@@ -234,7 +236,7 @@ class IspLabActivity : Activity() {
         cam = IspCamera(this, cameraHandler, r.openId, r.physicalId, r.zoom, streamSize) { reason ->
             main.post { if (camera === cam) onFailure(reason) }
         }
-        val ren = IspRenderer(streamSize.width, streamSize.height, cam.timestampsAreBoottime, wantY2y) { stats ->
+        val ren = IspRenderer(streamSize.width, streamSize.height, cam.timestampsAreBoottime, wantY2y, recCodec.tenBit) { stats ->
             main.post {
                 lastStats = stats
                 showInfo()
@@ -365,7 +367,7 @@ class IspLabActivity : Activity() {
         if (batteryC() >= 47f) return say("too hot to record")
         val audio = (recAudio ?: prefs.getBoolean("audio", true)) && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val bitrate = if (recBitrate > 0) recBitrate else prefs.getInt("bitrate", 100)
-        val config = RecordConfig(VideoCodec.HEVC_10, bitrate, modes.fps, audio, cam.timestampsAreBoottime, 0)
+        val config = RecordConfig(recCodec, bitrate, modes.fps, audio, cam.timestampsAreBoottime, 0)
         val rec = try {
             Recorder(this, config, streamSize.width, streamSize.height)
         } catch (e: Exception) {
@@ -374,7 +376,7 @@ class IspLabActivity : Activity() {
         rec.onFailed = { err -> main.post { if (recorder === rec) stopRecording("the encoder failed ($err)") } }
         recorder = rec
         recStartMs = SystemClock.elapsedRealtime()
-        EventLog.log("ISP source: recording ${streamSize.width}x${streamSize.height} HEVC_10 $bitrate Mbps ${modes.fps} fps on $streamLabel, " +
+        EventLog.log("ISP source: recording ${streamSize.width}x${streamSize.height} ${recCodec.name} $bitrate Mbps ${modes.fps} fps on $streamLabel, " +
             "${profile.name}, ${if (recBake) "look baked ($lookLabel)" else "log"}, gain %+.2f EV, $modes, battery %.1f °C".format(gainEv, batteryC()))
         r.startRecording(rec, modes.fps, recBake) { err -> main.post { stopRecording("encoder surface failed: $err") } }
         // The same one-second pre-roll as the RAW path: the encoder's buffers and clocks settle before the clip.
