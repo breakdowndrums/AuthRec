@@ -62,6 +62,11 @@ for label in sys.argv[1:]:
     for l in open(K+label+'.steps.txt'):
         p=l.split()
         if len(p)>=6 and p[0]=='knock': steps.append((int(p[1]),int(p[3]),float(p[5])))
+    # Only changes from the recording's start on count. The trace shows a jump to 630-720 MHz when
+    # the app starts and often nothing after it until the governor next moves, yet the viewfinder's
+    # busy % is the same before a recording ("680 MHz") and after it ("231 MHz"): the way back down
+    # isn't traced. A clip without a change after its start (2K) has no known clock.
+    if steps: ev=[e for e in ev if e[0]>=steps[0][2]-2]
     freqs=sorted(set(round(mhz(s)) for _,s in ev))
     print(f"{label}: {len(ev)} clock changes, clocks seen {freqs} MHz, {len(samp)} busy samples, {len(steps)} steps")
     res=[]
@@ -78,9 +83,12 @@ for label in sys.argv[1:]:
             if m is None: unk+=dt; continue
             work+=frac*m*dt; cl+=m*dt; wt+=dt
         if tt==0: continue
-        res.append((k,idx,100*bs/tt, cl/wt if wt else 0, 100*work/wt if wt else 0, unk))
-    base=[r[4] for r in res if r[0]==0]
+        res.append((k,idx,100*bs/tt, cl/wt if wt else 0, 100*work/wt if wt else 0, unk, wt))
+    base=[r[4] for r in res if r[0]==0 and r[6]>0]
     b0=sum(base)/len(base) if base else 0
     print(f"   baseline (whole pipeline) busy x MHz: {' '.join('%.0f'%x for x in base)} -> mean {b0:.0f}")
-    for k,idx,busy,cl,work,unk in res:
+    for k,idx,busy,cl,work,unk,wt in res:
+        if wt==0:
+            print(f"   step {idx:2d} knock {k:2d} {NAMES.get(k,''):36s} busy {busy:5.1f} %  [clock not known]")
+            continue
         print(f"   step {idx:2d} knock {k:2d} {NAMES.get(k,''):36s} busy {busy:5.1f} % at {cl:4.0f} MHz -> {work/100:6.1f} (busy x MHz){'' if k==0 else '  %+5.1f %% of the whole'%(100*(work-b0)/b0 if b0 else 0)}{'  [%.1f s clock unknown]'%unk if unk else ''}")
