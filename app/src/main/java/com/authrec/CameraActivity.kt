@@ -368,6 +368,11 @@ class CameraActivity : Activity() {
         installBundledLuts()
         installBundledPresets()
         recordingLimits = RecordingCheck.load(this)?.also { r -> r.box?.let { encoderBox = it } }
+        // adb `settingssheet` on a fresh start: before the layout is built, so nothing is rebuilt for it.
+        if (savedInstanceState == null && intent?.hasCategory(Intent.CATEGORY_LAUNCHER) == false &&
+            intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0 && intent.hasExtra("settingssheet")) {
+            com.authrec.ui.tabbedSettings = intent.getIntExtra("settingssheet", 1) != 0
+        }
         buildUi()
         // Turning with the phone, the picture should just be there the new way up: no cross-fade.
         window.attributes = window.attributes.apply { rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_SEAMLESS }
@@ -3272,13 +3277,23 @@ class CameraActivity : Activity() {
      * presetshare = name (write it as a file and open the share sheet), presetimport = uri (import that file),
      * turn = 0 | 90 | 180 | 270 (`--ei`: as if the phone were held that many degrees clockwise from landscape: the
      * screen turns; -1 = follow the sensor again), layerturn = the same for the controls' layer alone (as before 2026-12-19),
-     * torch = true|false (`--ez`), haptics = true|false (`--ez`: the taps at REC, stop, pause and a photo).
+     * torch = true|false (`--ez`), haptics = true|false (`--ez`: the taps at REC, stop, pause and a photo),
+     * settingssheet = 1 | 0 (`--ei`: Glass's settings sheet with tabs, or the flat list before 2026-12-19, to compare;
+     * until the process ends. On a running app the screen is rebuilt for it and the intent's other extras are dropped:
+     * send them in a second command).
      */
     private fun handleCommands(intent: Intent?) {
         // Launchers add their own extras (Xiaomi's sends e.g. "profile"); only adb-style intents
         // without the launcher category are commands.
         if (intent?.hasCategory(Intent.CATEGORY_LAUNCHER) == true) return
         val extras = intent?.extras ?: return
+        if (extras.containsKey("settingssheet") && (extras.getInt("settingssheet") != 0) != com.authrec.ui.tabbedSettings) {
+            com.authrec.ui.tabbedSettings = extras.getInt("settingssheet") != 0
+            if (!classicUi && !recording) {
+                recreate()
+                return
+            }
+        }
         if (recorder == null) {
             if (extras.containsKey("simple")) setSimple(extras.getBoolean("simple"))
             if (extras.containsKey("photo")) setPhoto(extras.getBoolean("photo"))
