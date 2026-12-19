@@ -732,10 +732,14 @@ class RawCamera(
     private fun closeNow() {
         generation++
         opened = false
+        val t0 = SystemClock.elapsedRealtime()
+        val had = device != null
         runCatching { session?.close() }
         session = null
         runCatching { device?.close() }
         device = null
+        val ms = SystemClock.elapsedRealtime() - t0
+        if (had && ms > 300) EventLog.log("$name: closing took $ms ms")
     }
 
     private var afLogged = 0L

@@ -111,6 +111,12 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
         importButton, modeSwitch, lensButton, settingsButton, aspectButton, mirrorButton)
 
     override val lensAnchor: View get() = lensButton
+
+    /** The lens button names the lens, or the zoom it is at (a pinch on the picture zooms). */
+    override fun onZoom() {
+        val text = if (a.zoom > 1.005f) a.zoomLabel() else a.lenses.getOrNull(a.lensIndex)?.label?.takeIf { it.isNotEmpty() } ?: "Lens"
+        if (lensButton.text != text) lensButton.text = text
+    }
     override val lookAnchor: View get() = viewButton
 
     override val root: View = FrameLayout(a).apply {
@@ -267,7 +273,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
             else -> "Simple ▸"
         }
         // Always shown, even with one lens: its menu is also where Rescan and Send diagnostics live.
-        lensButton.text = a.lenses.getOrNull(a.lensIndex)?.label?.takeIf { it.isNotEmpty() } ?: "Lens"
+        onZoom()
         mirrorButton.visibility = if (a.lenses.getOrNull(a.lensIndex)?.front == true) View.VISIBLE else View.GONE
         mirrorButton.text = if (a.mirrorFront) "Mirror: on" else "Mirror: off"
 

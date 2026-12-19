@@ -725,7 +725,7 @@ class Renderer(
 
     private var recording: Recording? = null
 
-    private class Recording(
+    internal class Recording(
         val recorder: Recorder,
         val bakeLut: Boolean,
         val superpixel: Boolean,
@@ -775,6 +775,12 @@ class Renderer(
         var droppedSettled = 0
         /** Time paused before the frames now being recorded (see Recorder.pauses). */
         var shiftNs = 0L
+        /** When the last frame went to the encoder (elapsedRealtimeNanos), for a lens change's gap. */
+        var lastWallNs = 0L
+        /** Carried on from another lens ([resumeRecording]): checked against this lens's clock at its first frame. */
+        var resumed: Handover? = null
+        /** This lens's sensor clock minus the clip's first lens's (0 when both run on the phone's boot time). */
+        var clockOffsetNs = 0L
         /** The clip's frames, how many preview frames were drawn meanwhile (a choppy viewfinder shows here), and their total time on this thread. */
         var clipFrames = 0
         var viewFrames = 0
@@ -834,13 +840,32 @@ class Renderer(
             (if (jumps > 0) ", $jumps brightness jumps (EV:$jumpsAt)" else "") +
             (if (foreignMeta > 0) ", $foreignMeta frames without their own capture result" else "")
 
+        /** The clip so far, from the lens that recorded it up to here ([resumeRecording]): its clock and its counts. */
+        fun carryOn(from: Recording) {
+            preroll = false
+            originNs = from.originNs
+            firstTimestamp = from.firstTimestamp
+            shiftNs = from.shiftNs
+            clipFrames = from.clipFrames; viewFrames = from.viewFrames
+            dropped = from.dropped; droppedSettled = from.droppedSettled; skipped = from.skipped
+            gaps.append(from.gaps)
+            clipMs = from.clipMs; clipCpuNs = from.clipCpuNs
+            from.stageNs.copyInto(stageNs)
+            slowestFrameMs = from.slowestFrameMs; slowestFrameAt = from.slowestFrameAt; slowestSwapMs = from.slowestSwapMs
+            prerollSlowestMs = from.prerollSlowestMs; prerollLost = from.prerollLost
+            lensChanges = from.lensChanges + 1
+        }
+        /** Lens changes inside this clip so far. */
+        var lensChanges = 0
+
         /** One line for the event log: when frames were lost and what the GL thread was doing. */
         fun timingSummary() = "Recording timing: $dropped frames lost" +
             (if (gaps.isNotEmpty()) " (at$gaps)" else "") +
             (if (skipped > 0) ", $skipped skipped here to keep the camera supplied" else "") +
             ", average frame %.1f ms, slowest frame %.0f ms at %.2f s, slowest encoder hand-over %.0f ms, slowest pre-roll frame %.0f ms (%d lost), preview showed %d of %d frames"
                 .format(if (clipFrames > 0) clipMs / clipFrames else 0.0, slowestFrameMs, slowestFrameAt, slowestSwapMs, prerollSlowestMs, prerollLost, viewFrames, clipFrames) +
-            stageSummary() + exposureSummary()
+            stageSummary() + exposureSummary() +
+            (if (lensChanges > 0) " (exposure: since the last of $lensChanges lens changes)" else "")
 
         /**
          * Where the average frame's time went on the GL thread, and the share of it the thread was
@@ -962,37 +987,115 @@ class Renderer(
                        onFailed: (String) -> Unit) = handler.post {
         if (released) return@post onFailed("camera closed")
         try {
-            val tenBit = recorder.config.codec.tenBit
-            // The main context draws into the encoder too when its config fits (the usual case,
-            // see EglCore); a second, shared context only after a bit-depth change it doesn't fit.
-            val direct = egl.recordableBits == (if (tenBit) 10 else 8)
-            // Recordable only: a 10-bit window without the flag got past EGL on the Xiaomi 12, and
-            // its encoder failed on the first frame.
-            val config = if (direct) egl.mainConfig else egl.chooseConfig(tenBit = tenBit, recordable = true)
-            if (config == null) {
-                if (tenBit) tenBitRecording = false
-                error("no ${if (tenBit) "10" else "8"}-bit recordable EGL config")
+            recording = openRecording(recorder, fps, bakeLut, outW, outH, floatArrayOf(0f, (1f - cropHeight) / 2f, 1f, cropHeight), onFailed)
+        } catch (e: Exception) {
+            onFailed(e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    /** The encoder's surface made ours and a [Recording] around it (GL thread; throws when the surface can't be had). */
+    private fun openRecording(recorder: Recorder, fps: Int, bakeLut: Boolean, outW: Int, outH: Int, crop: FloatArray,
+                              onFailed: (String) -> Unit): Recording {
+        val tenBit = recorder.config.codec.tenBit
+        // The main context draws into the encoder too when its config fits (the usual case,
+        // see EglCore); a second, shared context only after a bit-depth change it doesn't fit.
+        val direct = egl.recordableBits == (if (tenBit) 10 else 8)
+        // Recordable only: a 10-bit window without the flag got past EGL on the Xiaomi 12, and
+        // its encoder failed on the first frame.
+        val config = if (direct) egl.mainConfig else egl.chooseConfig(tenBit = tenBit, recordable = true)
+        if (config == null) {
+            if (tenBit) tenBitRecording = false
+            error("no ${if (tenBit) "10" else "8"}-bit recordable EGL config")
+        }
+        val ctx = if (direct) egl.mainContext else egl.createContext(config, egl.mainContext)
+        val surface = runCatching { egl.createWindowSurface(recorder.inputSurface, config) }
+            .onFailure { if (!direct) egl.destroyContext(ctx) }.getOrThrow()
+        if (!direct) EventLog.log("Recording through a second GL context (${if (tenBit) 10 else 8}-bit recording, " +
+            "${egl.recordableBits}-bit main config)")
+        // Narrower than the image (an encoder that takes less): develop at that size instead.
+        val scaled = !superpixel && outW < w * 0.95f
+        releaseScaled()
+        if (scaled) {
+            scW = outW
+            scH = (h.toLong() * outW / w).toInt()
+            scViewTex = Gl.texture2D(GLES30.GL_RGBA16F, scW, scH, linear = true)
+            scLogTex = Gl.texture2D(GLES30.GL_RGBA16F, scW, scH, linear = true)
+        }
+        // Half turns can be baked in at the same frame size (front camera is upside down in landscape).
+        val rec = Recording(recorder, bakeLut, superpixel, if (rotation == 2) 2 else 0, outW, outH,
+            crop, ctx, surface, 1_000_000_000L / fps, mirror, scaled, onFailed, ownContext = !direct)
+        recording = rec
+        // Colour NR's history at the recorded size now, rather than inside the pre-roll's frames.
+        if (cleanup >= 2) developTarget().let { ensureHistory(it.width, it.height) }
+        return rec
+    }
+
+    /**
+     * A recording taken off one lens's renderer mid-clip for the next lens's to carry on: the
+     * encoder and the file stay as they are, only the frames' source changes. Frames keep their
+     * place in time (the lens change shows as the last frame held for as long as the camera took).
+     */
+    class Handover internal constructor(
+        internal val from: Recording,
+        /** The last frame's time on the clip's first lens's clock, and when it was (elapsedRealtimeNanos). */
+        internal val lastTimestamp: Long,
+        internal val lastWallNs: Long,
+    )
+
+    /**
+     * Stops feeding the encoder without ending the clip and hands the recording over (null when
+     * none is running, or it's still in its pre-roll or has failed). Blocks until the GL thread
+     * has let go of the encoder's surface.
+     */
+    fun detachRecording(): Handover? {
+        var handover: Handover? = null
+        var gaveUp = false
+        val lock = Any()
+        val done = java.util.concurrent.CountDownLatch(1)
+        handler.post {
+            // Under the lock with the caller's giving up: either the recording is handed over, or
+            // it stays here untouched; never taken off after the caller stopped waiting for it.
+            synchronized(lock) {
+                val rec = recording
+                if (!gaveUp && !released && rec != null && !rec.failed && !rec.preroll && rec.originNs >= 0 && rec.lastTimestamp >= 0) {
+                    egl.makeCurrent(EGL14.EGL_NO_SURFACE)
+                    egl.destroySurface(rec.surface)
+                    if (rec.ownContext) egl.destroyContext(rec.context)
+                    handover = Handover(rec, rec.lastTimestamp, rec.lastWallNs)
+                    recording = null
+                    releaseScaled()
+                    recFinish?.release()
+                    recFinish = null
+                    egl.makeCurrent(windowSurface)
+                }
             }
-            val ctx = if (direct) egl.mainContext else egl.createContext(config, egl.mainContext)
-            val surface = runCatching { egl.createWindowSurface(recorder.inputSurface, config) }
-                .onFailure { if (!direct) egl.destroyContext(ctx) }.getOrThrow()
-            if (!direct) EventLog.log("Recording through a second GL context (${if (tenBit) 10 else 8}-bit recording, " +
-                "${egl.recordableBits}-bit main config)")
-            // Narrower than the image (an encoder that takes less): develop at that size instead.
-            val scaled = !superpixel && outW < w * 0.95f
-            releaseScaled()
-            if (scaled) {
-                scW = outW
-                scH = (h.toLong() * outW / w).toInt()
-                scViewTex = Gl.texture2D(GLES30.GL_RGBA16F, scW, scH, linear = true)
-                scLogTex = Gl.texture2D(GLES30.GL_RGBA16F, scW, scH, linear = true)
+            done.countDown()
+        }
+        done.await(2, java.util.concurrent.TimeUnit.SECONDS)
+        return synchronized(lock) {
+            gaveUp = true
+            handover
+        }
+    }
+
+    /**
+     * Carries [h] on with this lens's frames: no pre-roll, the clip's clock runs on. The frame
+     * keeps the encoder's shape: this lens's image is cropped to it about its centre (the X14's
+     * 2.6x is 4080 wide to the 1x's 4096: twelve rows go) and scaled to its size.
+     */
+    fun resumeRecording(h: Handover, onFailed: (String) -> Unit) = handler.post {
+        if (released) return@post onFailed("camera closed")
+        try {
+            val from = h.from
+            val want = from.outW.toFloat() / from.outH
+            val have = w.toFloat() / this@Renderer.h
+            val crop = if (have > want) (want / have).let { floatArrayOf((1f - it) / 2f, 0f, it, 1f) }
+                else (have / want).let { floatArrayOf(0f, (1f - it) / 2f, 1f, it) }
+            openRecording(from.recorder, (1_000_000_000L / from.frameNs).toInt(), from.bakeLut, from.outW, from.outH, crop, onFailed).apply {
+                carryOn(from)
+                clockOffsetNs = from.clockOffsetNs
+                resumed = h
             }
-            // Half turns can be baked in at the same frame size (front camera is upside down in landscape).
-            recording = Recording(recorder, bakeLut, superpixel, if (rotation == 2) 2 else 0, outW, outH,
-                floatArrayOf(0f, (1f - cropHeight) / 2f, 1f, cropHeight), ctx, surface, 1_000_000_000L / fps, mirror, scaled, onFailed,
-                ownContext = !direct)
-            // Colour NR's history at the recorded size now, rather than inside the pre-roll's frames.
-            if (cleanup >= 2) developTarget().let { ensureHistory(it.width, it.height) }
         } catch (e: Exception) {
             onFailed(e.message ?: e.javaClass.simpleName)
         }
@@ -1405,7 +1508,21 @@ class Renderer(
             rec.shiftNs = shift
             rec.lastTimestamp = -1L // the frame interval across the pause isn't a loss
         }
-        val timestamp = captured - shift
+        // The first frame from a lens that took the clip over: where it belongs in the clip is the
+        // last frame's time plus the time that really passed. Cameras on the phone's boot-time
+        // clock agree with that as they are; any other clock is set against it once.
+        rec.resumed?.let { from ->
+            rec.resumed = null
+            val gapNs = SystemClock.elapsedRealtimeNanos() - from.lastWallNs
+            // On the first lens's clock, like from.lastTimestamp.
+            val here = captured - shift - rec.clockOffsetNs
+            val apart = here - (from.lastTimestamp + gapNs)
+            if (abs(apart) > 250_000_000L || here <= from.lastTimestamp) rec.clockOffsetNs += apart
+            rec.lastTimestamp = -1L // the frames the lens change took aren't lost ones
+            EventLog.log("Recording carries on with $pacingLabel after %.0f ms without frames".format(gapNs / 1e6) +
+                (if (apart != 0L && rec.clockOffsetNs != from.from.clockOffsetNs) " (its clock is %.0f ms apart: set against the first lens's)".format(apart / 1e6) else ""))
+        }
+        val timestamp = captured - shift - rec.clockOffsetNs
         if (rec.originNs < 0) {
             rec.originNs = timestamp
             rec.recorder.onFirstVideoFrame(timestamp)
@@ -1433,6 +1550,7 @@ class Renderer(
             }
         }
         rec.lastTimestamp = timestamp
+        rec.lastWallNs = SystemClock.elapsedRealtimeNanos()
         if (!rec.preroll) rec.clipFrames++
 
         // A second context shares our textures: it waits on the GPU (not the CPU) for the compute
@@ -1458,6 +1576,9 @@ class Renderer(
             recFinish?.out ?: if (rec.bakeLut) target.view else target.log,
             rotationQuarterTurns = rec.quarterTurns,
             crop = zoomed(rec.crop),
+            // A lens whose frame isn't the encoder's size (a clip carried over from another lens):
+            // nearly 1:1, where plain bilinear makes the noise beat.
+            smooth = zoom <= 1.0005f && beatsWithNoise(target.width * rec.crop[2] / rec.outW),
             mirror = rec.mirror,
         )
         if (Recorder.debugBars) drawTestBars(rec.outW, rec.outH)
@@ -1695,8 +1816,13 @@ class Renderer(
         exposureComp = (shownExposure / frameExposure).coerceIn(0.25, 4.0).toFloat()
     }
 
+    private var strideLogged = false
     private fun uploadRaw(image: Image) {
         val plane = image.planes[0]
+        if (!strideLogged) {
+            strideLogged = true
+            EventLog.log("RAW rows of $pacingLabel: $w px in a stride of ${plane.rowStride / plane.pixelStride} px")
+        }
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTex)
         // Camera rows can be padded; tell GL the real row length so no copy is needed.
         GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, plane.rowStride / plane.pixelStride)

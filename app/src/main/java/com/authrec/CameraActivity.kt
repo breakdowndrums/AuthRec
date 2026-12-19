@@ -2185,6 +2185,8 @@ class CameraActivity : Activity() {
         val cur = lenses.getOrNull(lensIndex) ?: return
         if (photoBusy || scanning) return
         val z = wish.coerceIn(0.5f, MAX_ZOOM)
+        // Not while recording: a lens change holds the picture for a second and a half there, which
+        // a zoom shouldn't do unasked (a tap on the lens does it).
         val mayChangeLens = recorder == null && !stopping && !warmingUp && !cur.front &&
             SystemClock.elapsedRealtime() - lensHandoverMs > 900
         if (mayChangeLens) {
@@ -2219,6 +2221,14 @@ class CameraActivity : Activity() {
     internal fun switchLens(index: Int, remember: Boolean = true, keepZoom: Boolean = false) {
         val l = lenses.getOrNull(index) ?: return
         if (photoBusy) return
+        // While a clip records: the recording is taken off this lens's renderer and the next
+        // lens's carries it on (back lenses only: the front camera is mounted the other way round).
+        if (recorder != null) {
+            val from = lenses.getOrNull(lensIndex)
+            if (!recording || stopping || l.front || from == null || from.front || index == lensIndex) return
+            pendingHandover = renderer?.detachRecording() ?: return
+            EventLog.log("Recording: lens change ${from.label} → ${l.label}")
+        }
         EventLog.log("Switching to ${l.label} (${l.key})")
         if (!keepZoom) {
             zoom = 1f
@@ -2230,6 +2240,34 @@ class CameraActivity : Activity() {
         sessionVariant = 0
         layoutFailures = 0
         restartPipeline()
+        // The lens didn't come up (no camera, no renderer): the clip ends with what it has.
+        pendingHandover?.let {
+            pendingHandover = null
+            endRecordingWithoutRenderer("Stopped: the ${l.label} lens couldn't be opened")
+        }
+    }
+
+    /** A recording waiting for the next lens's renderer (see [switchLens]). */
+    private var pendingHandover: Renderer.Handover? = null
+
+    /** Ends a clip no renderer is feeding any more (a lens change that failed). */
+    private fun endRecordingWithoutRenderer(why: String) {
+        val rec = recorder ?: return
+        info.removeCallbacks(commitRecording)
+        warmingUp = false
+        recorder = null
+        stopping = true
+        updateUi()
+        rec.stop { result ->
+            val msg = "$why. Saved ${result.frames} frames, ${result.bytes / 1_000_000} MB" + (result.error?.let { " — $it" } ?: "")
+            EventLog.log("Recording: $msg → ${result.uri}")
+            runOnUiThread {
+                stopping = false
+                lastResult = msg
+                updateUi()
+                applyPose()
+            }
+        }
     }
 
     /**
@@ -2265,8 +2303,12 @@ class CameraActivity : Activity() {
 
     private fun restartPipeline() {
         softAf?.cancel()
+        val t0 = SystemClock.elapsedRealtime()
         teardownPipeline()
+        val t1 = SystemClock.elapsedRealtime()
         setupPipeline()
+        val t2 = SystemClock.elapsedRealtime()
+        if (t2 - t0 > 300) EventLog.log("Pipeline restart: ${t1 - t0} ms taking the old one down, ${t2 - t1} ms setting the new one up")
         if (resumed) camera?.open(capture)
         updateUi()
     }
@@ -2453,6 +2495,15 @@ class CameraActivity : Activity() {
         applyView()
         attachSurface()
         resetFocusForLens()
+        pendingHandover?.let { h ->
+            pendingHandover = null
+            r.resumeRecording(h) { err ->
+                runOnUiThread {
+                    lastResult = "Encoder surface failed: $err"
+                    stopRecording()
+                }
+            }
+        }
         updateUi()
         // The camera opens in onResume (which always follows): the camera service refuses
         // apps that aren't in the foreground yet.
@@ -2843,6 +2894,8 @@ class CameraActivity : Activity() {
 
     /** adb recscale=N: record at N % of the size (debug). */
     private var debugRecScale = 0
+    /** adb recsize=WxH: the encoder's frame size whatever the lens's (the picture stretched to it), to time one lens at another's size. */
+    private var debugRecSize: Pair<Int, Int>? = null
 
     /** One extra second of pre-roll for an encoder slow to start (see [commitRecording]). */
     private var preRollExtended = false
@@ -2880,7 +2933,7 @@ class CameraActivity : Activity() {
         // Scaled down where this phone's encoder doesn't take the full frame (Xiaomi 12: 4096×2176 at most).
         val (boxW, boxH) = recordedSize(cam, effectiveSuperpixel())
         // adb recscale: smaller on purpose, to exercise and time the scaled develop path.
-        val (w, h) = if (debugRecScale in 30..99) (boxW * debugRecScale / 100 / 16 * 16) to (boxH * debugRecScale / 100 / 16 * 16) else boxW to boxH
+        val (w, h) = debugRecSize ?: if (debugRecScale in 30..99) (boxW * debugRecScale / 100 / 16 * 16) to (boxH * debugRecScale / 100 / 16 * 16) else boxW to boxH
         preRollExtended = false
         val turn = recordingRotation()
         val config = RecordConfig(recCodec, bitrateMbps, capture.fps, audioOn, cam.info.timestampsAreBoottime, turn)
@@ -3538,6 +3591,8 @@ class CameraActivity : Activity() {
         extras.getString("aspect")?.let { v -> FrameAspect.entries.firstOrNull { it.label == v || it.name == v }?.let { setAspect(it) } }
         extras.getString("ui")?.let { setClassicUi(it == "classic") }
         if (extras.containsKey("recscale")) debugRecScale = extras.getInt("recscale")
+        if (extras.containsKey("recsize")) debugRecSize = extras.getString("recsize")?.split("x")?.mapNotNull { it.toIntOrNull() }
+            ?.takeIf { it.size == 2 && it[0] > 0 && it[1] > 0 }?.let { it[0] to it[1] }
         if (extras.containsKey("slowframe")) Renderer.debugSlowFrameMs = extras.getInt("slowframe")
         if (extras.containsKey("photoframes")) debugPhotoFrames = extras.getInt("photoframes")
         if (extras.containsKey("photomerge")) Renderer.debugPhotoMerge = extras.getBoolean("photomerge")

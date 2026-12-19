@@ -1015,7 +1015,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
 
     /** A tap on a lens: that lens; on the one in use while zoomed: back to its whole frame. */
     private fun lensChipTapped(i: Int) {
-        if (i != a.lensIndex) { if (!a.recording) a.switchLens(i) } else if (a.zoom > 1.005f) a.setZoom(1f)
+        if (i != a.lensIndex) a.switchLens(i) else if (a.zoom > 1.005f) a.setZoom(1f)
     }
 
     /**
@@ -1169,7 +1169,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         rebuildLenses()
         val current = a.lenses.getOrNull(a.lensIndex)
         if (current != null && !current.front) lastBack = current.key
-        // While recording the chips stay live for the zoom drag (a tap on another lens waits for the clip's end).
+        // While recording the chips stay live: the zoom drag, and a lens change inside the clip.
         lensChips.values.forEach { it.isEnabled = (!busy || recording) && !a.scanning }
         // The accent pill rides from the old lens to the new one (none on the front camera).
         lensColumn.select(lensChips[a.lensIndex])
