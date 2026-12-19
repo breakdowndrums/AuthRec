@@ -35,6 +35,8 @@ class ModelStore(private val context: Context) {
 
     private val dir get() = File(context.getExternalFilesDir(null), "models").apply { mkdirs() }
     val file get() = File(dir, info.file)
+    /** The model's evaluated instructions, kept between loads (~15 MB; [Llm.load] checks it matches). */
+    val stateFile get() = File(dir, "prompt.state")
     private val part get() = File(dir, info.file + ".part")
     private val prefs = context.getSharedPreferences("lookgen", Context.MODE_PRIVATE)
     private val dm = context.getSystemService(DownloadManager::class.java)
@@ -78,15 +80,12 @@ class ModelStore(private val context: Context) {
     }
 
     /**
-     * DownloadManager only takes requests from apps with the INTERNET permission, which AuthRec
-     * doesn't have (a camera that never goes online). Without it the browser fetches the file and
-     * the user imports it.
+     * DownloadManager only takes requests from apps with the INTERNET permission: AuthRec has it
+     * for this download alone (the owner's choice, 2026-12-19, over the browser and an import).
      */
-    val canDownload get() = context.checkSelfPermission(android.Manifest.permission.INTERNET) ==
-        android.content.pm.PackageManager.PERMISSION_GRANTED
-
     fun download(wifiOnly: Boolean) {
         part.delete()
+        stateFile.delete()
         val req = DownloadManager.Request(Uri.parse(info.url))
             .setTitle("AuthRec: look model")
             .setDescription("${info.name}, ${gb(info.size)}")
@@ -107,6 +106,7 @@ class ModelStore(private val context: Context) {
     /** Copies a file the user picked (an already-downloaded GGUF); check it with [verify] next. */
     fun import(uri: Uri, progress: (Long) -> Unit) {
         part.delete()
+        stateFile.delete()
         context.contentResolver.openInputStream(uri)!!.use { input ->
             part.outputStream().use { out ->
                 val buf = ByteArray(1 shl 20)
@@ -147,6 +147,7 @@ class ModelStore(private val context: Context) {
     fun delete() {
         cancelDownload()
         file.delete()
+        stateFile.delete()
         prefs.edit().remove(KEY_CHECKED).apply()
     }
 

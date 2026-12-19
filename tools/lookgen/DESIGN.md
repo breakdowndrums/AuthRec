@@ -200,11 +200,10 @@ The owner's three pictures (`owner.jpg`):
 
 ## 4. Stage 3: the prototype on the phone (owner's go-ahead 2026-12-19, "go ahead with the phone prototype using E2B")
 
-**How to open it:** `adb shell am start -n com.authrec/.lookgen.LookGenActivity` (no launcher
-entry; app code in `app/src/main/java/com/authrec/lookgen/`, native in `app/src/main/cpp/lookgen/`).
-It makes a look from words or from a picture and opens it in the Look Editor on the last frame the
-camera gave the editor; save it there. The dials and grain the model proposes are listed on the
-screen (the editor has no dials).
+**How to open it (stage 3; section 5 has the app's way in):** adb only, a plain screen (app code in
+`app/src/main/java/com/authrec/lookgen/`, native in `app/src/main/cpp/lookgen/`). It made a look
+from words or from a picture and opened it in the Look Editor on the last frame the camera gave
+the editor; it was saved there.
 
 **Runtime: llama.cpp 1.2.0 (MIT), CPU only, vendored as source** like the codecs
 (`cpp/third_party/llama.cpp`: include, src, ggml with the CPU backend; Armv8.2 + dot products).
@@ -228,7 +227,8 @@ folder (resumes, survives the app being closed, shows its own notification), the
 its SHA-256 and shows it as ready, with Delete. "Import a file…" takes a GGUF the user already
 has. DownloadManager needs the INTERNET permission, which AuthRec didn't have (it crashed on the
 phone); **the owner chose to add it** (2026-12-19, "Add the permission"; only this download uses
-it). Without the permission the code falls back to opening the link in the browser and importing.
+it). (Stage 3 also had a fallback to the browser and an import, for a build without the
+permission; section 5 removed it.)
 Tested on the phone: "On Wi-Fi" with Wi-Fi off queues and waits ("waiting for Wi-Fi"); cancelled.
 Not tested: a whole download (the phone was on mobile data) and its completion → check → ready.
 
@@ -265,6 +265,39 @@ in double, greys on a histogram bin edge fell in the neighbouring bin).
 shorter answer format, llama.cpp's OpenCL backend for Adreno, or the teacher → student model
 (no long prompt, a 0.8–2B student). Then a real entry point (a "Describe a look" button in the
 Look menu or the editor), and a whole download on Wi-Fi.
+
+## 5. App-ready for 1.0 (owner: "yep do it", 2026-12-19)
+
+**The way in:** Looks. Glass: the sheet's row "Make a look from words or a picture" (an action row
+with a chevron, first in the sheet, in Simple too); Classic: the look menu's "Make a look from words
+or a picture…". The camera grabs its live log frame first, as for the editor (on the ISP source it
+opens without one). adb: `am start -n com.authrec/.CameraActivity --es cmd makelook`.
+
+**The screen** (`LookGenActivity`, rebuilt on main's Glass kit like the look editor): the frame
+beside a glass panel (under it upright; the screen turns with the phone where the camera's does),
+the frame blurred behind both, clear of the cut-out and the keyboard. Header: ✕, "Make a look",
+Edit…, Use (lit once there is a look). Tabs Words | Picture (`UiKit.track`). Words: what the model
+is and getting it (`UiKit.action` rows: Download, Import a file you already have; a bar with speed
+and time left while it downloads, then the checksum), then the field, four ideas to tap, and
+"Make the look" (lit). Picture: the system photo picker. The made look shows on the frame at once
+(hold to compare with plain Rec.709) with a line in words ("Black and white, contrast −10, fade
+15 %…") and the dials it suggests (Texture / Clarity / Dehaze are camera settings, not part of a
+look: named, not set). **Use** asks a name (from the words) and saves it among the user's looks;
+the camera selects it straight away (the editor's result path). **Edit…** opens the editor on it;
+what is saved there comes back the same way. Leaving with an unused look asks first. A row at the
+bottom has the model's details and Delete.
+
+**While it works:** a line and a bar under the tabs, with the seconds so far and Cancel: "Opening
+the model" (per mille of the file, from llama.cpp's load callback), "Reading its instructions (the
+first time only)" (tokens, in steps of 256), "Reading your words", then "Deciding contrast /
+warmth / the shadows' colour…" with the share of the answer's settings written so far (read from
+the text the model has written). Cancel stops within a step (load: the callback returns false;
+prompt: between steps; writing: between tokens) and frees the screen at once.
+
+**Faster first look:** the model is opened as soon as the screen opens (while the words are typed),
+and the evaluated instructions are kept in a file beside the model (`prompt.state`, 15 MB; used
+only if its tokens are the prompt's: a new prompt or model evaluates again). Mac: the second load
+skips the 1,427-token evaluation (1.4 s there, ~10–12 s on the phone) and the answer is identical.
 
 ## Caveats
 

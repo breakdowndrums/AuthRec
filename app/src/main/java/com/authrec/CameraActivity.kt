@@ -2219,6 +2219,7 @@ class CameraActivity : Activity() {
             sub.add(5, LUT_INPUT_BASE, 0, (if (current == null) "● " else "") + "Our log as is (no conversion)")
             LogProfile.entries.forEach { p -> sub.add(5, LUT_INPUT_BASE + 1 + p.ordinal, p.ordinal + 1, (if (current == p) "● " else "") + p.label) }
         }
+        menu.menu.add(6, MAKE_LOOK_ITEM, first + views.size + 1, "Make a look from words or a picture…")
         if (!simple) menu.menu.add(6, IMPORT_ITEM, first + views.size + 1, "Import a .cube LUT…")
         // The user's own looks and imported LUTs can go again (Glass: hold one in the list).
         val own = views.filter { deletable(it) }
@@ -2236,6 +2237,7 @@ class CameraActivity : Activity() {
                 item.itemId in PROFILE_EDIT_BASE until PROFILE_EDIT_BASE + profiles.size -> promptEditProfile(profiles[item.itemId - PROFILE_EDIT_BASE])
                 item.itemId in PROFILE_BASE until PROFILE_BASE + profiles.size -> applyProfile(profiles[item.itemId - PROFILE_BASE])
                 item.itemId == IMPORT_ITEM -> pickLut()
+                item.itemId == MAKE_LOOK_ITEM -> openLookMaker()
                 item.itemId in VIEW_DELETE_BASE until VIEW_DELETE_BASE + own.size -> promptDeleteView(own[item.itemId - VIEW_DELETE_BASE])
                 item.itemId in LUT_INPUT_BASE..LUT_INPUT_BASE + LogProfile.entries.size -> cube?.let { setLutInput(it.file, LogProfile.entries.getOrNull(item.itemId - LUT_INPUT_BASE - 1)) }
                 else -> selectView(item.itemId)
@@ -3523,18 +3525,28 @@ class CameraActivity : Activity() {
     }
 
     /** Grabs the live log frame and opens the editor on the current look. */
-    internal fun openLookEditor() {
-        if (ispRunning) return note("The look editor needs the RAW source")
+    internal fun openLookEditor() = openOnFrame(maker = false)
+
+    /** Grabs the live log frame and opens Make a look (from words or a picture) on it. */
+    internal fun openLookMaker() = openOnFrame(maker = true)
+
+    /**
+     * The look editor or Make a look, on the live log frame. Make a look also opens on the ISP
+     * source, without a frame (it only shows the look there; the editor needs one to edit on).
+     */
+    private fun openOnFrame(maker: Boolean) {
+        if (ispRunning && !maker) return note("The look editor needs the RAW source")
         val sample = File(cacheDir, "look-sample.png")
-        fun open() {
-            val intent = Intent(this, LookEditorActivity::class.java)
+        fun open(withFrame: Boolean = true) {
+            val intent = Intent(this, if (maker) com.authrec.lookgen.LookGenActivity::class.java else LookEditorActivity::class.java)
                 .putExtra(LookEditorActivity.EXTRA_PROFILE, profile.name)
-                .putExtra(LookEditorActivity.EXTRA_SAMPLE, sample.absolutePath)
                 // The frame is the sensor's image: upright only in one pose of the phone.
                 .putExtra(LookEditorActivity.EXTRA_TURN, if (camera == null) (heldDegrees.takeIf { it >= 0 } ?: 270).let { (it + 90) % 360 } else recordingRotation())
                 // The editor starts the way up this screen is, and turns with the phone where this one does.
                 .putExtra(LookEditorActivity.EXTRA_ORIENTATION, requestedOrientation)
                 .putExtra(LookEditorActivity.EXTRA_FOLLOW_POSE, ui.rotatesWithScreen && !debugPose)
+            if (withFrame) intent.putExtra(LookEditorActivity.EXTRA_SAMPLE, sample.absolutePath)
+            if (maker) return startActivityForResult(intent, REQ_MAKE_LOOK)
             when (val v = views.getOrNull(viewIndex)) {
                 is ViewEntry.UserLook -> intent.putExtra(LookEditorActivity.EXTRA_LOOK, v.look.file?.absolutePath)
                 is ViewEntry.BuiltIn -> intent.putExtra(LookEditorActivity.EXTRA_PRESET, v.look.name)
@@ -3547,12 +3559,13 @@ class CameraActivity : Activity() {
             }
             startActivityForResult(intent, REQ_EDIT_LOOK)
         }
+        if (ispRunning) return open(withFrame = false)  // (Make a look: the editor returned above)
         // Debug (adb editframe): a log frame from a file, so the editor opens where no camera runs (the emulator).
         debugEditFrame?.let { f ->
             runCatching { f.copyTo(sample, overwrite = true) }.onFailure { return note("editframe: ${it.message}") }
             return open()
         }
-        val r = renderer ?: return
+        val r = renderer ?: return if (maker) open(withFrame = false) else Unit
         r.captureLogFrame(1000) { bmp ->
             sample.outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
             runOnUiThread { open() }
@@ -3564,7 +3577,8 @@ class CameraActivity : Activity() {
         if (resultCode != RESULT_OK || data == null) return
         when (requestCode) {
             REQ_PICK_LUT -> data.data?.let { importFile(it) }
-            REQ_EDIT_LOOK -> data.getStringExtra(LookEditorActivity.EXTRA_LOOK)?.let { path ->
+            // A look saved in the editor, or made in Make a look (from there, maybe through the editor).
+            REQ_EDIT_LOOK, REQ_MAKE_LOOK -> data.getStringExtra(LookEditorActivity.EXTRA_LOOK)?.let { path ->
                 // onResume follows and re-applies; point the selection at the saved look first.
                 val saved = runCatching { Look.load(File(path)) }.getOrNull() ?: return
                 refreshViews(selectLabel = ViewEntry.UserLook(saved).label)
@@ -3862,7 +3876,7 @@ class CameraActivity : Activity() {
     /**
      * adb control, for testing without touching the phone
      * (adb shell am start -n com.authrec/.CameraActivity --es cmd rec ...). Extras:
-     * cmd = rec | stop | edit (look editor) | dumpcams (log every camera id) | refshot (RAW+ISP JPEG
+     * cmd = rec | stop | edit (look editor) | makelook (Make a look) | dumpcams (log every camera id) | refshot (RAW+ISP JPEG
      *   reference into files/ref/, see tools/refshot),
      * codec = HEVC_10 | HEVC_8 | AVC_8, bitrate = Mbps, fps = 24|25|30, source = RAW | ISP,
      * bake / superpixel / audio / wblock / simple = true|false, profile = APPLE_LOG | SLOG3 | LOGC3,
@@ -4130,6 +4144,7 @@ class CameraActivity : Activity() {
             "pause" -> togglePause()
             "snap" -> takeSnap()
             "edit" -> info.postDelayed({ openLookEditor() }, 1500)
+            "makelook" -> info.postDelayed({ openLookMaker() }, 1500)
             "dumpcams" -> Thread { dumpCameras() }.start()
             // Exercises the failure handling: the camera closes as if the HAL had reported an error
             // (after the resume that follows this intent), and the next `count` opens fail too.
@@ -4171,6 +4186,7 @@ class CameraActivity : Activity() {
         private const val REQ_PERMISSIONS = 1
         private const val REQ_PICK_LUT = 2
         private const val REQ_EDIT_LOOK = 3
+        private const val REQ_MAKE_LOOK = 4
         /** Fallback RAW log-average for AE: Priority if no measurement exists yet. */
         private const val DEFAULT_PRIORITY_TARGET = 0.025
         val BITRATES_2K = listOf(25, 50, 75, 100)
@@ -4230,5 +4246,6 @@ class CameraActivity : Activity() {
         private const val PROFILE_SHARE_BASE = 14_000
         private const val VIEW_DELETE_MENU = 11_005
         private const val VIEW_DELETE_BASE = 15_000
+        private const val MAKE_LOOK_ITEM = 11_006
     }
 }
