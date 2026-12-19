@@ -377,6 +377,11 @@ class CameraActivity : Activity() {
         installBundledLuts()
         installBundledPresets()
         recordingLimits = RecordingCheck.load(this)?.also { r -> r.box?.let { encoderBox = it } }
+        // adb `settingssheet` on a fresh start: before the layout is built, so nothing is rebuilt for it.
+        if (savedInstanceState == null && intent?.hasCategory(Intent.CATEGORY_LAUNCHER) == false &&
+            intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0 && intent.hasExtra("settingssheet")) {
+            com.authrec.ui.tabbedSettings = intent.getIntExtra("settingssheet", 1) != 0
+        }
         buildUi()
         // Turning with the phone, the picture should just be there the new way up: no cross-fade.
         window.attributes = window.attributes.apply { rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_SEAMLESS }
@@ -3867,13 +3872,24 @@ class CameraActivity : Activity() {
      * screen turns; -1 = follow the sensor again), layerturn = the same for the controls' layer alone (as before 2026-12-19),
      * torch = true|false (`--ez`), haptics = true|false (`--ez`: the taps at REC, stop, pause and a photo),
      * zoom = digital zoom on the lens in use (`--ef`; past the next lens's field of view that lens takes over),
-     * lutsoften = true|false (`--ez`: hard looks softened), softenhint = reset | show (the offer to soften a look).
+     * lutsoften = true|false (`--ez`: hard looks softened), softenhint = reset | show (the offer to soften a look),
+     * fakelenses = "0.6x,1x,2.6x" | off (Glass's lens control drawn for these back lenses, to look at its layout),
+     * settingssheet = 1 | 0 (`--ei`: Glass's settings sheet with tabs, or the flat list before 2026-12-19, to compare;
+     * until the process ends. On a running app the screen is rebuilt for it and the intent's other extras are dropped:
+     * send them in a second command).
      */
     private fun handleCommands(intent: Intent?) {
         // Launchers add their own extras (Xiaomi's sends e.g. "profile"); only adb-style intents
         // without the launcher category are commands.
         if (intent?.hasCategory(Intent.CATEGORY_LAUNCHER) == true) return
         val extras = intent?.extras ?: return
+        if (extras.containsKey("settingssheet") && (extras.getInt("settingssheet") != 0) != com.authrec.ui.tabbedSettings) {
+            com.authrec.ui.tabbedSettings = extras.getInt("settingssheet") != 0
+            if (!classicUi && !recording) {
+                recreate()
+                return
+            }
+        }
         if (recorder == null) {
             if (extras.containsKey("simple")) setSimple(extras.getBoolean("simple"))
             if (extras.containsKey("photo")) setPhoto(extras.getBoolean("photo"))
@@ -4007,6 +4023,7 @@ class CameraActivity : Activity() {
         if (extras.containsKey("fakeheat")) {
             info.postDelayed({ onHeat(extras.getFloat("fakeheat"), thermalStatus) }, extras.getInt("fakeheatdelay", 500).toLong())
         }
+        extras.getString("fakelenses")?.let { v -> com.authrec.ui.fakeLensLabels = if (v == "off") null else v.split(",").map { it.trim() } }
         savePrefs()
         updateUi()
         extras.getString("aspect")?.let { v -> FrameAspect.entries.firstOrNull { it.label == v || it.name == v }?.let { setAspect(it) } }

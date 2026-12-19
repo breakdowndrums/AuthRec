@@ -40,6 +40,10 @@ internal object Glass {
     const val AMBER = 0xFFFFB300.toInt()
     const val TEXT = Color.WHITE
     const val TEXT_DIM = 0xB3FFFFFF.toInt()
+    /** A segmented track on a glass panel, the light pill on a chosen tab, a pressed list row. */
+    const val TRACK = 0x47000000
+    const val TAB_PILL = 0x38FFFFFF
+    const val PRESSED = 0x1FFFFFFF
 
     fun dp(context: Context, v: Float) = v * context.resources.displayMetrics.density
 }
@@ -439,9 +443,94 @@ internal class SelectionLayout(context: Context) : LinearLayout(context) {
     override fun dispatchDraw(canvas: Canvas) {
         val v = chosen
         if (shown > 0f && !cur.isEmpty) {
-            sheen.drawLit(canvas, cur, curRadius, color, (0xE6 * shown * (if (v == null || v.isEnabled) 1f else 0.45f)).toInt())
+            // The colour's own alpha counts (the tabs' light pill is a translucent white).
+            sheen.drawLit(canvas, cur, curRadius, color, (Color.alpha(color) * 0.9f * shown * (if (v == null || v.isEnabled) 1f else 0.45f)).toInt())
         }
         super.dispatchDraw(canvas)
+    }
+}
+
+/**
+ * The pages of a tabbed sheet, one showing. A change of page cross-fades with a short slide in
+ * the direction of travel, and the pager's height goes from the old page's to the new one's with
+ * it (the sheet around it wraps it, so the sheet, and the frosted glass behind, follow). The pill
+ * slide's time and curve ([SelectionLayout]). Nothing runs once the change is done.
+ */
+internal class SheetPager(context: Context) : android.widget.FrameLayout(context) {
+    private var current: View? = null
+    private var leaving: View? = null
+    private var fromHeight = 0
+    private var targetHeight = 0
+    /** How far the change has come (1 = at rest). */
+    private var f = 1f
+    private var dir = 0
+    private var anim: ValueAnimator? = null
+    private val shift = dp(26).toFloat()
+
+    /** [direction]: +1 = the new page comes in from the right, -1 from the left, 0 = fades in place. */
+    fun show(page: View, direction: Int, animate: Boolean) {
+        if (page === current) return
+        anim?.cancel()
+        settle()
+        val old = current
+        current = page
+        page.visibility = View.VISIBLE
+        if (!animate || old == null || !isLaidOut || height == 0) {
+            old?.visibility = View.GONE
+            requestLayout()
+            return
+        }
+        leaving = old
+        fromHeight = height
+        dir = direction
+        step(0f)
+        anim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 280
+            interpolator = android.view.animation.DecelerateInterpolator(1.6f)
+            addUpdateListener { step(it.animatedValue as Float) }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) = settle()
+            })
+            start()
+        }
+    }
+
+    private fun step(v: Float) {
+        f = v
+        // The old page is gone before the new one is half in: two texts never read at once.
+        leaving?.let {
+            it.alpha = (1f - v * 2.5f).coerceAtLeast(0f)
+            it.translationX = -dir * shift * v
+        }
+        current?.let {
+            it.alpha = ((v - 0.4f) / 0.6f).coerceIn(0f, 1f)
+            it.translationX = dir * shift * (1f - v)
+        }
+        if (fromHeight != targetHeight) requestLayout()
+    }
+
+    private fun settle() {
+        leaving?.let {
+            it.visibility = View.GONE
+            it.alpha = 1f
+            it.translationX = 0f
+        }
+        leaving = null
+        current?.let {
+            it.alpha = 1f
+            it.translationX = 0f
+        }
+        if (f != 1f) {
+            f = 1f
+            requestLayout()
+        }
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        val page = current ?: return
+        targetHeight = page.measuredHeight
+        setMeasuredDimension(measuredWidth, if (f < 1f) (fromHeight + (targetHeight - fromHeight) * f + 0.5f).toInt() else targetHeight)
     }
 }
 
@@ -542,6 +631,66 @@ internal class UiKit(val context: Context, val glass: Boolean) {
             else buttons.forEachIndexed { i, b -> b.setTextColor(if (i == chosen) Glass.ACCENT else Color.WHITE) }
         }
         return row to mark
+    }
+
+    /**
+     * The same choice as [segmented] drawn as one shape: a dark track holding the options as plain
+     * text, the chosen one on a pill that slides ([SelectionLayout]). For rows on a glass panel,
+     * where a capsule with a rim per option made a sheet of forty outlines (owner, 2026-12-19:
+     * "so cluttered"). [tabs]: larger, with a light pill (where it navigates rather than sets).
+     */
+    fun track(options: List<String>, tabs: Boolean = false, onPick: (Int) -> Unit): Pair<SelectionLayout, (Int) -> Unit> {
+        val row = SelectionLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            if (tabs) color = Glass.TAB_PILL
+            background = GradientDrawable().apply {
+                setColor(Glass.TRACK)
+                cornerRadius = context.dp(40).toFloat()
+            }
+            val pad = context.dp(3)
+            setPadding(pad, pad, pad, pad)
+        }
+        val cells = options.mapIndexed { i, o ->
+            TextView(context).apply {
+                text = o
+                textSize = if (tabs) 13f else 12f
+                setTextColor(Glass.TEXT_DIM)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                gravity = Gravity.CENTER
+                // Not isSingleLine: a centred single-line TextView scrolls itself half a million
+                // pixels sideways, and the pill, placed from the cell's rectangle, slid off after it.
+                maxLines = 1
+                setPadding(context.dp(if (tabs) 16 else 11), context.dp(if (tabs) 7 else 6), context.dp(if (tabs) 16 else 11), context.dp(if (tabs) 7 else 6))
+                setOnClickListener { onPick(i) }
+                pressAnimation(this)
+            }.also { row.addView(it, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)) }
+        }
+        val mark: (Int) -> Unit = { chosen ->
+            row.select(cells.getOrNull(chosen))
+            cells.forEachIndexed { i, c -> c.setTextColor(if (i == chosen) Glass.TEXT else Glass.TEXT_DIM) }
+        }
+        return row to mark
+    }
+
+    /** A list row that does or opens something: its name, a chevron, a highlight while pressed. */
+    fun action(text: String, onClick: () -> Unit): LinearLayout = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = context.dp(36)
+        setPadding(context.dp(10), 0, context.dp(10), 0)
+        background = android.graphics.drawable.StateListDrawable().apply {
+            setEnterFadeDuration(70)
+            setExitFadeDuration(140)
+            addState(intArrayOf(android.R.attr.state_pressed), GradientDrawable().apply {
+                setColor(Glass.PRESSED)
+                cornerRadius = context.dp(12).toFloat()
+            })
+            addState(intArrayOf(), android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        }
+        addView(label(text, 13f), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        addView(label("›", 17f, dim = true))
+        setOnClickListener { onClick() }
     }
 
     /** Glass panels appear with a short fade and grow; hiding is immediate (state reads visibility). */
