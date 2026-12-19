@@ -114,26 +114,55 @@ class CubeLut(val name: String, val size: Int, val rgb: FloatArray) {
 
         /** Parses an Adobe/Resolve .cube file (3D only). */
         fun parse(file: File): CubeLut {
+            // The same file again (every lens switch and every start asks for the look anew): the
+            // parsed one, as long as the file hasn't changed. Reading a 33³ .cube took most of the
+            // 0.45 s a lens switch spent before its camera began to open (X14, debug build).
+            val key = "${file.absolutePath}|${file.lastModified()}|${file.length()}"
+            synchronized(cache) { cache[key] }?.let { return it }
+            return parseText(file).also { synchronized(cache) { if (cache.size >= 4) cache.clear(); cache[key] = it } }
+        }
+
+        /** Parsed LUTs by path, time and size. A [CubeLut] is never changed after it's made. */
+        private val cache = HashMap<String, CubeLut>()
+
+        private fun parseText(file: File): CubeLut {
             var size = 0
-            val values = ArrayList<Float>()
+            var values = FloatArray(0)
+            var n = 0
+            val number = FloatArray(3)
             file.forEachLine { raw ->
                 val line = raw.trim()
-                if (line.isEmpty() || line.startsWith("#")) return@forEachLine
-                val parts = line.split(Regex("\\s+"))
-                when {
-                    parts[0] == "LUT_3D_SIZE" -> size = parts[1].toInt()
-                    parts[0] == "LUT_1D_SIZE" -> error("1D LUTs aren't supported")
-                    parts[0] == "DOMAIN_MIN" || parts[0] == "DOMAIN_MAX" -> {
-                        require(parts.drop(1).all { it.toFloat() == if (parts[0] == "DOMAIN_MIN") 0f else 1f }) {
+                if (line.isEmpty() || line[0] == '#') return@forEachLine
+                val first = line[0]
+                if (first.isLetter()) {
+                    val parts = line.split(Regex("\\s+"))
+                    when (parts[0]) {
+                        "LUT_3D_SIZE" -> size = parts[1].toInt()
+                        "LUT_1D_SIZE" -> error("1D LUTs aren't supported")
+                        "DOMAIN_MIN", "DOMAIN_MAX" -> require(parts.drop(1).all { it.toFloat() == if (parts[0] == "DOMAIN_MIN") 0f else 1f }) {
                             "custom LUT domains aren't supported"
                         }
+                        else -> Unit // TITLE and other keywords
                     }
-                    parts[0][0].isLetter() -> Unit // TITLE and other keywords
-                    else -> parts.take(3).forEach { values += it.toFloat() }
+                    return@forEachLine
                 }
+                // A row of numbers: the first three, split by hand (a Regex split and boxed floats
+                // for each of 36 000 rows were the slow part).
+                var i = 0
+                var got = 0
+                val end = line.length
+                while (got < 3 && i < end) {
+                    while (i < end && line[i].isWhitespace()) i++
+                    if (i >= end) break
+                    val from = i
+                    while (i < end && !line[i].isWhitespace()) i++
+                    number[got++] = line.substring(from, i).toFloat()
+                }
+                if (n + got > values.size) values = values.copyOf(maxOf(size * size * size * 3, values.size * 2, 3 * 4096))
+                for (k in 0 until got) values[n++] = number[k]
             }
             require(size > 1) { "missing LUT_3D_SIZE" }
-            return CubeLut(file.nameWithoutExtension, size, values.toFloatArray())
+            return CubeLut(file.nameWithoutExtension, size, if (n == values.size) values else values.copyOf(n))
         }
     }
 }
