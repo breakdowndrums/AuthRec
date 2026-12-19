@@ -7,6 +7,10 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <!-- The recordings list: clips an earlier install made (this install's own need nothing). -->
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <!-- Only for fetching the look model on request (lookgen.ModelStore, through the system's
+         DownloadManager, which needs it): the owner's choice of one tap over browser + import
+         (2026-12-19). Nothing else in the app goes online. -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <uses-feature android:name="android.hardware.camera" android:required="true" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />

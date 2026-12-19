@@ -27,6 +27,7 @@ import java.io.File
 /**
  * Prototype, adb only (no launcher entry, nothing else opens it):
  *   adb shell am start -n com.authrec/.lookgen.LookGenActivity
+ *   (… --ez cancelDownload true: cancel a queued model download and close)
  *
  * A look from words (Gemma 4 E2B on the phone, [Llm]) or from a picture ([RefModel]), handed to
  * the Look Editor as a look file, shown on the last frame the camera gave the editor. Save it
@@ -60,6 +61,14 @@ class LookGenActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = ModelStore(this)
+        // adb: … --ez cancelDownload true cancels a queued download without the screen (works
+        // behind the lock screen, where the Cancel button can't be reached).
+        if (intent.getBooleanExtra("cancelDownload", false)) {
+            store.cancelDownload()
+            android.util.Log.i("lookgen", "download cancelled over adb")
+            finish()
+            return
+        }
         buildUi()
     }
 

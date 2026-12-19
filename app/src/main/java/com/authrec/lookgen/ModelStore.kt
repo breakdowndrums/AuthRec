@@ -60,7 +60,9 @@ class ModelStore(private val context: Context) {
                         else -> return State.Downloading(done, info.size, status == DownloadManager.STATUS_PAUSED,
                             when (reason) {
                                 DownloadManager.PAUSED_QUEUED_FOR_WIFI -> "waiting for Wi-Fi"
-                                DownloadManager.PAUSED_WAITING_FOR_NETWORK -> "waiting for a network"
+                                // Wi-Fi only with Wi-Fi off reports this one too (seen on the X14).
+                                DownloadManager.PAUSED_WAITING_FOR_NETWORK ->
+                                    if (prefs.getBoolean(KEY_WIFI_ONLY, false)) "waiting for Wi-Fi" else "waiting for a network"
                                 DownloadManager.PAUSED_WAITING_TO_RETRY -> "retrying"
                                 else -> ""
                             })
@@ -92,7 +94,7 @@ class ModelStore(private val context: Context) {
             .setAllowedOverMetered(!wifiOnly)
             .setAllowedOverRoaming(false)
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-        prefs.edit().putLong(KEY_DOWNLOAD, dm.enqueue(req)).apply()
+        prefs.edit().putLong(KEY_DOWNLOAD, dm.enqueue(req)).putBoolean(KEY_WIFI_ONLY, wifiOnly).apply()
     }
 
     fun cancelDownload() {
@@ -151,6 +153,7 @@ class ModelStore(private val context: Context) {
     companion object {
         private const val KEY_DOWNLOAD = "downloadId"
         private const val KEY_CHECKED = "checked"
+        private const val KEY_WIFI_ONLY = "wifiOnly"
         fun gb(bytes: Long) = "%.2f GB".format(bytes / 1e9)
     }
 }

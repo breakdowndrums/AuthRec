@@ -222,13 +222,15 @@ screen (the editor has no dials).
 - *Model file:* `ggml-org/gemma-4-E2B-it-GGUF`, `gemma-4-E2B-it-Q4_0.gguf`, 2.84 GB, Apache-2.0,
   **not gated** (no Hugging Face login), SHA-256 `8e30dff3…6a52` (from the HF API, checked).
 
-**Getting the model:** AuthRec has no INTERNET permission, and Android's DownloadManager refuses
-requests from apps without it (found on the phone: crash, fixed). So without it, "Download…"
-opens the Hugging Face link in the browser (its own progress, resume, notification), and "Import a
-file…" picks the GGUF from Downloads, copies it into the app's files folder and checks its
-SHA-256. The DownloadManager path (Wi-Fi only or any network, with resume and notification) is in
-the code and used automatically if the owner adds the permission: **an owner decision** (one tap
-instead of two, but a camera app with network access). Delete removes it.
+**Getting the model:** one tap. "Download…" shows what it is (name, licence, source, size) and
+offers "On Wi-Fi" or "Now, any network"; Android's DownloadManager fetches it into the app's files
+folder (resumes, survives the app being closed, shows its own notification), then the app checks
+its SHA-256 and shows it as ready, with Delete. "Import a file…" takes a GGUF the user already
+has. DownloadManager needs the INTERNET permission, which AuthRec didn't have (it crashed on the
+phone); **the owner chose to add it** (2026-12-19, "Add the permission"; only this download uses
+it). Without the permission the code falls back to opening the link in the browser and importing.
+Tested on the phone: "On Wi-Fi" with Wi-Fi off queues and waits ("waiting for Wi-Fi"); cancelled.
+Not tested: a whole download (the phone was on mobile data) and its completion → check → ready.
 
 **Picture → look:** the learned network from section 2 as plain Kotlin (`RefModel.kt`, 1.7 MB of
 weights). `check_ref.py` compares it with torch: looks agree to 0.0003 (Lab in float32 like torch:
@@ -262,7 +264,7 @@ in double, greys on a histogram bin edge fell in the neighbouring bin).
 **Next, if wanted:** speed (a look in 15–20 s is usable but slow): the forced keys (−4 points), a
 shorter answer format, llama.cpp's OpenCL backend for Adreno, or the teacher → student model
 (no long prompt, a 0.8–2B student). Then a real entry point (a "Describe a look" button in the
-Look menu or the editor) and the INTERNET decision.
+Look menu or the editor), and a whole download on Wi-Fi.
 
 ## Caveats
 
