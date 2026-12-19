@@ -63,6 +63,18 @@ internal class GlassSheen {
     private var rimShader: LinearGradient? = null
     private var bodyShader: LinearGradient? = null
     private var bodyColor = 0
+    private var bodyStyle = 0
+    private val glow = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val inner = RectF()
+    private val ring = RectF()
+    /** Top to bottom on a unit square: a little white, nothing, a little black. */
+    private val roundShader = LinearGradient(0f, 0f, 0f, 1f, intArrayOf(0x24FFFFFF, 0x00FFFFFF, 0x00000000, 0x2A000000),
+        floatArrayOf(0f, 0.45f, 0.55f, 1f), Shader.TileMode.CLAMP)
+    private val glossShader = LinearGradient(0f, 0f, 0f, 1f, intArrayOf(0x30FFFFFF, 0x12FFFFFF, 0x00FFFFFF),
+        floatArrayOf(0f, 0.5f, 0.5001f), Shader.TileMode.CLAMP)
+    /** Corner to corner: nothing on the lit half, dark towards the far corner. */
+    private val shadeShader = LinearGradient(0f, 0f, 1f, 1f, intArrayOf(0x00000000, 0x00000000, 0xFF001018.toInt()),
+        floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
     private val density = android.content.res.Resources.getSystem().displayMetrics.density
 
     /** The rim's width in px. */
@@ -84,11 +96,7 @@ internal class GlassSheen {
             rim.shader = LinearGradient(0f, r.top, 0f, r.bottom, 0x66FFFFFF, 0x14FFFFFF, Shader.TileMode.CLAMP)
             rim.alpha = (255 * strength.coerceAtMost(1f)).toInt()
         } else {
-            val shader = rimShader ?: LinearGradient(0f, 0f, 1f, 1f, IntArray(STOPS) { i ->
-                // u: 1 at the lit corner, -1 at the far one. Full strength; the paint's alpha scales it.
-                val a = GlassBackdrop.sheen(1f - 2f * i / (STOPS - 1)) / GlassBackdrop.SHEEN_PEAK
-                Color.argb((255 * a).toInt(), Color.red(RIM_LIGHT), Color.green(RIM_LIGHT), Color.blue(RIM_LIGHT))
-            }, null, Shader.TileMode.CLAMP).also { rimShader = it }
+            val shader = rimShader()
             place(shader, r)
             rim.shader = shader
             rim.alpha = (255 * (GlassBackdrop.SHEEN_PEAK * strength).coerceAtMost(1f)).toInt()
@@ -96,22 +104,101 @@ internal class GlassSheen {
         c.drawRoundRect(r, radius, radius, rim)
     }
 
-    /** A lit shape's fill: [color], a touch lighter at the lit corner and deeper at the far one. */
+    private fun rimShader() = rimShader ?: LinearGradient(0f, 0f, 1f, 1f, IntArray(STOPS) { i ->
+        // u: 1 at the lit corner, -1 at the far one. Full strength; the paint's alpha scales it.
+        val a = GlassBackdrop.sheen(1f - 2f * i / (STOPS - 1)) / GlassBackdrop.SHEEN_PEAK
+        Color.argb((255 * a).toInt(), Color.red(RIM_LIGHT), Color.green(RIM_LIGHT), Color.blue(RIM_LIGHT))
+    }, null, Shader.TileMode.CLAMP).also { rimShader = it }
+
+    /**
+     * A lit shape's fill in [color] (an "on" chip, the selection pill, a dialog's main button).
+     * As glass with a tint, not paint (owner, 2026-12-19: "the blue buttons look rather bland…
+     * flat", "the material doesnt quite match up"): the body runs from lighter at the lit corner
+     * to deeper at the far one and from top to bottom, the light the rim catches carries on a
+     * few dp inside it, and the far side is shaded, so the shape has an edge with thickness like
+     * the clear glass beside it. [GlassBackdrop.litStyle] keeps the plainer and the glossier ones.
+     */
     fun drawLit(c: Canvas, r: RectF, radius: Float, color: Int, alpha: Int) {
-        if (GlassBackdrop.rimStyle < 2) {
-            body.shader = null
-            body.color = color
-        } else {
-            if (bodyShader == null || bodyColor != color) {
-                bodyColor = color
-                bodyShader = LinearGradient(0f, 0f, 1f, 1f, intArrayOf(blend(color, Color.WHITE, 0.13f), color, blend(color, Color.BLACK, 0.10f)),
-                    floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP)
+        val style = if (GlassBackdrop.rimStyle < 2) 0 else GlassBackdrop.litStyle
+        if (style <= 1) {
+            if (style <= 0) {
+                body.shader = null
+                body.color = color
+            } else {
+                if (bodyShader == null || bodyColor != color || bodyStyle != style) {
+                    bodyColor = color
+                    bodyStyle = style
+                    bodyShader = LinearGradient(0f, 0f, 1f, 1f, intArrayOf(blend(color, Color.WHITE, 0.13f), color, blend(color, Color.BLACK, 0.10f)),
+                        floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP)
+                }
+                place(bodyShader!!, r)
+                body.shader = bodyShader
             }
-            place(bodyShader!!, r)
-            body.shader = bodyShader
+            body.alpha = alpha
+            c.drawRoundRect(r, radius, radius, body)
+            return
         }
+        val k = alpha / 255f
+        // 3: the tint thins out over its last dp, so the rim's light (GL's where there is one,
+        // with the scene's colour on it) shows through it as on the clear chips beside it.
+        // 5: it stops short of the rim instead, which the owner read as "a border in between".
+        val edge = if (style == 3) density else if (style == 5) 0.7f * density else 0f
+        inner.set(r)
+        inner.inset(edge, edge)
+        val rad = (radius - edge).coerceAtLeast(0f)
+        if (bodyShader == null || bodyColor != color || bodyStyle != style) {
+            bodyColor = color
+            bodyStyle = style
+            bodyShader = LinearGradient(0f, 0f, 1f, 1f,
+                intArrayOf(blend(color, Color.WHITE, 0.22f), blend(color, Color.WHITE, 0.04f), blend(color, Color.BLACK, 0.10f), blend(color, Color.BLACK, 0.24f)),
+                floatArrayOf(0f, 0.4f, 0.75f, 1f), Shader.TileMode.CLAMP)
+        }
+        place(bodyShader!!, inner)
+        body.shader = bodyShader
+        body.alpha = (alpha * if (style == 5) 0.93f else 1f).toInt()
+        c.drawRoundRect(inner, rad, rad, body)
+        if (style == 3) {
+            ring.set(r)
+            ring.inset(edge / 2, edge / 2)
+            glow.strokeWidth = edge + 1f // a pixel under the body's edge: no seam
+            glow.shader = bodyShader
+            glow.alpha = (alpha * THIN).toInt()
+            c.drawRoundRect(ring, radius - edge / 2, radius - edge / 2, glow)
+        }
+        // Rounder: lighter towards the top, deeper towards the bottom.
+        place(roundShader, inner)
+        body.shader = roundShader
         body.alpha = alpha
-        c.drawRoundRect(r, radius, radius, body)
+        c.drawRoundRect(inner, rad, rad, body)
+        if (style == 4) {
+            // A soft gloss on the upper half, ending in a line as a reflection does.
+            c.save()
+            c.clipRect(inner.left, inner.top, inner.right, inner.top + inner.height() * 0.5f)
+            place(glossShader, inner)
+            body.shader = glossShader
+            c.drawRoundRect(inner, rad, rad, body)
+            c.restore()
+        }
+        // Light inside the rim where the rim is lit, shade inside the far side: dp-wide rings,
+        // each fainter than the one outside it.
+        for (i in 0 until GLOW_RINGS) {
+            val inset = (i + 0.5f) * density
+            ring.set(inner)
+            ring.inset(inset, inset)
+            if (ring.width() <= 0f || ring.height() <= 0f) break
+            val ringRad = (rad - inset).coerceAtLeast(0f)
+            val fade = (1f - i.toFloat() / GLOW_RINGS).let { it * it }
+            glow.strokeWidth = density
+            place(shadeShader, r)
+            glow.shader = shadeShader
+            glow.alpha = (255 * SHADE * fade * k).toInt()
+            c.drawRoundRect(ring, ringRad, ringRad, glow)
+            val light = rimShader()
+            place(light, r)
+            glow.shader = light
+            glow.alpha = (255 * GLOW * fade * k).toInt()
+            c.drawRoundRect(ring, ringRad, ringRad, glow)
+        }
     }
 
     companion object {
@@ -120,6 +207,12 @@ internal class GlassSheen {
         /** The sheen's colour: white with a breath of the accent's blue. */
         const val RIM_LIGHT = 0xFFEAF6FF.toInt()
         private const val STOPS = 17
+        /** A lit shape's inner light and shade: rings a dp wide, and how strong the outermost is. */
+        private const val GLOW_RINGS = 5
+        private const val GLOW = 0.42f
+        private const val SHADE = 0.34f
+        /** How much of the tint is left in its last dp before the rim. */
+        private const val THIN = 0.55f
 
         fun blend(a: Int, b: Int, t: Float) = Color.rgb(
             (Color.red(a) + (Color.red(b) - Color.red(a)) * t).toInt(),
@@ -204,7 +297,8 @@ internal class GlassDrawable(
             c.drawRoundRect(r, rad, rad, fill)
         }
 
-        sheen.drawRim(c, r, rad, a * if (pressed) 1.35f else 1f)
+        // A lit chip's rim a little stronger: against the tint it would read fainter than on clear glass.
+        sheen.drawRim(c, r, rad, a * (if (pressed) 1.35f else 1f) * (1f + 0.3f * accentLevel))
     }
 
     override fun isStateful() = true
