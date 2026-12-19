@@ -1,7 +1,7 @@
 """analyse.py <dir> <label>...: GPU busy %, clock and busy x MHz per knock-out step, from run.sh's files (no numpy needed)."""
 import sys
 K=(sys.argv.pop(1).rstrip('/')+'/')
-NAMES={191:'nothing at all (no encoder draw)',127:'empty encoder draw, view not made',18:'no prep, no viewfinder',22:'no prep/viewfinder, enc reads 1x1',26:'no prep/viewfinder/develop',50:'no prep/viewfinder, no log written',52:'no log r/w, no viewfinder',100:'no log r/w, view not made',20:'enc reads 1x1, no viewfinder',0:'whole pipeline',1:'no upload',2:'no prep',4:'encoder draw reads 1x1',32:'develop writes no log',36:'no log written, none read',
+NAMES={319:'encoder frame handed over, not drawn',191:'nothing at all (no encoder draw)',127:'empty encoder draw, view not made',18:'no prep, no viewfinder',22:'no prep/viewfinder, enc reads 1x1',26:'no prep/viewfinder/develop',50:'no prep/viewfinder, no log written',52:'no log r/w, no viewfinder',100:'no log r/w, view not made',20:'enc reads 1x1, no viewfinder',0:'whole pipeline',1:'no upload',2:'no prep',4:'encoder draw reads 1x1',32:'develop writes no log',36:'no log written, none read',
        38:'... and no prep',39:'... and no upload',8:'no develop',16:'no viewfinder',63:'only an empty encoder draw',-1:'(cycle over)'}
 def varint(b,i):
     v=0;s=0

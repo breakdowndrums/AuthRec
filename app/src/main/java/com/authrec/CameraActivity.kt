@@ -4013,6 +4013,7 @@ class CameraActivity : Activity() {
         if (extras.containsKey("pipefinish")) renderer?.pipeFinish = extras.getBoolean("pipefinish")
         if (extras.containsKey("knock")) renderer?.knock = extras.getInt("knock")
         if (extras.containsKey("knockcycle")) renderer?.knockCycle = extras.getBoolean("knockcycle")
+        extras.getString("knockorder")?.let { v -> renderer?.knockOrder = v.split(',').mapNotNull { it.trim().toIntOrNull() }.toIntArray() }
         if (extras.containsKey("nrdebug")) renderer?.nrDebug = extras.getBoolean("nrdebug")
         if (extras.containsKey("nightiso")) renderer?.nightKneeIso = extras.getInt("nightiso").toFloat()
         if (extras.containsKey("bakedview")) renderer?.bakeViewLut = extras.getBoolean("bakedview")

@@ -624,12 +624,13 @@ class Renderer(
      * a 1×1 texture, 8 the develop pass, 16 the viewfinder's draw, 32 the develop pass's log
      * goes to a 1×1 image (its writes fall away), 64 the viewfinder's picture isn't made from the
      * log (recording log: the screen draws the last one), 128 nothing is drawn for the encoder (a
-     * gap in the clip). With [knockCycle] (adb knockcycle=true) a
-     * recording walks through [KNOCK_ORDER], [KNOCK_NS] each, and logs when each began: one
+     * gap in the clip), 256 the encoder's frame is handed over without being drawn. With [knockCycle] (adb knockcycle=true) a
+     * recording walks through [knockOrder] (adb knockorder="0,63,191"), [KNOCK_NS] each, and logs when each began: one
      * clip, one process, one temperature for all of them.
      */
     @Volatile var knock = 0
     @Volatile var knockCycle = false
+    @Volatile var knockOrder: IntArray = KNOCK_ORDER
     private var knockStartNs = 0L
     private var knockIndex = -1
     private var knockNow = 0
@@ -642,10 +643,11 @@ class Renderer(
         val now = SystemClock.elapsedRealtimeNanos()
         if (knockStartNs == 0L) knockStartNs = now
         val i = ((now - knockStartNs) / KNOCK_NS).toInt()
-        knockNow = KNOCK_ORDER.getOrElse(i) { 0 }
+        val order = knockOrder
+        knockNow = order.getOrElse(i) { 0 }
         if (i != knockIndex) {
             knockIndex = i
-            android.util.Log.i("AuthRec", "knock %d step %d at %.3f s".format(if (i < KNOCK_ORDER.size) knockNow else -1, i, now / 1e9))
+            android.util.Log.i("AuthRec", "knock %d step %d at %.3f s".format(if (i < order.size) knockNow else -1, i, now / 1e9))
         }
     }
 
@@ -1627,7 +1629,7 @@ class Renderer(
         GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
         GLES30.glViewport(0, 0, rec.outW, rec.outH)
         if (knockNow and 4 != 0 && knockTex == 0) knockTex = Gl.texture2D(GLES30.GL_RGBA16F, 1, 1, linear = true)
-        drawTexture(
+        if (knockNow and 256 == 0) drawTexture(
             if (knockNow and 4 != 0) knockTex else recFinish?.out ?: if (rec.bakeLut) target.view else target.log,
             rotationQuarterTurns = rec.quarterTurns,
             crop = shaken(zoomed(rec.crop), rec, timestamp),
