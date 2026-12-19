@@ -944,6 +944,18 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             resNote.visibility = if (resNote.text.isEmpty()) View.GONE else View.VISIBLE
             a.effectiveSuperpixel()
         }, usable = { it || a.fourKOffered() }, note = resNote) { a.setSuperpixel(it) }
+        val sourceNote = kit.label("", 11f, dim = true)
+        videoRows += sourceNote
+        videoRows += choice("Source", true, CameraActivity.Source.entries.map { it.label to it }, {
+            sourceNote.text = when {
+                !a.ispOffered() -> "ISP needs the camera's own 10-bit HLG video, which this lens doesn't offer."
+                a.source == CameraActivity.Source.ISP -> "The camera's own 10-bit video with your log and look on top: little work for the phone, " +
+                    "but its noise reduction, sharpening and tone are in the picture. Exposure and focus are automatic (EV and the locks work)."
+                else -> ""
+            }
+            sourceNote.visibility = if (sourceNote.text.isEmpty() || a.simple) View.GONE else View.VISIBLE
+            a.source
+        }, usable = { it == CameraActivity.Source.RAW || a.ispOffered() }, note = sourceNote) { a.setSource(it) }
         choice("Frame", false, CameraActivity.FrameAspect.entries.map { it.label to it }, { a.aspect }) { a.setAspect(it) }
         videoRows += choice("Frame rate", false, listOf("24" to 24, "25" to 25, "30" to 30), { a.capture.fps }) { a.setFps(it) }
         val codecNote = kit.label("", 11f, dim = true)

@@ -38,6 +38,9 @@ import com.authrec.camera.CaptureSettings
 import com.authrec.camera.Lens
 import com.authrec.camera.LensProbe
 import com.authrec.camera.RawCamera
+import com.authrec.isp.IspCamera
+import com.authrec.isp.IspModes
+import com.authrec.isp.IspRenderer
 import com.authrec.color.CubeLut
 import com.authrec.color.LogProfile
 import com.authrec.color.Look
@@ -441,6 +444,7 @@ class CameraActivity : Activity() {
         aspect = runCatching { FrameAspect.valueOf(prefs.getString("aspect", null)!!) }.getOrDefault(FrameAspect.OPEN_GATE)
         profile = runCatching { LogProfile.valueOf(prefs.getString("profile", null)!!) }.getOrDefault(LogProfile.APPLE_LOG)
         codec = runCatching { VideoCodec.valueOf(prefs.getString("codec", null)!!) }.getOrDefault(VideoCodec.HEVC_10)
+        source = runCatching { Source.valueOf(prefs.getString("source", null)!!) }.getOrDefault(Source.RAW)
         bitrateMbps = prefs.getInt("bitrate", 150)
         bakeLut = prefs.getBoolean("recordLook", true)
         cleanup = prefs.getInt("cleanup", 2)
@@ -493,6 +497,7 @@ class CameraActivity : Activity() {
             .putString("aspect", aspect.name)
             .putString("profile", profile.name)
             .putString("codec", codec.name)
+            .putString("source", source.name)
             .putInt("bitrate", bitrateMbps)
             .putBoolean("recordLook", bakeLut)
             .putInt("cleanup", cleanup)
@@ -541,6 +546,7 @@ class CameraActivity : Activity() {
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 surface = null
                 renderer?.detachSurface()
+                ispRenderer?.detachSurface()
             }
         })
         // Tap: focus and meter there, and keep tracking it. Long-press: lock focus there.
@@ -634,12 +640,13 @@ class CameraActivity : Activity() {
     internal fun setMirrorFront(on: Boolean) {
         mirrorFront = on
         renderer?.mirror = mirrored()
+        ispRenderer?.mirror = mirrored()
         updateUi()
         saveSoon()
     }
 
     /** Whether the current lens is shown mirrored. */
-    private fun mirrored() = mirrorFront && camera?.info?.front == true
+    private fun mirrored() = mirrorFront && (camera?.info?.front ?: ispCamera?.front) == true
 
     /**
      * How the phone is held, in OrientationEventListener's degrees snapped to quarter turns
@@ -676,7 +683,7 @@ class CameraActivity : Activity() {
      */
     private fun recordingRotation(): Int {
         val turn = frameTurn(baked = true)
-        val front = camera?.info?.front == true
+        val front = (camera?.info?.front ?: ispCamera?.front) == true
         return if (front && !mirrored()) (360 - turn) % 360 else turn
     }
 
@@ -688,10 +695,11 @@ class CameraActivity : Activity() {
      * pose unknown (flat on a table) the phone counts as held the way the screen is.
      */
     private fun frameTurn(baked: Boolean): Int {
-        val info = camera?.info ?: return 0
+        val front = camera?.info?.front ?: ispCamera?.front ?: return 0
+        val mounted = camera?.info?.sensorOrientation ?: ispCamera?.sensorOrientation ?: return 0
         val held = heldDegrees.takeIf { it >= 0 } ?: ((360 - display.rotation * 90) % 360)
         val half = if (baked && displayQuarterTurns == 2) 180 else 0
-        val upright = if (info.front) (info.sensorOrientation + half) % 360 else (360 - info.sensorOrientation + half) % 360
+        val upright = if (front) (mounted + half) % 360 else (360 - mounted + half) % 360
         return (held - upright + 360) % 360
     }
 
@@ -814,6 +822,8 @@ class CameraActivity : Activity() {
     private fun applyTone() {
         renderer?.toneHighlights = if (edrOn) edrHighlights / 100f else 0f
         renderer?.toneShadows = if (edrOn) edrShadows / 100f else 0f
+        ispRenderer?.toneHighlights = if (edrOn) edrHighlights / 100f else 0f
+        ispRenderer?.toneShadows = if (edrOn) edrShadows / 100f else 0f
     }
 
     /** LUT strength (0..100 %), saturation (0..200 %), vibrance (−100..100) of the view. */
@@ -830,6 +840,11 @@ class CameraActivity : Activity() {
         renderer?.lutStrength = lutStrength / 100f
         renderer?.saturation = saturationPct / 100f
         renderer?.vibrance = vibrancePct / 100f
+        ispRenderer?.let {
+            it.lutStrength = lutStrength / 100f
+            it.saturation = saturationPct / 100f
+            it.vibrance = vibrancePct / 100f
+        }
     }
 
     /**
@@ -853,6 +868,16 @@ class CameraActivity : Activity() {
 
     /** Routes [exposureEv] to sensor exposure or digital gain depending on the AE mode. */
     private fun applyExposure() {
+        ispCamera?.let { cam ->
+            // The ISP source: whole AE steps to the camera, the rest as gain before our log curve.
+            val steps = Math.round(exposureEv / cam.evStep).coerceIn(cam.evRange.lower, cam.evRange.upper)
+            ispRenderer?.gainEv = exposureEv - steps * cam.evStep
+            if (steps != ispEvSteps) {
+                ispEvSteps = steps
+                cam.update(ispModes())
+            }
+            return
+        }
         val r = renderer
         // The auto gain follows the ISP's rendering, which only means something while the ISP runs
         // AE uncompensated: the ISP's tone mapping partly undoes exposure compensation, and a
@@ -928,6 +953,7 @@ class CameraActivity : Activity() {
     internal fun setGlassRects(rects: List<com.authrec.gl.GlassRect>) {
         glassRects = rects
         renderer?.glassRects = rects
+        ispRenderer?.glassRects = rects
     }
 
     /** eDR shapes looks and LUTs; the plain log view shows the log as recorded. */
@@ -949,7 +975,8 @@ class CameraActivity : Activity() {
         exposureSlider.setValue(exposureEv)
         exposureSlider.sensorRange = when (capture.ae) {
             // Beyond the AE compensation range the rest is digital gain.
-            AeMode.AUTO, AeMode.LOCKED -> camera?.info?.let { it.evRange.lower * it.evStep..it.evRange.upper * it.evStep } ?: -EV_RANGE..EV_RANGE
+            AeMode.AUTO, AeMode.LOCKED -> camera?.info?.let { it.evRange.lower * it.evStep..it.evRange.upper * it.evStep }
+                ?: ispCamera?.let { it.evRange.lower * it.evStep..it.evRange.upper * it.evStep } ?: -EV_RANGE..EV_RANGE
             AeMode.PRIORITY -> -EV_RANGE..EV_RANGE
             AeMode.MANUAL -> 0f..0f // all digital gain: ISO and shutter are set by hand
         }
@@ -988,6 +1015,8 @@ class CameraActivity : Activity() {
         setCapture(c)
         applyPhotoFinish()
         settingsChanged()
+        // Photos are developed from RAW whatever the video source is.
+        if (wantIsp() != ispRunning && (camera != null || ispCamera != null) && !scanning) restartPipeline()
     }
 
     /**
@@ -1077,7 +1106,7 @@ class CameraActivity : Activity() {
         // The renderer's GL config is made for the recording's bit depth (EglCore): rebuild it for
         // the other one, or recordings would need a second GL context (Adreno crashed with that).
         val wantTenBit = c.tenBit && recordingLimits?.tenBit != false
-        if (wantTenBit != rendererTenBit && recorder == null && !stopping && renderer != null && !scanning) restartPipeline()
+        if (wantTenBit != rendererTenBit && recorder == null && !stopping && (renderer != null || ispRenderer != null) && !scanning) restartPipeline()
     }
 
     /** The bit depth the current renderer's GL config was made for. */
@@ -1117,6 +1146,7 @@ class CameraActivity : Activity() {
 
     private fun applyAspect() {
         syncResolution()
+        ispCamera?.let { ispRenderer?.frameCrop = ispFrame(it).third }
         val cam = camera ?: return
         renderer?.frameCrop = frameSize(cam).third
     }
@@ -1405,6 +1435,11 @@ class CameraActivity : Activity() {
 
     /** Auto ⇄ MF (a tap anywhere gives Tap). Same on every lens, whoever runs the autofocus. */
     internal fun cycleAf() {
+        if (ispRunning) {
+            note("Manual focus needs the RAW source (Settings → Source)")
+            updateUi()
+            return
+        }
         val soft = usesSoftwareAf()
         Log.d(TAG, "cycleAf from ${capture.af} soft=$soft continuous=$softContinuous")
         focusSquare.visibility = View.GONE
@@ -1465,12 +1500,13 @@ class CameraActivity : Activity() {
         }
         if (modeChanged) applyExposure()
         camera?.update(capture)
+        ispCamera?.update(ispModes())
         if (fpsChanged) savePrefs()
         if (updateUiNow) updateUi()
     }
 
     internal fun cycleAe() = setAe(when (capture.ae) {
-        AeMode.AUTO -> AeMode.PRIORITY
+        AeMode.AUTO -> if (ispRunning) AeMode.LOCKED else AeMode.PRIORITY
         AeMode.PRIORITY -> AeMode.LOCKED
         AeMode.LOCKED -> AeMode.MANUAL
         AeMode.MANUAL -> AeMode.AUTO
@@ -1478,6 +1514,13 @@ class CameraActivity : Activity() {
 
     internal fun setAe(next: AeMode) {
         if (next == capture.ae) return
+        if (ispRunning && (next == AeMode.MANUAL || next == AeMode.PRIORITY)) {
+            // The camera exposes its own video: it can be held (Locked) and shifted (EV), not set by hand.
+            if (capture.ae == AeMode.LOCKED) setCapture(capture.copy(ae = AeMode.AUTO))
+            else note("Manual and Priority exposure need the RAW source (Settings → Source)")
+            updateUi()
+            return
+        }
         if (next == AeMode.MANUAL) {
             // Start manual from what auto exposure was just doing, snapped to the nearest stops.
             val meta = camera?.latestMeta
@@ -2284,6 +2327,12 @@ class CameraActivity : Activity() {
         camera?.release()
         camera = null
         renderer = null
+        val isp = ispCamera
+        val ispR = ispRenderer
+        ispCamera = null
+        ispRenderer = null
+        isp?.close()
+        ispR?.release()
     }
 
     /** The lens the current renderer works for (lensIndex already names the next one during a switch). */
@@ -2309,7 +2358,10 @@ class CameraActivity : Activity() {
         setupPipeline()
         val t2 = SystemClock.elapsedRealtime()
         if (t2 - t0 > 300) EventLog.log("Pipeline restart: ${t1 - t0} ms taking the old one down, ${t2 - t1} ms setting the new one up")
-        if (resumed) camera?.open(capture)
+        if (resumed) {
+            camera?.open(capture)
+            openIsp()
+        }
         updateUi()
     }
 
@@ -2437,7 +2489,8 @@ class CameraActivity : Activity() {
     }
 
     private fun setupPipeline() {
-        if (camera != null) return
+        if (camera != null || ispCamera != null) return
+        if (wantIsp() && setupIspPipeline()) return
         lateinit var cam: RawCamera
         cam = try {
             if (SystemClock.elapsedRealtime() < debugGoneUntilMs) throw IllegalArgumentException("unknown device (camgone test)")
@@ -2511,6 +2564,16 @@ class CameraActivity : Activity() {
 
     private fun attachSurface() {
         val (holder, w, h) = surface ?: return
+        val isp = ispRenderer
+        val ispCam = ispCamera
+        if (isp != null && ispCam != null) {
+            val turned = display.rotation * 90
+            displayQuarterTurns = if (ispCam.front) ((ispCam.sensorOrientation + turned) % 360) / 90
+                else ((ispCam.sensorOrientation - turned + 360) % 360) / 90
+            isp.mirror = mirrored()
+            isp.attachSurface(holder.surface, w, h, displayQuarterTurns)
+            return
+        }
         val r = renderer ?: return
         val cam = camera ?: return
         // Quarter turns needed to show the back sensor upright at the current display rotation.
@@ -2533,6 +2596,20 @@ class CameraActivity : Activity() {
         override fun run() {
             info.removeCallbacks(this)
             if (!resumed) return
+            val isp = ispRenderer
+            val ispCam = ispCamera
+            if (isp != null && ispCam != null && !scanning && !retryPending && ispCam.openRequestedMs > 0) {
+                val now = SystemClock.elapsedRealtime()
+                val last = isp.lastFrameMs
+                when {
+                    last >= ispCam.openRequestedMs && now - last > 2500 -> onIspFailure(ispCam, "no frames for 2.5 s")
+                    last < ispCam.openRequestedMs && now - ispCam.openRequestedMs > 8000 -> onIspFailure(ispCam, "no frames after opening")
+                    cameraFailures > 0 && last >= ispCam.openRequestedMs && now - ispCam.openRequestedMs > 5000 && now - last < 500 -> {
+                        cameraFailures = 0
+                        if (lastResult?.startsWith("Camera problem") == true) lastResult = null
+                    }
+                }
+            }
             val r = renderer
             val cam = camera
             if (r != null && cam != null && !scanning && !retryPending && !cam.referenceCapturing && cam.openRequestedMs > 0) {
@@ -2568,7 +2645,10 @@ class CameraActivity : Activity() {
         applyView()
         updateUi()
         resumed = true
-        if (pendingScan) findLensesThenStart(forceScan = true) else camera?.open(capture)
+        if (pendingScan) findLensesThenStart(forceScan = true) else {
+            camera?.open(capture)
+            openIsp()
+        }
         // Once per phone and firmware, when the camera has settled (see RecordingCheck).
         if (recordingLimits == null) info.postDelayed({ startRecordingCheck() }, 5000)
     }
@@ -2644,6 +2724,7 @@ class CameraActivity : Activity() {
         info.removeCallbacks(retryCamera)
         retryPending = false
         camera?.close()
+        ispCamera?.close()
         savePrefs()
         super.onPause()
     }
@@ -2652,14 +2733,19 @@ class CameraActivity : Activity() {
         getSystemService(android.hardware.camera2.CameraManager::class.java).unregisterAvailabilityCallback(availabilityCallback)
         renderer?.release()
         camera?.release()
+        ispCamera?.close()
+        ispRenderer?.release()
         cameraThread.quitSafely()
         super.onDestroy()
     }
 
     internal fun setSuperpixel(on: Boolean) {
+        if (on == superpixel) return
         superpixel = on
         applyAspect() // the renderer and bitrate follow (syncResolution)
         settingsChanged()
+        // The ISP source's stream is the recorded size: it is asked for anew.
+        if (ispRunning && recorder == null && !stopping && !scanning) restartPipeline()
     }
 
     internal fun toggleAudio() {
@@ -2910,12 +2996,14 @@ class CameraActivity : Activity() {
     private fun commitNow() {
         warmingUp = false
         renderer?.commitRecording()
+        ispRenderer?.commitRecording()
         recordStartMs = SystemClock.elapsedRealtime()
         pausedMs = 0L
         updateUi()
     }
 
     private fun startRecording() {
+        if (ispRunning) return startIspRecording()
         val cam = camera ?: return
         val r = renderer ?: return
         if (stopping) return
@@ -3003,7 +3091,8 @@ class CameraActivity : Activity() {
         val cancelled = warmingUp
         warmingUp = false
         val rec = recorder ?: return
-        val r = renderer ?: return
+        val stopFrames: ((String?) -> Unit) -> Unit = renderer?.let { r -> { done -> r.stopRecording(done) } }
+            ?: ispRenderer?.let { r -> { done -> r.stopRecording(done) } } ?: return
         tap()
         // Measured now: recordedMs() leaves pauses out, and needs the recorder for an open one.
         val secs = recordedMs() / 1000.0
@@ -3011,7 +3100,7 @@ class CameraActivity : Activity() {
         recorder = null
         stopping = true
         updateUi()
-        r.stopRecording { timing ->
+        stopFrames { timing ->
             if (!cancelled) timing?.let { EventLog.log(it) }
             rec.stop { result ->
                 if (cancelled) {
@@ -3042,6 +3131,240 @@ class CameraActivity : Activity() {
                 }
             }
         }
+    }
+
+    // ---- ISP source ----
+
+    /**
+     * Where the picture comes from (Settings → Source). RAW: developed here from the sensor's RAW,
+     * everything in our hands. ISP: the camera's own 10-bit HLG video ([IspCamera]) with our log
+     * and look on top ([IspRenderer]): one draw a frame instead of the whole develop, so the phone
+     * runs cool, but the camera's noise reduction, sharpening and tone are in the picture, and
+     * exposure, focus and white balance are its own (EV, AE lock and AWB lock still work; Manual,
+     * Priority, tap focus, clean-up, EVO, WB trim and Snap need RAW). Video only: Photo mode
+     * always develops RAW. Feedback item 110.
+     */
+    internal enum class Source(val label: String) { RAW("RAW"), ISP("ISP") }
+    internal var source = Source.RAW
+        private set
+    private var ispCamera: IspCamera? = null
+    private var ispRenderer: IspRenderer? = null
+    private var ispEvSteps = 0
+    /** Lenses the ISP source failed on in this session: they run on RAW. */
+    private val ispBlocked = mutableSetOf<String?>()
+    private var ispOfferedKey: String? = null
+    private var ispOfferedValue = false
+
+    /** The ISP source is what's running now. */
+    internal val ispRunning get() = ispRenderer != null
+
+    /**
+     * The camera id and zoom that give a lens's processed video. A lens behind a logical camera
+     * is reached by that camera's zoom, as the system camera does: a 10-bit stream asked of the
+     * physical camera through it crashed the X14's camera service (2026-12-19).
+     */
+    private fun ispRoute(l: Lens?): Pair<String, Float>? = when {
+        l == null -> null
+        l.zoomRatio != 1f -> l.openId to l.zoomRatio
+        else -> (l.physicalId ?: l.openId) to 1f
+    }
+
+    /** Whether the current lens has 10-bit HLG video at all (API 33+, and the camera lists it). */
+    internal fun ispOffered(): Boolean {
+        val l = lenses.getOrNull(lensIndex) ?: return false
+        if (l.key != ispOfferedKey) {
+            ispOfferedKey = l.key
+            ispOfferedValue = ispRoute(l)?.let { IspCamera.offersHlg10(this, it.first) } == true
+        }
+        return ispOfferedValue
+    }
+
+    private fun wantIsp() = source == Source.ISP && !photo && lenses.getOrNull(lensIndex)?.key !in ispBlocked && ispOffered()
+
+    internal fun cycleSource() = setSource(if (source == Source.RAW) Source.ISP else Source.RAW)
+
+    internal fun setSource(s: Source) {
+        if (s == source || recorder != null || stopping || photoBusy) return
+        if (s == Source.ISP && !ispOffered()) {
+            note("This lens has no 10-bit HLG video: the ISP source isn't available")
+            updateUi()
+            return
+        }
+        source = s
+        ispBlocked.clear()
+        EventLog.log("Source: ${s.name}")
+        settingsChanged()
+        if (!scanning && (camera != null || ispCamera != null)) restartPipeline()
+    }
+
+    private fun ispModes() = IspModes(fps = capture.fps, evSteps = ispEvSteps, aeLock = capture.ae == AeMode.LOCKED, awbLock = capture.awbLock)
+
+    /** False where the lens can't be set up this way: the RAW pipeline is built instead. */
+    private fun setupIspPipeline(): Boolean {
+        val lens = lenses.getOrNull(lensIndex)
+        val (id, zoom) = ispRoute(lens) ?: return false
+        lateinit var cam: IspCamera
+        val r: IspRenderer
+        try {
+            val size = IspCamera.streamSize(this, id, superpixel) ?: error("no video size of the sensor's shape")
+            cam = IspCamera(this, cameraHandler, id, null, zoom, size) { reason -> runOnUiThread { onIspFailure(cam, reason) } }
+            // One GL context for the viewfinder and the encoder: the recording's bit depth up front.
+            rendererTenBit = codec.tenBit && recordingLimits?.tenBit != false
+            r = IspRenderer(size.width, size.height, cam.timestampsAreBoottime, true, rendererTenBit) { stats -> runOnUiThread { showIspStats(stats) } }
+        } catch (e: Exception) {
+            EventLog.log("ISP source unavailable for lens ${lens?.key}", e)
+            ispBlocked += lens?.key
+            note("The ISP source isn't available on ${lens?.label} (${e.message}): using RAW")
+            return false
+        }
+        EventLog.log("ISP source on lens ${lens?.key}: camera $id" + (if (zoom != 1f) " at zoom $zoom" else "") + ", ${cam.size.width}x${cam.size.height} HLG10")
+        rendererLens = lens?.key
+        // Exposure and focus are the camera's own here.
+        if (capture.ae == AeMode.MANUAL || capture.ae == AeMode.PRIORITY || capture.af != AfMode.CONTINUOUS || capture.focusPoint != null) {
+            capture = capture.copy(ae = if (capture.ae == AeMode.LOCKED) AeMode.LOCKED else AeMode.AUTO, af = AfMode.CONTINUOUS, focusPoint = null)
+        }
+        softAf?.cancel()
+        stopSpotWatch()
+        focusSquare.visibility = View.GONE
+        ispEvSteps = 0
+        ispCamera = cam
+        ispRenderer = r
+        r.profile = profile
+        applyTone()
+        applyLookAdjust()
+        applyExposure()
+        r.glassRects = glassRects
+        applyAspect()
+        refreshViews(selectLabel = prefs.getString("view", null))
+        applyView()
+        attachSurface()
+        updateUi()
+        return true
+    }
+
+    /** Opens the ISP source's camera into its renderer (the foreground only, like [RawCamera.open]). */
+    private fun openIsp() {
+        val cam = ispCamera ?: return
+        val r = ispRenderer ?: return
+        val target = runCatching { r.cameraSurface }.getOrElse { return onIspFailure(cam, "GL setup failed") }
+        cam.open(target, ispModes())
+    }
+
+    /** Recorded frame of the ISP source: width, height, and the share of the stream's height it keeps (as [frameSize]). */
+    private fun ispFrame(cam: IspCamera): Triple<Int, Int, Float> {
+        val w = cam.size.width
+        val h = cam.size.height
+        if (aspect.ratio <= w.toFloat() / h + 0.01f) return Triple(w, h, 1f)
+        val cropH = (Math.round(w / aspect.ratio / 16f) * 16).coerceAtMost(h)
+        return Triple(w, cropH, cropH.toFloat() / h)
+    }
+
+    /**
+     * The ISP source's camera failed or went quiet: two more tries, then this lens runs on RAW for
+     * the session (the setting stays), so it never ends on a frozen screen.
+     */
+    private fun onIspFailure(cam: IspCamera, reason: String) {
+        if (cam !== ispCamera || retryPending) return
+        cam.close()
+        stopRecording("Stopped: camera problem ($reason)")
+        if (!resumed) return
+        val lens = lenses.getOrNull(lensIndex)
+        cameraFailures++
+        if (cameraFailures <= 2) {
+            val delay = 800L * cameraFailures
+            EventLog.log("ISP source on lens ${lens?.key}: retry $cameraFailures/2 in $delay ms ($reason)")
+            showMessage("Camera problem: $reason. Retrying ($cameraFailures/2)…")
+            retryPending = true
+            retryWaitStartMs = SystemClock.elapsedRealtime() + delay
+            info.postDelayed(retryCamera, delay)
+            return
+        }
+        EventLog.log("ISP source keeps failing on lens ${lens?.key} ($reason): RAW for this lens")
+        ispBlocked += lens?.key
+        cameraFailures = 0
+        restartPipeline()
+        note("The ISP source failed on ${lens?.label} ($reason): using RAW here")
+    }
+
+    private fun startIspRecording() {
+        val cam = ispCamera ?: return
+        val r = ispRenderer ?: return
+        if (stopping) return
+        if (batteryTempC >= HOT_STOP_C) {
+            showMessage("Phone too hot to record (%.1f °C); the system would close the app mid-recording".format(batteryTempC))
+            return
+        }
+        if (thermalStatus >= PowerManager.THERMAL_STATUS_CRITICAL) {
+            showMessage("Phone too hot to record (the system reports critical heat); let it cool")
+            return
+        }
+        val (fullW, fullH, keep) = ispFrame(cam)
+        val recCodec = effectiveCodec()
+        val (fitW, fitH) = Recorder.fitToEncoder(recCodec.mime, fullW, fullH, capture.fps)
+        if (encoderBox == null && prefs.getBoolean(encoderBoxKey(), false)) encoderBox = 4096 to 2160
+        val (w, h) = encoderBox?.let { (bw, bh) -> Recorder.fitInside(fitW, fitH, bw, bh) } ?: (fitW to fitH)
+        preRollExtended = false
+        val turn = recordingRotation()
+        val config = RecordConfig(recCodec, bitrateMbps, capture.fps, audioOn, cam.timestampsAreBoottime, turn)
+        val rec = try {
+            Recorder(this, config, w, h)
+        } catch (e: Exception) {
+            EventLog.log("Recorder setup failed", e)
+            lastResult = "Can't record: ${e.message}"
+            updateUi()
+            return
+        }
+        rec.onFailed = { err -> runOnUiThread { if (recorder === rec) stopRecording("Stopped: the encoder failed ($err)") } }
+        recorder = rec
+        warmingUp = true
+        tap()
+        recordStartMs = SystemClock.elapsedRealtime()
+        lastResult = null
+        EventLog.log("Recording ${w}x$h (${aspect.label}) ${recCodec.name} $bitrateMbps Mbps ${capture.fps} fps on ${lenses.getOrNull(lensIndex)?.key}, " +
+            "ISP source (${cam.size.width}x${cam.size.height} HLG), ${profile.name}, ${if (bakeLut || simple) "look baked" else "log"}, " +
+            "eDR ${if (edrOn) "$edrHighlights/$edrShadows" else "off"}, AE ${capture.ae.name.lowercase()} EV %+.1f, ".format(exposureEv) +
+            (if (mirrored()) "mirrored, " else "") + (if (turn != 0) "turned $turn°, " else "") + "battery %.1f °C".format(batteryTempC))
+        r.startRecording(rec, capture.fps, bakeLut || simple, keep) { err ->
+            runOnUiThread {
+                lastResult = "Encoder surface failed: $err"
+                stopRecording()
+            }
+        }
+        // The same pre-roll as the RAW path: at 4K the camera skipped frames for the first second
+        // after the encoder started (7 lost in 1.1 s with the short one, X14).
+        info.postDelayed(commitRecording, if (superpixel) PRE_ROLL_2K_MS else PRE_ROLL_MS)
+        updateUi()
+    }
+
+    private fun showIspStats(stats: IspRenderer.Stats) {
+        val cam = ispCamera ?: return
+        val result = cam.latestResult
+        val iso = result?.get(android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY)
+        val shutter = result?.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME)?.takeIf { it > 0 }?.let { "1/${(1e9 / it).toInt()}" } ?: "-"
+        val (fw, fh) = ispFrame(cam)
+        exposureSlider.warn = false
+        droppedFrames = stats.droppedWhileRecording
+        lastEffectiveIso = iso
+        ui.onStats()
+        info.text = unbroken(buildString {
+            heatNote()?.let { append(it) }
+            if (!simple) {
+                if (isNotEmpty()) append("\n")
+                append("$fw×$fh" + (if (aspect != FrameAspect.OPEN_GATE) " ${aspect.label}" else "") + " · ISP source · ${profile.label} · records " +
+                    (if (bakeLut) "the look" else "Log") + "\n")
+                append("ISO ${iso ?: "-"} · $shutter · %.1f fps · frame %.1f ms".format(stats.fps, stats.glMs))
+                if (stats.viewFps < stats.fps - 2) append(" · view %.0f fps".format(stats.viewFps))
+                ispRenderer?.lutInput?.takeIf { it != profile && views.getOrNull(viewIndex) is ViewEntry.CubeFile }
+                    ?.let { append("\nLUT expects ${it.label}: converting from ${profile.label}") }
+            }
+            recorder?.takeIf { !warmingUp && (classicUi || !simple) }?.let {
+                val secs = recordedMs() / 1000
+                if (isNotEmpty()) append("\n")
+                append("%s %d:%02d · %s".format(if (paused) "❚❚ PAUSED" else "● REC", secs / 60, secs % 60, if (bakeLut || simple) "look baked in" else "clean log"))
+                if (!simple) append(" · %d frames · %d MB · dropped %d".format(it.framesWritten, it.bytesWritten / 1_000_000, stats.droppedWhileRecording))
+            }
+            lastResult?.let { if (isNotEmpty()) append("\n"); append(it) }
+        })
     }
 
     // ---- Looks and LUTs ----
@@ -3256,6 +3579,7 @@ class CameraActivity : Activity() {
     internal fun setProfile(p: LogProfile) {
         profile = p
         renderer?.profile = profile
+        ispRenderer?.profile = profile
         applyView()
         settingsChanged()
     }
@@ -3264,7 +3588,7 @@ class CameraActivity : Activity() {
     private var softened: CubeLut? = null
 
     private fun applyView() {
-        val r = renderer ?: return
+        if (renderer == null && ispRenderer == null) return
         val lut = when (val v = views.getOrNull(viewIndex)) {
             null, ViewEntry.LogView -> null
             is ViewEntry.BuiltIn -> v.look.toLut(profile)
@@ -3273,7 +3597,7 @@ class CameraActivity : Activity() {
                 .onFailure { lastResult = "LUT error: ${it.message}" }
                 .getOrNull()
         }
-        r.lutInput = (views.getOrNull(viewIndex) as? ViewEntry.CubeFile)?.let { lutInputOf(it.file) }
+        val lutIn = (views.getOrNull(viewIndex) as? ViewEntry.CubeFile)?.let { lutInputOf(it.file) }
         // The same LUT softened once (a lens switch applies the view again, and the softening is
         // a sixth of a second of work on the phone).
         val shown = when {
@@ -3286,7 +3610,15 @@ class CameraActivity : Activity() {
                     lut.name, com.authrec.color.LutSoften.maxStep(lut), com.authrec.color.LutSoften.maxStep(it)))
             }
         }
-        r.setLut(shown)
+        renderer?.let {
+            it.lutInput = lutIn
+            it.setLut(shown)
+        }
+        ispRenderer?.let {
+            it.lutInput = lutIn
+            it.showLook = shown != null // the Log view: the log as recorded
+            it.setLut(shown)
+        }
         viewLut = shown
         hardChecks = 0
         hardSeen = 0
@@ -3428,7 +3760,7 @@ class CameraActivity : Activity() {
      * (adb shell am start -n com.authrec/.CameraActivity --es cmd rec ...). Extras:
      * cmd = rec | stop | edit (look editor) | dumpcams (log every camera id) | refshot (RAW+ISP JPEG
      *   reference into files/ref/, see tools/refshot),
-     * codec = HEVC_10 | HEVC_8 | AVC_8, bitrate = Mbps, fps = 24|25|30,
+     * codec = HEVC_10 | HEVC_8 | AVC_8, bitrate = Mbps, fps = 24|25|30, source = RAW | ISP,
      * bake / superpixel / audio / wblock / simple = true|false, profile = APPLE_LOG | SLOG3 | LOGC3,
      * view = index into the view list, ae = AUTO | LOCKED | MANUAL | PRIORITY, ev = EV (float),
      * iso = ISO, shutter = 1/x denominator, af = CONTINUOUS | MANUAL, focus = diopters (float),
@@ -3489,6 +3821,7 @@ class CameraActivity : Activity() {
             if (extras.containsKey("photo")) setPhoto(extras.getBoolean("photo"))
             if (extras.containsKey("photoraw")) setPhotoRaw(extras.getBoolean("photoraw"))
             extras.getString("codec")?.let { setCodec(VideoCodec.valueOf(it)) }
+            extras.getString("source")?.let { v -> Source.entries.firstOrNull { it.name == v }?.let { setSource(it) } }
             if (extras.containsKey("bitrate")) bitrateMbps = extras.getInt("bitrate")
             if (extras.containsKey("bake")) bakeLut = extras.getBoolean("bake")
             if (extras.containsKey("superpixel")) setSuperpixel(extras.getBoolean("superpixel"))
