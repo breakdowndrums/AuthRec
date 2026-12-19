@@ -486,7 +486,13 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     }
     /** The pose the controls are laid out for: quarter turns clockwise from the screen's landscape. */
     private var turn = 0
-    private val upright get() = turn == 90 || turn == 270
+    /**
+     * The controls are laid out for a tall screen: the screen itself is upright (the activity
+     * turns with the phone since 2026-12-19, so screenshots, dialogs and menus come out the way
+     * the phone is held), or the layer is turned a quarter on a landscape screen ([setTurn], the
+     * way it was done before; still what adb `layerturn` does).
+     */
+    private val upright get() = (a.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT) != (turn == 90 || turn == 270)
 
     override val root: View = FrameLayout(a).apply {
         setBackgroundColor(Color.BLACK)
@@ -514,6 +520,13 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
 
     override val heldTurn: Int get() = targetTurn
 
+    override val rotatesWithScreen: Boolean get() = true
+
+    override fun onScreenTurned() {
+        arrange()
+        update()
+    }
+
     override fun setTurn(turn: Int) {
         if (turn == targetTurn) return
         targetTurn = turn
@@ -532,7 +545,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         v.layoutParams = FrameLayout.LayoutParams(w, h, gravity).apply { setMargins(left, top, right, bottom) }
     }
 
-    /** Lays the controls out for [turn]: the layer is the screen's landscape, or upright and turned a quarter. */
+    /** Lays the controls out for the screen's shape and [turn]: landscape, or upright (the layer turned a quarter if the screen isn't). */
     private fun arrange() {
         val w = if (upright) screenH else screenW
         val h = if (upright) screenW else screenH

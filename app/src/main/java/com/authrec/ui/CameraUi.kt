@@ -35,6 +35,15 @@ internal interface CameraUi {
 
     /** The pose the controls are in (or turning to), as [setTurn] takes it: dialogs open the same way up. */
     val heldTurn: Int get() = 0
+
+    /**
+     * The layout follows the screen as it really turns with the phone (Glass), rather than
+     * staying in the landscape the activity starts in (Classic).
+     */
+    val rotatesWithScreen: Boolean get() = false
+
+    /** The screen has turned (see [rotatesWithScreen]): lay the controls out for its new shape. */
+    fun onScreenTurned() = Unit
 }
 
 /** "− value +" control (classic exposure bar, priority limits). */

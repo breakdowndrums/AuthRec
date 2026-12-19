@@ -61,9 +61,12 @@ internal object GlassDialog {
             }
         }
         val upright = turn == 90 || turn == 270
-        // Upright the panel is as wide as the screen is high: four buttons (Share, Delete, Cancel,
-        // Rename) don't fit in a row there, so the last two (Cancel and the main one) go under the rest.
-        val row = if (upright && actions.size > 3) LinearLayout(activity).apply {
+        val screen = activity.windowManager.currentWindowMetrics.bounds
+        // Upright (the panel turned, or the screen itself) the panel is as wide as the screen is
+        // high: four buttons (Share, Delete, Cancel, Rename) don't fit in a row there, so the last
+        // two (Cancel and the main one) go under the rest.
+        val narrow = upright != (screen.height() > screen.width())
+        val row = if (narrow && actions.size > 3) LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.END
             addView(buttons(small = false, actions.dropLast(2)), LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
@@ -93,7 +96,6 @@ internal object GlassDialog {
             setFadingEdgeLength(activity.dp(28))
             isVerticalScrollBarEnabled = false  // it sat on the rim; the fade says there's more
         }
-        val screen = activity.windowManager.currentWindowMetrics.bounds
         val frame = FrameLayout(activity)
         frame.addView(panel)
         frame.setOnClickListener { dialog.cancel() }

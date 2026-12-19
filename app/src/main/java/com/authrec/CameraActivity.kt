@@ -3,6 +3,7 @@ package com.authrec
 import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.PointF
@@ -368,6 +369,8 @@ class CameraActivity : Activity() {
         installBundledPresets()
         recordingLimits = RecordingCheck.load(this)?.also { r -> r.box?.let { encoderBox = it } }
         buildUi()
+        // Turning with the phone, the picture should just be there the new way up: no cross-fade.
+        window.attributes = window.attributes.apply { rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_SEAMLESS }
         window.insetsController?.apply {
             hide(WindowInsets.Type.systemBars())
             systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -620,10 +623,13 @@ class CameraActivity : Activity() {
      * 4:3 landscape frame (owner, 2026-10-15); it now carries a rotation for players instead.
      */
     @Volatile private var heldDegrees = -1
+    /** Debug (adb turn): the pose is the one the hook gave, whatever the sensor says, until turn=-1. */
+    private var debugPose = false
 
     private val orientationListener by lazy {
         object : android.view.OrientationEventListener(this) {
             override fun onOrientationChanged(degrees: Int) {
+                if (debugPose) return
                 if (degrees == ORIENTATION_UNKNOWN) return // flat: keep the last pose
                 val snapped = ((degrees + 45) / 90 % 4) * 90
                 // Near a diagonal, keep the current pose (no flicking between two).
@@ -639,32 +645,60 @@ class CameraActivity : Activity() {
 
     /**
      * Clockwise turn players should give a recording started now (MediaMuxer.setOrientationHint):
-     * the frames are the locked landscape screen's image, upright when the phone is held that way.
-     * A mirrored front recording turns the other way round.
+     * the frames are the sensor's image (with the half turn the renderer bakes in when the screen
+     * shows it that way), upright in one pose of the phone; held another way, the file says by
+     * how much. A mirrored front recording turns the other way round.
      */
     private fun recordingRotation(): Int {
-        val turn = poseTurn()
+        val turn = frameTurn(baked = true)
         val front = camera?.info?.front == true
         return if (front && !mirrored()) (360 - turn) % 360 else turn
     }
 
     /**
-     * The controls follow the phone's pose (Glass): once it has settled, and never while a clip
+     * How far the phone is turned clockwise from the pose its camera's frames are upright in:
+     * the sensor's own image ([baked] false: a RAW file), or as the renderer hands it to a
+     * recording or photo (a half turn baked in where the screen shows the image turned by one).
+     * From the sensor's mounting, not the screen: the screen turns with the phone now. With the
+     * pose unknown (flat on a table) the phone counts as held the way the screen is.
+     */
+    private fun frameTurn(baked: Boolean): Int {
+        val info = camera?.info ?: return 0
+        val held = heldDegrees.takeIf { it >= 0 } ?: ((360 - display.rotation * 90) % 360)
+        val half = if (baked && displayQuarterTurns == 2) 180 else 0
+        val upright = if (info.front) (info.sensorOrientation + half) % 360 else (360 - info.sensorOrientation + half) % 360
+        return (held - upright + 360) % 360
+    }
+
+    /**
+     * The screen follows the phone's pose (Glass): once it has settled, and never while a clip
      * records or a burst is taken, so a clip's controls stay the way they started (owner: "in video
-     * if recording cant go vertical mid record"). They catch up when it's over.
+     * if recording cant go vertical mid record"). It catches up when it's over.
      */
     private val poseCheck = Runnable { applyPose() }
 
     private fun applyPose() {
         if (!::ui.isInitialized || recorder != null || warmingUp || stopping || photoBusy) return
-        ui.setTurn(poseTurn())
+        if (!ui.rotatesWithScreen) {
+            if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            return
+        }
+        // The screen turns with the phone, so what the system draws or captures (dialogs, menus,
+        // screenshots) is the way up the controls are (owner, 2026-12-19: screenshots came out
+        // sideways while only the controls' layer turned). Unknown (flat): it stays as it is.
+        val want = when (heldDegrees) {
+            0 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            90 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+            180 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
+            270 -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            else -> return
+        }
+        if (requestedOrientation != want) requestedOrientation = want
     }
 
-    /** How far the phone is turned clockwise from the screen's landscape (0 when unknown). */
-    private fun poseTurn(): Int {
-        val held = heldDegrees.takeIf { it >= 0 } ?: return 0
-        val reference = (360 - display.rotation * 90) % 360 // the listener's degrees in the screen's landscape
-        return (held - reference + 360) % 360
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::ui.isInitialized) ui.onScreenTurned()
     }
 
     internal fun setEdr(on: Boolean) {
@@ -2578,7 +2612,7 @@ class CameraActivity : Activity() {
         val (fullW, _, keep) = frameSize(cam)
         val turn = recordingRotation()
         // The RAW is the sensor's image: never mirrored, and the front camera's half turn not applied.
-        val rawTurn = ((if (cam.info.front) (360 - poseTurn()) % 360 else poseTurn()) + if (displayQuarterTurns == 2) 180 else 0) % 360
+        val rawTurn = frameTurn(baked = false).let { if (cam.info.front) (360 - it) % 360 else it }
         val lens = lenses.getOrNull(lensIndex)?.key
         // About PHOTO_BURST_NS of frames, at most PHOTO_FRAMES: Manual's long shutters get fewer.
         val frameNs = maxOf(1e9 / capture.fps, if (capture.ae == AeMode.MANUAL) capture.exposureNs.toDouble() else 0.0)
@@ -3236,7 +3270,8 @@ class CameraActivity : Activity() {
      * texture / clarity / dehaze = −100..100 (`--ei`: Photo mode's dials), cmd = snap (a still while recording),
      * presetsave / preset / presetdelete = name (save the current settings as a profile, apply one, delete one),
      * presetshare = name (write it as a file and open the share sheet), presetimport = uri (import that file),
-     * turn = 0 | 90 | 180 | 270 (`--ei`: lay the controls out for that pose until the phone's next real turn),
+     * turn = 0 | 90 | 180 | 270 (`--ei`: as if the phone were held that many degrees clockwise from landscape: the
+     * screen turns; -1 = follow the sensor again), layerturn = the same for the controls' layer alone (as before 2026-12-19),
      * torch = true|false (`--ez`), haptics = true|false (`--ez`: the taps at REC, stop, pause and a photo).
      */
     private fun handleCommands(intent: Intent?) {
@@ -3369,7 +3404,16 @@ class CameraActivity : Activity() {
         if (extras.containsKey("texture") || extras.containsKey("clarity") || extras.containsKey("dehaze")) {
             setPhotoFinish(extras.getInt("texture", photoTexture), extras.getInt("clarity", photoClarity), extras.getInt("dehaze", photoDehaze))
         }
-        if (extras.containsKey("turn")) info.postDelayed({ ui.setTurn(extras.getInt("turn")) }, 600)
+        if (extras.containsKey("turn")) info.postDelayed({
+            // As if the phone were held that way: quarter turns clockwise from landscape; -1 = the sensor again.
+            val turn = extras.getInt("turn")
+            debugPose = turn >= 0
+            if (debugPose) {
+                heldDegrees = (270 + turn) % 360
+                applyPose()
+            }
+        }, 600)
+        if (extras.containsKey("layerturn")) info.postDelayed({ ui.setTurn(extras.getInt("layerturn")) }, 600)
         extras.getString("presetsave")?.let { saveProfile(it.trim()) }
         extras.getString("preset")?.let { name -> profiles.firstOrNull { it.name.equals(name, ignoreCase = true) }?.let { applyProfile(it) } ?: note("No profile \"$name\"") }
         extras.getString("presetshare")?.let { name -> profiles.firstOrNull { it.name.equals(name, ignoreCase = true) }?.let { shareProfile(it) } }
