@@ -392,6 +392,11 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             lookMarks += b to current
         }
 
+        // A new look from words or a picture: first, a row of its own (an action row, like the
+        // settings sheet's); under the lists it was found only by scrolling past every look.
+        lookRows.addView(kit.action("Make a look from words or a picture") { a.openLookMaker() },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = a.dp(4) })
+
         section("Profiles")
         val usable = a.profilesUsable()
         a.profiles.forEach { p -> pill(p.name, usable, { a.profileActive(p) }, onLong = { a.promptEditProfile(p) }) { a.applyProfile(p) } }

@@ -1,222 +1,664 @@
 package com.authrec.lookgen
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Bitmap
-import android.graphics.ImageDecoder
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.ImageDecoder
+import android.graphics.Matrix
+import android.graphics.Outline
+import android.graphics.RenderEffect
+import android.graphics.Shader
+import android.graphics.Typeface
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.TextPaint
+import android.text.TextUtils
+import android.text.method.LinkMovementMethod
+import android.text.style.ClickableSpan
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.OrientationEventListener
+import android.view.View
+import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-import android.widget.Button
+import android.view.ViewOutlineProvider
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import com.authrec.LookEditorActivity
 import com.authrec.color.LogProfile
 import com.authrec.color.Look
 import com.authrec.color.LookParams
+import com.authrec.color.Looks
+import com.authrec.ui.Glass
+import com.authrec.ui.GlassDialog
+import com.authrec.ui.GlassDrawable
+import com.authrec.ui.UiKit
 import com.authrec.ui.dp
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 
 /**
- * Prototype, adb only (no launcher entry, nothing else opens it):
- *   adb shell am start -n com.authrec/.lookgen.LookGenActivity
- *   (… --ez cancelDownload true: cancel a queued model download and close)
+ * Make a look: from words (Gemma 4 E2B on the phone, [Llm]; the model is downloaded once, see
+ * [ModelStore]) or from a picture's colours ([RefModel], in the app). Opened from Looks (Glass:
+ * the sheet's "Make a look" row; Classic: the look menu) with the camera's last log frame, which
+ * shows the look as it is made. "Use" saves it among the user's looks and hands it back to the
+ * camera, which selects it; "Edit…" opens the look editor on it first.
  *
- * A look from words (Gemma 4 E2B on the phone, [Llm]) or from a picture ([RefModel]), handed to
- * the Look Editor as a look file, shown on the last frame the camera gave the editor. Save it
- * there to use it. The dials (Texture / Clarity / Dehaze) and grain the model also proposes are
- * shown here: the editor has no dials.
+ * In the Glass look like the editor: the frame beside a glass panel (under it upright), the
+ * panel's tabs Words | Picture. While the model works the stage shows with a bar and Cancel:
+ * opening it (a few seconds), reading its instructions (~12 s, only the first time: the result is
+ * kept in a file beside the model), then writing the look's settings one by one (14–22 s).
+ *
+ * Takes the editor's extras ([LookEditorActivity.EXTRA_SAMPLE], `EXTRA_PROFILE`, `EXTRA_TURN`,
+ * `EXTRA_ORIENTATION`, `EXTRA_FOLLOW_POSE`) and returns its result (`EXTRA_LOOK`, `EXTRA_MESSAGE`).
+ * adb: the camera's `--es cmd makelook`.
  */
 class LookGenActivity : Activity() {
 
+    private val kit by lazy { UiKit(this, glass = true) }
     private lateinit var store: ModelStore
-    private lateinit var modelText: TextView
-    private lateinit var modelButtons: LinearLayout
-    private lateinit var words: EditText
-    private lateinit var describeButton: Button
-    private lateinit var result: TextView
 
     private val worker = HandlerThread("lookgen").apply { start() }
     private val work = Handler(worker.looper)
     private val main = Handler(Looper.getMainLooper())
-    private var llm: Llm? = null          // worker thread only
-    private var busy = false              // main thread only
+    private var llm: Llm? = null                     // worker thread only
+    private val progress = Llm.Progress()
     private val prompt by lazy { Llm.Prompt.read(this) }
     private val refModel by lazy { assets.open("lookgen/ref_model.bin").use { RefModel(it) } }
+
+    /** What runs on the worker now (null: nothing), shown under the tabs; main thread only. */
+    private enum class Job { PRELOAD, WORDS, PICTURE, CHECK, IMPORT }
+    private var job: Job? = null
+    private var jobStart = 0L
+    /** Bumped by a cancel: work queued under an older number doesn't start. */
+    private val jobId = AtomicInteger()
+    /** The words a Make waits to describe while the model is still being opened. */
+    private var queuedWords: String? = null
+
+    /** The look made last (not yet used), with its suggested name and the dials. */
+    private class Made(val name: String, val params: LookParams, val dials: Llm.Result?)
+    private var made: Made? = null
+
+    private var profile = LogProfile.APPLE_LOG
+
+    // ---- Views ----
+    private lateinit var root: FrameLayout
+    private lateinit var frame: LinearLayout
+    private lateinit var pictureBox: FrameLayout
+    private lateinit var image: ImageView
+    private lateinit var ambient: ImageView
+    private lateinit var hint: TextView
+    private lateinit var panel: LinearLayout
+    private lateinit var scroll: ScrollView
+    private lateinit var useButton: TextView
+    private lateinit var editButton: TextView
+    private var markTab: (Int) -> Unit = {}
+    private var tab = 0
+    private lateinit var pages: List<View>
+
+    private lateinit var modelBox: LinearLayout
+    private lateinit var modelText: TextView
+    private lateinit var modelBar: ProgressBar
+    private lateinit var modelActions: LinearLayout
+    private lateinit var words: EditText
+    private lateinit var makeButton: TextView
+    private lateinit var ideasView: View
+    private lateinit var workBox: LinearLayout
+    private lateinit var cancelButton: View
+    private lateinit var workText: TextView
+    private lateinit var workBar: ProgressBar
+    private lateinit var resultText: TextView
+    private lateinit var modelRow: View
+    private lateinit var modelRowText: TextView
+
+    // ---- The frame ----
+    private var source: IntArray? = null
+    private var sourceW = 0
+    private var sourceH = 0
+    private var showingBefore = false
+    private val renderVersion = AtomicInteger()
+    private val preview = HandlerThread("lookgen-preview").apply { start() }
+    private val previewHandler = Handler(preview.looper)
+
+    /** Download speed: the last reading (bytes, ms). */
+    private var lastBytes = -1L
+    private var lastAt = 0L
+    private var speed = 0.0
 
     private val poll = object : Runnable {
         override fun run() {
             showModel()
-            if (store.state() is ModelStore.State.Downloading) main.postDelayed(this, 1000)
+            showWork()
+            if (job != null || store.state() is ModelStore.State.Downloading) main.postDelayed(this, 200)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = ModelStore(this)
-        // adb: … --ez cancelDownload true cancels a queued download without the screen (works
-        // behind the lock screen, where the Cancel button can't be reached).
-        if (intent.getBooleanExtra("cancelDownload", false)) {
-            store.cancelDownload()
-            android.util.Log.i("lookgen", "download cancelled over adb")
-            finish()
-            return
+        requestedOrientation = intent.getIntExtra(LookEditorActivity.EXTRA_ORIENTATION, ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
+            .takeIf { it != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED } ?: ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        profile = (intent.getStringExtra(LookEditorActivity.EXTRA_PROFILE)
+            ?: getSharedPreferences("authrec", MODE_PRIVATE).getString("profile", null))
+            ?.let { runCatching { LogProfile.valueOf(it) }.getOrNull() } ?: LogProfile.APPLE_LOG
+        window.apply {
+            setDecorFitsSystemWindows(false)
+            attributes = attributes.apply { layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS }
         }
         buildUi()
+        // (After the content view: the window has no decor, and so no controller, before it.)
+        window.insetsController?.apply {
+            hide(WindowInsets.Type.systemBars())
+            systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+        arrange()
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) { leave() }
+        }
+        val samplePath = intent.getStringExtra(LookEditorActivity.EXTRA_SAMPLE)
+        samplePath?.let { BitmapFactory.decodeFile(it) }?.let { setSample(it, intent.getIntExtra(LookEditorActivity.EXTRA_TURN, 0)) }
+        if (source == null) say("No camera frame: the look shows once it's in use", stay = true)
+        showModel()
+        // The model is opened while the words are typed: most of its few seconds are gone by the
+        // time Make is tapped.
+        if (store.state() == ModelStore.State.Ready) preload()
     }
 
     override fun onResume() {
         super.onResume()
         main.post(poll)
+        if (intent.getBooleanExtra(LookEditorActivity.EXTRA_FOLLOW_POSE, false) && poseListener.canDetectOrientation()) poseListener.enable()
     }
 
     override fun onPause() {
         main.removeCallbacks(poll)
+        poseListener.disable()
         super.onPause()
     }
 
     override fun onDestroy() {
-        work.post { llm?.close(); llm = null }
+        progress.cancel()
+        jobId.incrementAndGet()
+        work.post {
+            llm?.close()
+            llm = null
+            progress.close()
+        }
         worker.quitSafely()
+        preview.quitSafely()
         super.onDestroy()
     }
 
-    // ---- UI ----
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() = leave()
 
-    private fun text(size: Float, color: Int = Color.LTGRAY) = TextView(this).apply {
-        textSize = size
-        setTextColor(color)
-        setPadding(0, dp(4), 0, dp(4))
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        arrange()
     }
 
-    private fun button(label: String, onClick: () -> Unit) = Button(this).apply {
-        text = label
-        isAllCaps = false
-        textSize = 13f
-        setOnClickListener { onClick() }
+    // ---- Pose: the screen turns with the phone, as the camera's and the editor's do ----
+
+    private var heldDegrees = -1
+    private val applyPose = Runnable {
+        val want = when (heldDegrees) {
+            0 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            90 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+            180 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
+            270 -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            else -> return@Runnable
+        }
+        if (requestedOrientation != want) requestedOrientation = want
+    }
+    private val poseListener by lazy {
+        object : OrientationEventListener(this) {
+            override fun onOrientationChanged(degrees: Int) {
+                if (degrees == ORIENTATION_UNKNOWN) return
+                val snapped = ((degrees + 45) / 90 % 4) * 90
+                val off = abs(((degrees - heldDegrees + 540) % 360) - 180)
+                if ((heldDegrees < 0 || off > 60) && snapped != heldDegrees) {
+                    heldDegrees = snapped
+                    main.removeCallbacks(applyPose)
+                    main.postDelayed(applyPose, 250)
+                }
+            }
+        }
     }
 
-    private fun row(vararg views: android.view.View) = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-        views.forEach { addView(it) }
+    // ---- Screen ----
+
+    private fun TextView.compact() = setPadding(dp(13), dp(8), dp(13), dp(8))
+
+    private fun bar() = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+        max = 1000
+        progressTintList = ColorStateList.valueOf(Glass.ACCENT)
+        progressBackgroundTintList = ColorStateList.valueOf(0x38FFFFFF)
+        indeterminateTintList = ColorStateList.valueOf(Glass.ACCENT)
     }
 
     private fun buildUi() {
-        modelText = text(13f)
-        modelButtons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        words = EditText(this).apply {
-            hint = "e.g. grungy, grainy black and white that is dreamy"
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.GRAY)
-            textSize = 15f
-            maxLines = 3
+        // Behind everything the frame, blurred far and dark (as in the editor): something for the glass to sit on.
+        ambient = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setRenderEffect(RenderEffect.createBlurEffect(dp(60).toFloat(), dp(60).toFloat(), Shader.TileMode.MIRROR))
+            alpha = 0.45f
         }
-        describeButton = button("Make the look") { describe() }
-        result = text(12f, Color.WHITE).apply { setTextIsSelectable(true) }
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(16), dp(20), dp(24))
-            addView(text(20f, Color.WHITE).apply { text = "Look from words or a picture (prototype)" })
-            addView(text(15f, Color.WHITE).apply { text = "Describe a look" })
-            addView(modelText)
-            addView(modelButtons)
-            addView(words, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            addView(describeButton)
-            addView(text(15f, Color.WHITE).apply { text = "\nFrom a picture"; })
-            addView(text(13f).apply {
-                text = "Its colours (tones, casts, saturation) become a look. Small model in the app, no download."
+        image = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setOnTouchListener { _, e ->
+                if (made == null) return@setOnTouchListener false
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> { showingBefore = true; render(); showHint() }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { showingBefore = false; render(); showHint() }
+                }
+                true
+            }
+        }
+        hint = kit.label("", 12f).apply {
+            background = GlassDrawable(dp(14).toFloat(), solid = true).apply { baseColor = 0x99101418.toInt() }
+            setPadding(dp(11), dp(5), dp(11), dp(6))
+            maxLines = 2
+        }
+        pictureBox = FrameLayout(this).apply {
+            addView(image, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(hint, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START).apply {
+                setMargins(dp(8), dp(8), dp(8), dp(8))
             })
-            addView(button("Pick a picture…") { pickPicture() })
-            addView(result)
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> placeHint() }
         }
-        setContentView(ScrollView(this).apply {
-            setBackgroundColor(Color.rgb(16, 16, 16))
-            addView(col)
-        })
+        showHint()
+
+        // Header: leave, the title, Edit…, Use (the main action, lit once there is a look).
+        editButton = kit.button("Edit…") { openEditor() }.apply { compact() }
+        useButton = kit.button("Use") { askUse() }.apply { compact() }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(kit.button("✕") { leave() }.apply {
+                compact()
+                contentDescription = "Close"
+            })
+            addView(kit.label("Make a look", 15f).apply {
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(10), dp(6), dp(6), dp(6))
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(editButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(8) })
+            addView(useButton)
+        }
+
+        pages = listOf(wordsPage(), picturePage())
+        val (tabs, mark) = kit.track(listOf("Words", "Picture"), tabs = true) { showTab(it, animate = true) }
+        markTab = mark
+        // Both pages stay laid out, so the panel doesn't jump when the tab changes.
+        val pager = FrameLayout(this).apply { pages.forEach { addView(it, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)) } }
+
+        // Under the pages, for both: what's being done, and what came out.
+        workText = kit.label("", 13f).apply { setLineSpacing(0f, 1.1f) }
+        workBar = bar()
+        workBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            addView(LinearLayout(this@LookGenActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(workText, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                cancelButton = kit.button("Cancel") { cancelJob(); say("Stopped") }.apply { compact() }
+                addView(cancelButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) })
+            })
+            addView(workBar, LinearLayout.LayoutParams(MATCH_PARENT, dp(6)).apply { topMargin = dp(6) })
+        }
+        resultText = kit.label("", 13f, dim = true).apply { setLineSpacing(0f, 1.15f) }
+        modelRowText = kit.label("", 13f)
+        modelRow = kit.action("") { askModel() }.also {
+            // (The action row's own label, replaced by one that changes with the model.)
+            (it as LinearLayout).removeViewAt(0)
+            it.addView(modelRowText, 0, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        }
+
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(pager, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(workBox, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(12) })
+            addView(resultText, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+            addView(modelRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        }
+        scroll = ScrollView(this).apply {
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(20))
+            isVerticalScrollBarEnabled = false
+            addView(body, ViewGroup.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+
+        panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GlassDrawable(dp(24).toFloat(), solid = true).apply { baseColor = 0x8C101418.toInt() }
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            isClickable = true
+            addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(FrameLayout(this@LookGenActivity).apply { addView(tabs, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER_HORIZONTAL)) },
+                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+            addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = dp(10) })
+        }
+
+        frame = LinearLayout(this).apply {
+            addView(pictureBox)
+            addView(panel)
+        }
+        root = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(ambient, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(View(this@LookGenActivity).apply { setBackgroundColor(0x66000000) }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(frame, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            // Clear of the camera cut-out, and above the keyboard while the words are typed.
+            setOnApplyWindowInsetsListener { _, insets ->
+                val cut = insets.getInsets(WindowInsets.Type.displayCutout())
+                val ime = insets.getInsets(WindowInsets.Type.ime()).bottom
+                frame.setPadding(cut.left, cut.top, cut.right, maxOf(cut.bottom, ime))
+                insets
+            }
+        }
+        setContentView(root)
+        showTab(0, animate = false)
+        showResult()
+    }
+
+    private fun wordsPage() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        // Until the model is on the phone: what it is, and getting it.
+        modelText = kit.label("", 13f, dim = true).apply { setLineSpacing(0f, 1.15f) }
+        modelBar = bar().apply { visibility = View.GONE }
+        modelActions = LinearLayout(this@LookGenActivity).apply { orientation = LinearLayout.VERTICAL }
+        modelBox = LinearLayout(this@LookGenActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(modelText)
+            addView(modelBar, LinearLayout.LayoutParams(MATCH_PARENT, dp(6)).apply { topMargin = dp(8) })
+            addView(modelActions, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
+        }
+        addView(modelBox, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(10) })
+
+        words = EditText(this@LookGenActivity).apply {
+            hint = "Describe it, e.g. grainy black and white, dreamy"
+            textSize = 15f
+            setTextColor(Glass.TEXT)
+            setHintTextColor(Glass.TEXT_DIM)
+            backgroundTintList = ColorStateList.valueOf(Glass.TEXT_DIM)
+            // Wraps onto up to three lines, but Return makes the look instead of a new line.
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            setHorizontallyScrolling(false)
+            maxLines = 3
+            filters = arrayOf(android.text.InputFilter.LengthFilter(200))
+            // (No full-screen keyboard editor: in landscape it would cover everything.)
+            imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            setOnEditorActionListener { _, action, _ ->
+                if (action == EditorInfo.IME_ACTION_GO) { make(); true } else false
+            }
+        }
+        addView(words, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        ideasView = ideas()
+        addView(ideasView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+        makeButton = kit.button("Make the look") { make() }.apply { kit.setOn(this, true) }
+        addView(makeButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+    }
+
+    /** A few descriptions to start from: a tap puts one in the field. */
+    private fun ideas() = kit.label("", 12f, dim = true).apply {
+        val text = SpannableStringBuilder("Try: ")
+        listOf("teal and orange blockbuster", "faded 70s film", "moody black and white", "warm golden hour").forEachIndexed { i, idea ->
+            if (i > 0) text.append("  ·  ")
+            val start = text.length
+            text.append(idea)
+            text.setSpan(object : ClickableSpan() {
+                override fun onClick(v: View) {
+                    words.setText(idea)
+                    words.setSelection(idea.length)
+                }
+                override fun updateDrawState(ds: TextPaint) {
+                    ds.color = Glass.ACCENT
+                    ds.isUnderlineText = false
+                }
+            }, start, text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        this.text = text
+        movementMethod = LinkMovementMethod.getInstance()
+        highlightColor = Color.TRANSPARENT
+        setLineSpacing(0f, 1.25f)
+    }
+
+    private fun picturePage() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        addView(kit.label("A photo's colours become a look: its tones, colour casts and saturation. " +
+            "A small model in the app, nothing to download; quick.", 13f, dim = true).apply { setLineSpacing(0f, 1.15f) })
+        addView(kit.action("Pick a picture") { pickPicture() }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+    }
+
+    /** Picture beside the panel in landscape, above it upright (as in the editor). */
+    private fun arrange() {
+        val size = windowManager.currentWindowMetrics.bounds
+        val upright = size.height() > size.width()
+        val m = dp(10)
+        frame.orientation = if (upright) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        if (upright) {
+            pictureBox.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { setMargins(m, m, m, 0) }
+            panel.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 0, 1.2f).apply { setMargins(m, m, m, m) }
+        } else {
+            val width = (size.width() * 0.42f).toInt().coerceIn(dp(330), dp(420))
+            pictureBox.layoutParams = LinearLayout.LayoutParams(0, MATCH_PARENT, 1f).apply { setMargins(m, m, 0, m) }
+            panel.layoutParams = LinearLayout.LayoutParams(width, MATCH_PARENT).apply { setMargins(m, m, m, m) }
+        }
+        frame.requestLayout()
+    }
+
+    private fun showTab(i: Int, animate: Boolean) {
+        tab = i
+        markTab(i)
+        pages.forEachIndexed { k, p ->
+            p.animate().cancel()
+            if (k == i) {
+                p.visibility = View.VISIBLE
+                if (animate) {
+                    p.alpha = 0f
+                    p.animate().alpha(1f).setDuration(180).start()
+                } else p.alpha = 1f
+            } else p.visibility = View.INVISIBLE
+        }
+        if (i != 0) hideKeyboard()
+    }
+
+    private fun hideKeyboard() {
+        getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(words.windowToken, 0)
+        words.clearFocus()
+    }
+
+    // ---- The line over the picture ----
+
+    private var message: String? = null
+    private val clearMessage = Runnable { message = null; showHint() }
+
+    private fun say(text: String, stay: Boolean = false) {
+        message = text
+        main.removeCallbacks(clearMessage)
+        if (!stay) main.postDelayed(clearMessage, 4500)
+        showHint()
+    }
+
+    private fun showHint() {
+        val text = when {
+            showingBefore -> "Plain Rec.709, without the look"
+            message != null -> message
+            made != null -> "${made!!.name} · hold to compare"
+            else -> "Your frame, plain Rec.709: the look shows here"
+        }
+        hint.text = text
+        hint.visibility = if (text.isNullOrEmpty()) View.GONE else View.VISIBLE
+    }
+
+    /** The line sits in the picture's own corner, not the corner of the room left for it. */
+    private fun placeHint() {
+        if (sourceW == 0 || pictureBox.width == 0) return
+        val scale = minOf(pictureBox.width / sourceW.toFloat(), pictureBox.height / sourceH.toFloat())
+        hint.translationX = (pictureBox.width - sourceW * scale) / 2
+        hint.translationY = -(pictureBox.height - sourceH * scale) / 2
+    }
+
+    // ---- The model: getting it ----
+
+    /** What [modelActions] holds now: rebuilt only when that changes ([showModel] runs five times a second). */
+    private var actionsFor: String? = null
+
+    private fun actions(key: String, vararg rows: View) {
+        if (key == actionsFor) return
+        actionsFor = key
+        modelActions.removeAllViews()
+        rows.forEach { modelActions.addView(it, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)) }
     }
 
     private fun showModel() {
         val i = store.info
-        val about = "${i.name}\nLicence ${i.licence} · from Hugging Face (${i.repo}) · ${ModelStore.gb(i.size)}"
-        modelButtons.removeAllViews()
-        when (val s = store.state()) {
-            ModelStore.State.Absent -> {
-                modelText.text = "$about\nNot on the phone yet."
-                modelButtons.addView(button("Download…") { askDownload() })
-                modelButtons.addView(button("Import a file…") { pickModelFile() })
+        val s = store.state()
+        val about = "Describing a look takes a model on the phone: ${i.name.substringBefore(" (")} by Google " +
+            "(licence ${i.licence}), ${ModelStore.gb(i.size)}. Once it's here it works offline; nothing you type leaves the phone."
+        modelBar.visibility = View.GONE
+        if (s !is ModelStore.State.Downloading) lastBytes = -1L
+        val copying = job == Job.CHECK || job == Job.IMPORT
+        when {
+            copying -> {
+                modelText.text = if (job == Job.CHECK) "Checking the model file…" else "Copying the model file…"
+                actions("none")
             }
-            is ModelStore.State.Downloading -> {
-                modelText.text = "$about\nDownloading: ${ModelStore.gb(s.done)} of ${ModelStore.gb(s.total)}" +
-                    (if (s.reason.isNotEmpty()) " (${s.reason})" else "")
-                modelButtons.addView(button("Cancel") { store.cancelDownload(); showModel() })
+            s == ModelStore.State.Absent -> {
+                modelText.text = about
+                actions("get",
+                    kit.action("Download (${ModelStore.gb(i.size)})") { askDownload() },
+                    kit.action("Import a file you already have") { pickModelFile() })
             }
-            ModelStore.State.Unchecked -> {
-                modelText.text = "$about\nChecking the file…"
-                if (!busy) verify()
+            s is ModelStore.State.Downloading -> {
+                val now = System.currentTimeMillis()
+                if (lastBytes >= 0 && now > lastAt && s.done >= lastBytes) {
+                    val instant = (s.done - lastBytes) * 1000.0 / (now - lastAt)
+                    speed = if (speed <= 0) instant else speed * 0.8 + instant * 0.2
+                }
+                lastBytes = s.done
+                lastAt = now
+                val left = if (speed > 1e5 && s.done > 0) ((s.total - s.done) / speed).toInt() else -1
+                modelText.text = "Downloading the model: ${ModelStore.gb(s.done)} of ${ModelStore.gb(s.total)}" + when {
+                    s.reason.isNotEmpty() -> " (${s.reason})"
+                    left >= 0 -> " · %.0f MB/s · %s left".format(speed / 1e6, duration(left))
+                    else -> ""
+                } + if (s.inApp) ". Keep AuthRec open; if it stops, it carries on from there when you come back here."
+                    else ". It carries on if you leave this screen."
+                modelBar.visibility = View.VISIBLE
+                modelBar.isIndeterminate = s.done == 0L
+                modelBar.progress = (s.done * 1000 / s.total.coerceAtLeast(1)).toInt()
+                actions("downloading", LinearLayout(this).apply {
+                    gravity = Gravity.END
+                    addView(kit.button("Stop the download") { store.cancelDownload(); showModel() }.apply { compact() })
+                })
             }
-            ModelStore.State.Ready -> {
-                modelText.text = "$about\nReady · ${ModelStore.gb(store.file.length())} on the phone."
-                modelButtons.addView(button("Delete") { askDelete() })
+            s == ModelStore.State.Unchecked -> {
+                modelText.text = "Checking the downloaded file…"
+                actions("none")
+                if (job == null || job == Job.PRELOAD) verify()
             }
-            is ModelStore.State.Failed -> {
-                modelText.text = "$about\nThe download failed (${s.why})."
-                modelButtons.addView(button("Try again…") { askDownload() })
-                modelButtons.addView(button("Import a file…") { pickModelFile() })
+            s == ModelStore.State.Ready -> actions("none")
+            s is ModelStore.State.Failed -> {
+                modelText.text = "The download didn't finish (${s.why}). " + about
+                actions("failed",
+                    kit.action("Try again") { askDownload() },
+                    kit.action("Import a file you already have") { pickModelFile() })
             }
         }
-        describeButton.isEnabled = !busy && store.state() == ModelStore.State.Ready
+        val ready = s == ModelStore.State.Ready
+        modelBox.visibility = if (ready) View.GONE else View.VISIBLE
+        words.visibility = if (ready) View.VISIBLE else View.GONE
+        ideasView.visibility = words.visibility
+        makeButton.visibility = words.visibility
+        val busy = job != null && job != Job.PRELOAD
+        makeButton.isEnabled = !busy
+        cancelButton.visibility = if (job == Job.CHECK || job == Job.IMPORT) View.GONE else View.VISIBLE
+        makeButton.alpha = if (busy) 0.45f else 1f
+        modelRowText.text = if (ready) "Look model · ${ModelStore.gb(store.file.length())} on the phone" else "About the look model"
     }
+
+    private fun duration(s: Int) = if (s >= 90) "${(s + 30) / 60} min" else "$s s"
 
     private fun askDownload() {
         val i = store.info
-        val about = "${i.name}, ${ModelStore.gb(i.size)}, from Hugging Face (${i.repo}). Licence ${i.licence}. " +
-            "Made by Google; it runs on this phone only, nothing you type leaves it.\n\n"
-        val b = AlertDialog.Builder(this).setTitle("Download the look model?").setNegativeButton("Cancel", null)
-        if (store.canDownload) {
-            b.setMessage(about + "Wi-Fi recommended. The download continues in the background, with a notification.")
-                .setPositiveButton("On Wi-Fi") { _, _ -> store.download(wifiOnly = true); main.post(poll) }
-                .setNeutralButton("Now, any network") { _, _ -> store.download(wifiOnly = false); main.post(poll) }
-        } else {
-            b.setMessage(about + "AuthRec doesn't go online itself: your browser downloads the file (Wi-Fi " +
-                "recommended). When it's done, come back, tap \"Import a file…\" and pick ${i.file} from " +
-                "Downloads. AuthRec checks it and keeps its own copy; you can then delete the one in Downloads.")
-                .setPositiveButton("Open in the browser") { _, _ ->
-                    runCatching { startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(i.url))) }
-                        .onFailure { result.text = "No browser to open ${i.url}" }
-                }
-        }
-        b.show()
+        GlassDialog.message(this, kit, "Download the look model?",
+            "${i.name.substringBefore(" (")} by Google, licence ${i.licence}: ${ModelStore.gb(i.size)} from Hugging Face " +
+                "(${i.repo}). On mobile data that much counts against your plan.\n\nNow: straight away on any " +
+                "network, while AuthRec is open (it carries on where it stopped). On Wi-Fi: waits for Wi-Fi and " +
+                "goes on in the background with a notification. AuthRec checks the file when it's done.",
+            listOf(
+                GlassDialog.Action("Cancel"),
+                GlassDialog.Action("On Wi-Fi") { store.download(wifiOnly = true); main.post(poll) },
+                GlassDialog.Action("Now", main = true) { store.download(wifiOnly = false); main.post(poll) },
+            ))
     }
 
-    private fun askDelete() {
-        AlertDialog.Builder(this)
-            .setMessage("Delete the look model (${ModelStore.gb(store.file.length())})? You can download it again.")
-            .setPositiveButton("Delete") { _, _ ->
-                work.post {
-                    llm?.close(); llm = null
-                    store.delete()
-                    main.post { showModel() }
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+    /** The model's details, and Delete. */
+    private fun askModel() {
+        val i = store.info
+        val ready = store.state() == ModelStore.State.Ready
+        val text = "${i.name}, from Hugging Face (${i.repo}). Made by Google; licence ${i.licence}. It runs on this " +
+            "phone only: nothing you type leaves it.\n\n" +
+            (if (ready) "On the phone: ${ModelStore.gb(store.file.length())}. Deleting it frees that; describing a look then needs it again."
+            else "Not on the phone. The picture tab works without it.")
+        GlassDialog.message(this, kit, "Look model", text,
+            if (ready) listOf(
+                GlassDialog.Action("Delete", danger = true) { deleteModel() },
+                GlassDialog.Action("Done", main = true),
+            ) else listOf(GlassDialog.Action("Done", main = true)))
+    }
+
+    private fun deleteModel() {
+        cancelJob()
+        actionsFor = null
+        work.post {
+            llm?.close()
+            llm = null
+            store.delete()
+            main.post { showModel(); say("Look model deleted") }
+        }
     }
 
     private fun verify() {
-        busy = true
+        if (job == Job.PRELOAD) cancelJob()
+        val id = startJob(Job.CHECK)
         work.post {
-            val ok = runCatching { store.verify { n -> main.post { modelText.text = "Checking the file: ${ModelStore.gb(n)}…" } } }
-                .getOrDefault(false)
+            if (id != jobId.get()) return@post
+            val ok = runCatching { store.verify { n -> workProgress = (n * 1000 / store.info.size).toInt() } }.getOrDefault(false)
             main.post {
-                busy = false
-                if (!ok) result.text = "The model file didn't match its checksum and was removed."
+                if (!finishJob(id)) return@post
+                if (ok) {
+                    say("Look model ready")
+                    preload()
+                } else problem("The model file didn't match its checksum and was removed: download it again.")
                 showModel()
             }
         }
@@ -229,104 +671,452 @@ class LookGenActivity : Activity() {
         }, REQ_MODEL)
     }
 
+    private fun importModel(uri: Uri) {
+        if (job != null && job != Job.PRELOAD) return say("Wait for the work under way, or cancel it")
+        if (job == Job.PRELOAD) cancelJob()
+        val id = startJob(Job.IMPORT)
+        work.post {
+            // (The model is being replaced: close the open one.)
+            llm?.close()
+            llm = null
+            val r = runCatching { store.import(uri) { n -> workProgress = (n * 1000 / store.info.size).toInt() } }
+            main.post {
+                if (!finishJob(id)) return@post
+                r.exceptionOrNull()?.let { problem("Couldn't copy that file: ${it.message}") }
+                showModel()  // Unchecked: the check starts
+            }
+        }
+    }
+
+    // ---- Work on the worker thread, with progress ----
+
+    /** Determinate progress of the copy or the check (0..1000), set from the worker. */
+    @Volatile private var workProgress = 0
+
+    /** Returns the job's id, for [finishJob]. */
+    private fun startJob(j: Job): Int {
+        job = j
+        jobStart = System.currentTimeMillis()
+        workProgress = 0
+        main.removeCallbacks(poll)
+        main.post(poll)
+        showWork()
+        showModel()
+        return jobId.get()
+    }
+
+    /** Ends job [id] on screen; false if it was cancelled meanwhile (its answer is dropped). */
+    private fun finishJob(id: Int): Boolean {
+        if (id != jobId.get()) return false
+        job = null
+        showWork()
+        showModel()
+        return true
+    }
+
+    /** The screen is free at once; the model stops within a second or two on the worker. */
+    private fun cancelJob() {
+        if (job == null) return
+        jobId.incrementAndGet()
+        queuedWords = null
+        progress.cancel()
+        job = null
+        showWork()
+        showModel()
+    }
+
+    /** Opens the model in the background (the first time also evaluates its instructions). */
+    private fun preload() {
+        if (job != null) return
+        val id = startJob(Job.PRELOAD)
+        work.post {
+            if (id != jobId.get()) return@post
+            val r = runCatching { ensureLoaded() }
+            main.post {
+                val words = queuedWords
+                queuedWords = null
+                if (!finishJob(id)) return@post
+                r.exceptionOrNull()?.takeIf { it !is Llm.Cancelled }?.let { problem("Couldn't open the model: ${it.message}") }
+                // Make was tapped while it opened.
+                if (words != null && r.isSuccess) describe(words)
+            }
+        }
+    }
+
+    /** Worker thread. */
+    private fun ensureLoaded(): Llm = llm ?: Llm.load(store.file, prompt, store.stateFile, progress).also {
+        llm = it
+        android.util.Log.i("lookgen", "loaded: ${it.stats()}")
+    }
+
+    private fun make() {
+        val text = words.text.toString().trim()
+        if (text.isEmpty()) {
+            words.requestFocus()
+            say("Describe the look first")
+            return
+        }
+        hideKeyboard()
+        when (job) {
+            null -> describe(text)
+            Job.PRELOAD -> {
+                // Waits for the model to open; shown as part of the same job.
+                queuedWords = text
+                job = Job.WORDS
+                showWork()
+                showModel()
+            }
+            else -> Unit
+        }
+    }
+
+    private fun describe(text: String) {
+        val id = startJob(Job.WORDS)
+        work.post {
+            if (id != jobId.get()) return@post
+            val r = runCatching { ensureLoaded().describe(text, progress) }
+            main.post {
+                if (!finishJob(id)) return@post
+                r.onSuccess {
+                    android.util.Log.i("lookgen", "\"$text\": ${it.stats} ${it.json}")
+                    setMade(Made(freeName(nameFrom(text)), it.params, it))
+                }.onFailure {
+                    if (it !is Llm.Cancelled) problem("That didn't work: ${it.message}")
+                }
+            }
+        }
+    }
+
+    /** The work line: the stage in words, the time so far, and a bar. */
+    private fun showWork() {
+        val j = job
+        workBox.visibility = if (j == null || j == Job.PICTURE) View.GONE else View.VISIBLE
+        if (j == null) return
+        val secs = (System.currentTimeMillis() - jobStart) / 1000
+        val p = progress.read()
+        fun frac(d: Int, t: Int) = (d.toLong() * 1000 / t.coerceAtLeast(1)).toInt().coerceIn(0, 1000)
+        var (text, value) = when (j) {
+            Job.CHECK -> "Checking the model file" to workProgress
+            Job.IMPORT -> "Copying the model file" to workProgress
+            Job.PICTURE -> "Reading the picture" to -1
+            Job.PRELOAD, Job.WORDS -> when (p.stage) {
+                Llm.Progress.Stage.LOADING -> "Opening the model" to frac(p.done, p.total)
+                Llm.Progress.Stage.READING_PROMPT -> "Reading its instructions (the first time only)" to frac(p.done, p.total)
+                Llm.Progress.Stage.READING_WORDS -> "Reading your words" to frac(p.done, p.total)
+                Llm.Progress.Stage.WRITING -> writing(progress.text())
+                Llm.Progress.Stage.IDLE -> (if (j == Job.WORDS) "Starting" else "Model ready") to -1
+            }
+        }
+        if (j == Job.PRELOAD) text = "Getting the model ready: $text"
+        workText.text = "$text… ${secs} s"
+        workBar.isIndeterminate = value < 0
+        if (value >= 0) workBar.progress = value
+    }
+
+    /** From the answer so far: the setting being decided and how many of them are done. */
+    private fun writing(partial: String): Pair<String, Int> {
+        val keys = prompt.keys
+        var last = -1
+        var at = -1
+        keys.forEachIndexed { i, k ->
+            val pos = partial.lastIndexOf("\"$k\":")
+            if (pos > at) { at = pos; last = i }
+        }
+        val what = when (keys.getOrNull(last)) {
+            null, "mono" -> "colour or black and white"
+            "temperature" -> "warmth"
+            "shadowHue", "shadowTint" -> "the shadows' colour"
+            "highlightHue", "highlightTint" -> "the highlights' colour"
+            "mixer" -> "single colours"
+            "texture", "clarity", "dehaze" -> "texture and clarity"
+            else -> keys[last]
+        }
+        return "Deciding $what" to ((last + 1).coerceAtLeast(0) * 1000 / keys.size)
+    }
+
+    // ---- From a picture ----
+
     private fun pickPicture() {
-        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+        // The system photo picker (no permission, the user's photos first) where there is one.
+        val intent = if (android.os.Build.VERSION.SDK_INT >= 33) Intent(MediaStore.ACTION_PICK_IMAGES)
+        else Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "image/*"
-        }, REQ_PICTURE)
+        }
+        runCatching { startActivityForResult(intent, REQ_PICTURE) }.onFailure { say("No picture picker on this phone") }
+    }
+
+    private fun fromPicture(uri: Uri) {
+        if (job != null && job != Job.PRELOAD) return say("Wait for the look being made, or cancel it")
+        // (Beside a model being opened: on its own thread, and that job stays on screen.)
+        val id = if (job == null) startJob(Job.PICTURE) else -1
+        // Its own thread: the model's worker may be busy opening the model.
+        Thread {
+            val r = runCatching {
+                val t = System.nanoTime()
+                val bmp = ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, uri)) { d, info, _ ->
+                    d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    // ~256 px is plenty for a 64×64 thumbnail.
+                    d.setTargetSampleSize(maxOf(1, minOf(info.size.width, info.size.height) / 256))
+                }
+                val p = refModel.predict(thumbnail(bmp))
+                p to (System.nanoTime() - t) / 1e6
+            }
+            val name = runCatching {
+                contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            }.getOrNull()?.substringBeforeLast('.')
+                // (The photo picker's names are numbers: no name then.)
+                ?.takeIf { n -> n.any { it.isLetter() } }
+            main.post {
+                if (id >= 0 && !finishJob(id)) return@post
+                r.onSuccess { (p, ms) ->
+                    android.util.Log.i("lookgen", "picture: %.0f ms".format(ms))
+                    setMade(Made(freeName(if (name != null) "From ${name.take(30)}" else "From a picture"), p, null))
+                }.onFailure { problem("Couldn't read that picture: ${it.message}") }
+            }
+        }.start()
+    }
+
+    // ---- The result ----
+
+    private fun setMade(m: Made) {
+        made = m
+        message = null
+        showResult()
+        showHint()
+        render()
+    }
+
+    /** A line saying what went wrong, where the result goes. */
+    private fun problem(text: String) {
+        resultText.text = text
+        resultText.visibility = View.VISIBLE
+    }
+
+    private fun showResult() {
+        val m = made
+        resultText.visibility = if (m == null && resultText.text.isNullOrEmpty()) View.GONE else View.VISIBLE
+        useButton.isEnabled = m != null
+        editButton.isEnabled = m != null
+        useButton.alpha = if (m != null) 1f else 0.45f
+        editButton.alpha = useButton.alpha
+        kit.setOn(useButton, m != null)
+        resultText.text = if (m == null) "" else buildString {
+            append(describeLook(m.params))
+            m.dials?.let { d ->
+                val dials = listOf("Texture" to d.texture, "Clarity" to d.clarity, "Dehaze" to d.dehaze).filter { it.second != 0 }
+                if (dials.isNotEmpty()) append("\nIt also suggests " + dials.joinToString(", ") { "${it.first} %+d".format(it.second) } +
+                    " (Adjust, in Pro)")
+                if (d.grain > 0) append(if (dials.isEmpty()) "\nIt also suggests grain ${d.grain} (not in the app yet)" else "; grain ${d.grain} isn't in the app yet")
+                append(".")
+            }
+            append("\n\nUse puts it in your looks; Edit… opens the editor on it first.")
+        }
+    }
+
+    /** The look in a line, for the user (the settings that differ from neutral). */
+    private fun describeLook(p: LookParams): String {
+        val parts = mutableListOf<String>()
+        fun signed(name: String, v: Float, scale: Float = 100f) { if (abs(v) >= 0.03f) parts += "$name %+.0f".format(v * scale) }
+        if (p.mono) parts += "black and white"
+        if (abs(p.exposure) >= 0.05f) parts += "exposure %+.1f".format(p.exposure)
+        signed("contrast", p.contrast)
+        signed("highlights", p.highlights)
+        signed("shadows", p.shadows)
+        if (p.fade >= 0.03f) parts += "fade %.0f %%".format(p.fade * 100)
+        if (!p.mono) {
+            signed("warmth", p.temperature)
+            signed("tint", p.tint)
+            if (abs(p.saturation - 1f) >= 0.03f) parts += "saturation %.0f %%".format(p.saturation * 100)
+            signed("vibrance", p.vibrance)
+            if (p.shadowTint >= 0.03f) parts += "shadows tinted ${hueName(p.shadowHue)}"
+            if (p.highlightTint >= 0.03f) parts += "highlights tinted ${hueName(p.highlightHue)}"
+            if (p.hasMix) parts += "single colours shifted"
+        }
+        return if (parts.isEmpty()) "Hardly any change from plain Rec.709" else parts.joinToString(", ").replaceFirstChar { it.uppercase() }
+    }
+
+    private fun hueName(h: Float) = when (((h % 360f) + 360f) % 360f) {
+        in 15f..45f -> "orange"
+        in 45f..70f -> "yellow"
+        in 70f..160f -> "green"
+        in 160f..200f -> "teal"
+        in 200f..250f -> "blue"
+        in 250f..290f -> "purple"
+        in 290f..340f -> "magenta"
+        else -> "red"
+    }
+
+    /** A name from the words: the first few, capitalised (the user can change it at Use). */
+    private fun nameFrom(text: String): String {
+        val clean = text.replace(Regex("\\s+"), " ").trim().trimEnd('.', '!', ',')
+        val cut = if (clean.length <= 32) clean else clean.take(32).substringBeforeLast(' ')
+        return cut.replaceFirstChar { it.uppercase() }.ifEmpty { "My look" }
+    }
+
+    private fun lutDir() = File(getExternalFilesDir(null), "luts").apply { mkdirs() }
+
+    /** [base], or "[base] 2", "… 3": the first name no look in the list has yet. */
+    private fun freeName(base: String): String {
+        fun taken(n: String) = File(lutDir(), Look.safeName(n) + Look.SUFFIX).exists()
+        if (!taken(base)) return base
+        return (2..99).map { "$base $it" }.firstOrNull { !taken(it) } ?: base
+    }
+
+    /** Name it, then save it among the user's looks and go back to the camera, which selects it. */
+    private fun askUse() {
+        val m = made ?: return
+        val input = EditText(this).apply {
+            setText(m.name)
+            setSelectAllOnFocus(true)
+            isSingleLine = true
+            filters = arrayOf(android.text.InputFilter.LengthFilter(40))
+            imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            setTextColor(Glass.TEXT)
+            setHintTextColor(Glass.TEXT_DIM)
+            hint = "Name"
+            backgroundTintList = ColorStateList.valueOf(Glass.TEXT_DIM)
+        }
+        val note = kit.label("It goes into your looks and is chosen at once. Hold it in the list to delete it.", 13f, dim = true)
+            .apply { setLineSpacing(0f, 1.15f) }
+        val buttonsWhileTyping = FrameLayout(this)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(20), dp(24), dp(4))
+            addView(kit.label("Use this look", 18f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
+            addView(LinearLayout(this@LookGenActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(input, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(buttonsWhileTyping, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+            addView(note, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        }
+        GlassDialog.show(this, kit, content, listOf(
+            GlassDialog.Action("Cancel"),
+            GlassDialog.Action("Use", main = true) { confirmAndSave(input.text.toString().trim().ifEmpty { m.name }) },
+        ), typing = GlassDialog.Typing(buttonsWhileTyping, listOf(note)))
+    }
+
+    private fun confirmAndSave(name: String) {
+        val target = File(lutDir(), Look.safeName(name) + Look.SUFFIX)
+        if (target.exists()) {
+            GlassDialog.message(this, kit, "Replace \"$name\"?", "A look of that name is in your list already.", listOf(
+                GlassDialog.Action("Cancel") { askUse() },
+                GlassDialog.Action("Replace", main = true, danger = true) { save(name) },
+            ))
+        } else save(name)
+    }
+
+    private fun save(name: String) {
+        val m = made ?: return
+        val file = runCatching { Look(name, m.params).save(lutDir()) }.getOrElse {
+            say("Couldn't save: ${it.message}")
+            return
+        }
+        made = null
+        setResult(RESULT_OK, Intent().putExtra(LookEditorActivity.EXTRA_LOOK, file.absolutePath)
+            .putExtra(LookEditorActivity.EXTRA_MESSAGE, "\"$name\" is in your looks"))
+        if (callingActivity == null) android.widget.Toast.makeText(this, "\"$name\" is in your looks", android.widget.Toast.LENGTH_LONG).show()
+        finish()
+    }
+
+    /** The made look into the editor; what is saved there comes back to the camera through here. */
+    private fun openEditor() {
+        val m = made ?: return
+        val f = runCatching { Look(m.name, m.params).save(File(cacheDir, "lookgen").apply { mkdirs() }) }.getOrElse {
+            say("Couldn't open the editor: ${it.message}")
+            return
+        }
+        val intent = Intent(this, LookEditorActivity::class.java)
+            .putExtra(LookEditorActivity.EXTRA_LOOK, f.absolutePath)
+            .putExtra(LookEditorActivity.EXTRA_PROFILE, profile.name)
+            .putExtra(LookEditorActivity.EXTRA_TURN, intent.getIntExtra(LookEditorActivity.EXTRA_TURN, 0))
+            .putExtra(LookEditorActivity.EXTRA_ORIENTATION, requestedOrientation)
+            .putExtra(LookEditorActivity.EXTRA_FOLLOW_POSE, intent.getBooleanExtra(LookEditorActivity.EXTRA_FOLLOW_POSE, false))
+        this.intent.getStringExtra(LookEditorActivity.EXTRA_SAMPLE)?.let { intent.putExtra(LookEditorActivity.EXTRA_SAMPLE, it) }
+        startActivityForResult(intent, REQ_EDIT)
+    }
+
+    private fun leave() {
+        if (made == null) {
+            cancelJob()
+            return finish()
+        }
+        GlassDialog.message(this, kit, "Leave without using it?", "The look you made isn't saved yet.", listOf(
+            GlassDialog.Action("Leave", danger = true) { cancelJob(); finish() },
+            GlassDialog.Action("Use it…", main = true) { askUse() },
+        ))
     }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        val uri = data?.data ?: return
-        if (resultCode != RESULT_OK) return
+        if (resultCode != RESULT_OK || data == null) return
         when (requestCode) {
-            REQ_MODEL -> {
-                busy = true
-                showModel()
-                work.post {
-                    val r = runCatching { store.import(uri) { n -> main.post { modelText.text = "Copying: ${ModelStore.gb(n)}…" } } }
-                    main.post {
-                        busy = false
-                        r.exceptionOrNull()?.let { result.text = "Import failed: ${it.message}" }
-                        showModel()
-                    }
-                }
-            }
-            REQ_PICTURE -> work.post {
-                val r = runCatching {
-                    val t = System.nanoTime()
-                    val bmp = ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, uri)) { d, _, _ ->
-                        d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                        d.setTargetSampleSize(4)
-                    }
-                    val p = refModel.predict(thumbnail(bmp))
-                    p to (System.nanoTime() - t) / 1e6
-                }
-                main.post {
-                    r.onSuccess { (p, ms) ->
-                        android.util.Log.i("lookgen", "picture: %.0f ms %s".format(ms, summary(p)))
-                        result.text = "From the picture (%.0f ms): %s".format(ms, summary(p))
-                        openEditor("From a picture", p)
-                    }.onFailure { result.text = "Couldn't read the picture: ${it.message}" }
-                }
+            REQ_MODEL -> data.data?.let { importModel(it) }
+            REQ_PICTURE -> data.data?.let { fromPicture(it) }
+            // Saved in the editor: that look goes back to the camera.
+            REQ_EDIT -> {
+                made = null
+                setResult(RESULT_OK, data)
+                finish()
             }
         }
     }
 
-    private fun describe() {
-        val text = words.text.toString().trim()
-        if (text.isEmpty() || busy) return
-        busy = true
-        showModel()
-        result.text = if (llm == null) "Loading the model (the first time takes a little while)…" else "Thinking…"
-        work.post {
-            val r = runCatching {
-                val m = llm ?: Llm.load(store.file, prompt).also { llm = it }
-                main.post { result.text = "Thinking…" }
-                m.describe(text)
+    // ---- Preview ----
+
+    private fun setSample(bmp: Bitmap, turn: Int) {
+        val long = maxOf(bmp.width, bmp.height)
+        val scaled = if (long > 1000) Bitmap.createScaledBitmap(bmp, bmp.width * 1000 / long, bmp.height * 1000 / long, true) else bmp
+        val upright = if (turn % 360 != 0) Bitmap.createBitmap(scaled, 0, 0, scaled.width, scaled.height, Matrix().apply { postRotate(turn.toFloat()) }, true) else scaled
+        sourceW = upright.width
+        sourceH = upright.height
+        source = IntArray(sourceW * sourceH).also { upright.getPixels(it, 0, sourceW, 0, 0, sourceW, sourceH) }
+        image.outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                val scale = minOf(view.width / sourceW.toFloat(), view.height / sourceH.toFloat())
+                val w = (sourceW * scale).toInt()
+                val h = (sourceH * scale).toInt()
+                val l = (view.width - w) / 2
+                val t = (view.height - h) / 2
+                outline.setRoundRect(l, t, l + w, t + h, dp(18).toFloat())
             }
+        }
+        image.clipToOutline = true
+        image.invalidateOutline()
+        placeHint()
+        render()
+    }
+
+    /** The frame through the made look (plain Rec.709 before there is one, or while held). */
+    private fun render() {
+        val src = source ?: return
+        val version = renderVersion.incrementAndGet()
+        val p = made?.params?.takeIf { !showingBefore } ?: Looks.REC709.params
+        val prof = profile
+        val w = sourceW
+        val h = sourceH
+        previewHandler.post {
+            if (version != renderVersion.get()) return@post
+            val dst = IntArray(src.size)
+            Looks.bake("preview", p, prof, size = 25).applyTo(src, dst)
+            val out = Bitmap.createBitmap(dst, w, h, Bitmap.Config.ARGB_8888)
             main.post {
-                busy = false
-                showModel()
-                r.onSuccess {
-                    android.util.Log.i("lookgen", "\"$text\": ${it.stats} ${it.json}")
-                    result.text = "“$text”\n${summary(it.params)}\nDials: Texture ${it.texture}, Clarity ${it.clarity}, " +
-                        "Dehaze ${it.dehaze}, grain ${it.grain} (no grain dial yet)\n\n${it.stats}\n\n${it.json}"
-                    openEditor(text.take(40), it.params)
-                }.onFailure { result.text = "Failed: ${it.message}" }
+                if (version != renderVersion.get() || isDestroyed) return@post
+                image.setImageBitmap(out)
+                ambient.setImageBitmap(out)
             }
         }
-    }
-
-    private fun summary(p: LookParams) = buildString {
-        if (p.mono) append("mono, ")
-        append("exposure %+.2f, contrast %+.2f, highlights %+.2f, shadows %+.2f, fade %.2f, temp %+.2f, tint %+.2f, sat %.2f, vib %+.2f"
-            .format(p.exposure, p.contrast, p.highlights, p.shadows, p.fade, p.temperature, p.tint, p.saturation, p.vibrance))
-        if (p.shadowTint > 0.01f) append(", shadows tinted %.0f° × %.2f".format(p.shadowHue, p.shadowTint))
-        if (p.highlightTint > 0.01f) append(", highlights tinted %.0f° × %.2f".format(p.highlightHue, p.highlightTint))
-        if (p.hasMix) append(", colour mixer")
-    }
-
-    /** The look into the editor, on the frame the camera last gave it (its log profile from the camera's settings). */
-    private fun openEditor(name: String, p: LookParams) {
-        val f = Look(Look.safeName(name), p).save(File(cacheDir, "lookgen").apply { mkdirs() })
-        val profile = runCatching {
-            LogProfile.valueOf(getSharedPreferences("authrec", MODE_PRIVATE).getString("profile", null)!!)
-        }.getOrDefault(LogProfile.APPLE_LOG)
-        val intent = Intent(this, LookEditorActivity::class.java)
-            .putExtra(LookEditorActivity.EXTRA_LOOK, f.absolutePath)
-            .putExtra(LookEditorActivity.EXTRA_PROFILE, profile.name)
-        File(cacheDir, "look-sample.png").takeIf { it.exists() }?.let {
-            intent.putExtra(LookEditorActivity.EXTRA_SAMPLE, it.absolutePath)
-        }
-        startActivity(intent)
     }
 
     companion object {
         private const val REQ_MODEL = 1
         private const val REQ_PICTURE = 2
+        private const val REQ_EDIT = 3
 
         /** 64×64 sRGB 0..1 by area averaging (learn_ref resizes with antialiased bilinear: close, not identical). */
         fun thumbnail(src: Bitmap): FloatArray {

@@ -80,15 +80,14 @@
             android:taskAffinity="com.authrec.bench"
             android:label="AuthRec Bench"
             android:screenOrientation="portrait" />
-        <!-- Prototype: a look from words or a picture (lookgen/). Opened over adb only:
-             adb shell am start -n com.authrec/.lookgen.LookGenActivity -->
+        <!-- Make a look (lookgen/): from words or a picture. Opened from Looks (and adb: the camera's
+             cmd=makelook); handles turns itself, as the look editor does. -->
         <activity
             android:name=".lookgen.LookGenActivity"
-            android:exported="true"
-            android:taskAffinity="com.authrec.lookgen"
-            android:label="AuthRec Look from words"
+            android:exported="false"
+            android:label="AuthRec Make a look"
             android:screenOrientation="landscape"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
-            android:windowSoftInputMode="adjustResize" />
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|uiMode|fontScale|density"
+            android:windowSoftInputMode="adjustResize|stateHidden" />
     </application>
 </manifest>

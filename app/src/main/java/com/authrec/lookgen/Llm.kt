@@ -8,8 +8,9 @@ import java.io.File
 /**
  * Text → look with Gemma 4 E2B on the CPU (llama.cpp, cpp/lookgen/). The fixed part of the prompt
  * (system prompt and examples, assets/lookgen/prompt.json from tools/lookgen/export_android.py)
- * is evaluated once in [load]; each [describe] only adds the user's words and samples JSON under
- * a grammar, so the answer always parses. Not thread-safe: one caller at a time.
+ * is evaluated once in [load] (and kept in a state file, so later loads skip it); each [describe]
+ * only adds the user's words and samples JSON under a grammar, so the answer always parses.
+ * Not thread-safe: one caller at a time; a [Progress] is read and cancelled from any thread.
  */
 class Llm private constructor(private var handle: Long, private val prompt: Prompt) {
 
@@ -41,18 +42,16 @@ class Llm private constructor(private var handle: Long, private val prompt: Prom
      * About 1.5× faster on the Mac, but ~4 points fewer desk checks passed over three seeds (the
      * batched path computes slightly different numbers): off by default.
      */
-    fun describe(words: String, seed: Int = 1, fastKeys: Boolean = false): Result {
+    fun describe(words: String, progress: Progress? = null, seed: Int = 1, fastKeys: Boolean = false): Result {
         check(handle != 0L) { "closed" }
         // The words go into the model's chat turn as they are: strip the turn markers so typed text
         // can't end the turn early.
         val clean = words.replace("<|turn>", "").replace("<turn|>", "").trim().take(300)
         val none = emptyArray<String>()
-        val json = nativeGenerate(handle, prompt.suffix.replace("{prompt}", clean), prompt.grammar,
-            if (fastKeys) prompt.keys else none, if (fastKeys) prompt.entryKeys else none, 400, 0.2f, seed)
+        val json = cancellable { nativeGenerate(handle, prompt.suffix.replace("{prompt}", clean), prompt.grammar,
+            if (fastKeys) prompt.keys else none, if (fastKeys) prompt.entryKeys else none, 400, 0.2f, seed, progress?.handle ?: 0L) }
         return parse(json, prompt.bands, stats())
     }
-
-    fun cancel() { if (handle != 0L) nativeCancel(handle) }
 
     fun stats(): Stats = nativeStats(handle).let { Stats(it[0], it[1], it[2], it[3], it[4], it[5], it[6], it[7], it[8]) }
 
@@ -61,12 +60,48 @@ class Llm private constructor(private var handle: Long, private val prompt: Prom
         handle = 0L
     }
 
+    /**
+     * What a [load] or [describe] is doing, for a progress bar, and its cancel: the call then
+     * throws [Cancelled] (within a second or two). Reusable; [close] it when done.
+     */
+    class Progress {
+        internal var handle = nativeProgressNew()
+            private set
+
+        enum class Stage { IDLE, LOADING, READING_PROMPT, READING_WORDS, WRITING }
+
+        /** [done] of [total]: per mille of the file (LOADING), tokens (READING_*), tokens written so far of at most [total] (WRITING). */
+        data class State(val stage: Stage, val done: Int, val total: Int, val fromState: Boolean)
+
+        fun read(): State = nativeProgressRead(handle).let { State(Stage.entries[it[0]], it[1], it[2], it[3] != 0) }
+        /** The answer so far (WRITING). */
+        fun text(): String = nativeProgressText(handle)
+        fun cancel() = nativeProgressCancel(handle)
+        fun close() {
+            if (handle != 0L) nativeProgressFree(handle)
+            handle = 0L
+        }
+    }
+
+    class Cancelled : java.io.IOException("cancelled")
+
     companion object {
         init { System.loadLibrary("authrec_lookgen") }
 
-        /** Big cores only would be 4 on most phones; more threads than big cores slows decoding. */
-        fun load(model: File, prompt: Prompt, threads: Int = 4): Llm =
-            Llm(nativeLoad(model.absolutePath, prompt.prefix, threads, 2048), prompt)
+        /**
+         * Big cores only would be 4 on most phones; more threads than big cores slows decoding.
+         * [state]: where the evaluated prompt is kept between loads (~15 MB); used only when it
+         * was made from the same tokens.
+         */
+        fun load(model: File, prompt: Prompt, state: File? = null, progress: Progress? = null, threads: Int = 4): Llm =
+            Llm(cancellable { nativeLoad(model.absolutePath, prompt.prefix, threads, 2048, state?.absolutePath ?: "", progress?.handle ?: 0L) }, prompt)
+
+        /** The native side says "cancelled" in an IOException. */
+        private inline fun <T> cancellable(f: () -> T): T = try {
+            f()
+        } catch (e: java.io.IOException) {
+            throw if (e.message == "cancelled") Cancelled() else e
+        }
 
         private fun f(j: JSONObject, k: String, lo: Float, hi: Float, def: Float) =
             j.optDouble(k, def.toDouble()).toFloat().coerceIn(lo, hi)
@@ -98,11 +133,15 @@ class Llm private constructor(private var handle: Long, private val prompt: Prom
             return Result(p, dial("texture", -100), dial("clarity", -100), dial("dehaze", -100), dial("grain", 0), json, stats)
         }
 
-        @JvmStatic private external fun nativeLoad(path: String, prefix: String, threads: Int, ctx: Int): Long
+        @JvmStatic private external fun nativeLoad(path: String, prefix: String, threads: Int, ctx: Int, state: String, progress: Long): Long
         @JvmStatic private external fun nativeGenerate(h: Long, prompt: String, grammar: String, keys: Array<String>,
                                                        entryKeys: Array<String>, maxTokens: Int, temp: Float,
-                                                       seed: Int): String
-        @JvmStatic private external fun nativeCancel(h: Long)
+                                                       seed: Int, progress: Long): String
+        @JvmStatic private external fun nativeProgressNew(): Long
+        @JvmStatic private external fun nativeProgressFree(p: Long)
+        @JvmStatic private external fun nativeProgressCancel(p: Long)
+        @JvmStatic private external fun nativeProgressRead(p: Long): IntArray
+        @JvmStatic private external fun nativeProgressText(p: Long): String
         @JvmStatic private external fun nativeStats(h: Long): LongArray
         @JvmStatic private external fun nativeFree(h: Long)
     }
