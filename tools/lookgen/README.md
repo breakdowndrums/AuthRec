@@ -31,9 +31,9 @@ python3 -m venv venv && ./venv/bin/pip install numpy pillow torch torchvision op
 
 What is where and how big (2026-12-19): venv 1.2 GB; `hf/` 2.0 GB (OpenCLIP ViT-B-32
 laion2b_s34b_b79k, MIT; ViT-B-16-SigLIP2-256 webli, Apache-2.0); LM Studio's
-`~/.lmstudio/models/lmstudio-community/` Qwen3.5-2B Q4_K_M 1.94 GB, Qwen3.5-4B 3.38 GB and
-Gemma 4 E2B 4.41 GB (each with its vision projector; the text weights alone are 1.27 / 2.71 /
-3.43 GB; Apache-2.0); `data/` 476 MB (Unsplash Lite metadata shard 187 MB, 4000 photos 110 MB, caches; Unsplash
+`~/.lmstudio/models/lmstudio-community/` Qwen3.5-2B Q4_K_M 1.94 GB, Qwen3.5-4B 3.38 GB, Qwen3.5-9B
+6.55 GB and Gemma 4 E2B 4.41 GB (each with its vision projector; the text weights alone are 1.27 /
+2.71 / 5.63 / 3.43 GB; Apache-2.0); `data/` 476 MB (Unsplash Lite metadata shard 187 MB, 4000 photos 110 MB, caches; Unsplash
 licence, commercial use allowed); `kodak/` 5 MB (released for unrestricted use).
 
 ## Run

@@ -62,6 +62,7 @@ different model from the CLIP guide.
 | Gemma 4 E2B, prompt v2 | 88 % | 0.057 | 5.0 s* |
 | Qwen3.5-4B | 86 % | 0.054 | 7.7 s |
 | Qwen3.5-4B, prompt v2 | 83 % | 0.049 | 8.4 s |
+| Qwen3.5-9B (Q4_K_M 5.63 GB; there is no 8B) | 81 % | 0.066 | 5.1 s |
 | Qwen3.5-2B, prompt v2 | 80 % | 0.053 | 4.9 s |
 | Qwen3.5-2B | 68 % | 0.038 | 4.7 s |
 | LLM (2B) then CLIP refine | 53 % | 0.095 | 21 s |
@@ -140,6 +141,37 @@ The owner's three pictures (`owner.jpg`):
      item 97).
    - Later, per-channel curves, if LUT matching matters.
 4. **Not:** CLIP, the NPU or Hexagon, Gemma 3/3n, MobileCLIP.
+
+### Bigger models, and a teacher if the small ones fall short (owner's side chat)
+
+- **Qwen3.5-9B** (Apache-2.0; asked for as "8B", which Qwen3.5 doesn't have: sizes 0.8 / 2 /
+  4 / 9 / 27 B): 81 % of the checks, the judge's best LLM score (0.066). Not better than the 4B
+  (86 %) or Gemma 4 E2B (89 %) for 2–4× the download (5.63 GB text weights). On the X14 it would
+  be roughly 15–25 s a look (not measured). **Not worth it as the phone model.** Misses: bleach
+  bypass not desaturated or contrasty, warm prompts not warm enough, sepia.
+- **27B** (`qwen/qwen3.8-27b`, MLX 4-bit, 16 GB): **not run.** LM Studio estimated 21 GiB at a
+  4k context ("will fail to load", low confidence). With other apps open, only ~12 GB was free
+  or reclaimable, and 4.6 GB of swap was already in use. The owner has seen a long 27B run
+  black-screen this Mac. It needs a quiet Mac (Android Studio and browsers closed), a few
+  prompts at a time, no thinking, and `lms unload --all` after (`eval_text.py --methods llm-27b
+  --pick 0,11,15` does that).
+- **Teacher → student, if needed** (not started):
+  - **Data:** a bigger model (27B, or a 9–14B) writes looks for thousands of varied prompts.
+  - **Filter:** each look is rendered and kept only if it passes checks like the ones here (and
+    the judge). The data can then be better than the teacher, which matters: the 9B didn't beat
+    the 4B here.
+  - **Fine-tune:** a LoRA on a 0.8–2B student (or the 4B), with MLX on the Mac.
+  - **Payoff on the phone:** the student no longer needs the 1600-token system prompt and
+    examples, only the user's ~20 tokens. Prefill drops to almost nothing, and the 0.8B (≈0.5 GB
+    Q4) could do.
+  - **Numbers (estimates):**
+    - ~5–10 k pairs.
+    - 9B on the Mac at ~5 s a look: 7–14 h single-stream, a few hours with LM Studio's parallel
+      slots.
+    - A LoRA epoch over ~1–2 M tokens: 10–30 min on the M4 Pro.
+  - **The 6900XT box** (owner's LAN; available only from the next day): llama.cpp with the
+    Vulkan backend (no ROCm needed). 16 GB VRAM, less than the Mac's 24 GB, but faster at
+    inference: suits data generation with models up to ~14B Q4, not the 27B.
 
 ## Caveats
 

@@ -47,7 +47,11 @@ PROMPTS = [
     ("cold clinical hospital, flat and greenish", ["green", "locon"]),
 ]
 
-LLMS = {"llm-2b": "qwen/qwen3.5-2b", "llm-4b": "qwen/qwen3.5-4b", "llm-gemma4": "google/gemma-4-e2b"}
+LLMS = {"llm-2b": "qwen/qwen3.5-2b", "llm-4b": "qwen/qwen3.5-4b", "llm-9b": "qwen/qwen3.5-9b",
+        "llm-gemma4": "google/gemma-4-e2b",
+        # MLX 4-bit, 16 GB: a quality reference only, a few prompts at a time (it has frozen this Mac
+        # on long runs); unloaded after the run.
+        "llm-27b": "qwen/qwen3.8-27b"}
 GUIDE_FRAMES = ["window", "mic", "garden"]
 JUDGE_FRAMES = ["portrait", "stream", "bikes", "lighthouse", "keyboard", "bedroom"]
 
@@ -109,11 +113,14 @@ def main():
     ap.add_argument("--methods", default="llm-2b,llm-4b,clip,llm+clip")
     ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "results", "text_eval.json"))
     ap.add_argument("--only", type=int, default=0, help="first N prompts")
+    ap.add_argument("--pick", default="", help="prompt numbers, e.g. 0,11,15")
     a = ap.parse_args()
     methods = a.methods.split(",")
     guide = [cg.square(frames.frame_t(n)) for n in GUIDE_FRAMES]
     judge = [cg.square(frames.frame_t(n)) for n in JUDGE_FRAMES]
     prompts = PROMPTS[:a.only] if a.only else PROMPTS
+    if a.pick:
+        prompts = [PROMPTS[int(i)] for i in a.pick.split(",")]
     old = json.load(open(a.out)) if os.path.exists(a.out) else {}
     rows = {r["prompt"]: r for r in old.get("rows", [])}
     lms = os.path.expanduser("~/.lmstudio/bin/lms")
@@ -151,6 +158,7 @@ def main():
                   f"{[c for c, v in res.items() if not v]}", flush=True)
         os.makedirs(os.path.dirname(a.out), exist_ok=True)
         json.dump(dict(rows=list(rows.values())), open(a.out, "w"), indent=1)
+    subprocess.run([lms, "unload", "--all"], capture_output=True)
     # Summary
     allm = sorted({m for r in rows.values() for m in r["results"]})
     summary = {}
