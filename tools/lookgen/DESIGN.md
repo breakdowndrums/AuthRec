@@ -149,14 +149,39 @@ The owner's three pictures (`owner.jpg`):
   (86 %) or Gemma 4 E2B (89 %) for 2–4× the download (5.63 GB text weights). On the X14 it would
   be roughly 15–25 s a look (not measured). **Not worth it as the phone model.** Misses: bleach
   bypass not desaturated or contrasty, warm prompts not warm enough, sepia.
-- **27B** (`qwen/qwen3.8-27b`, MLX 4-bit, 16 GB): **not run.** LM Studio estimated 21 GiB at a
-  4k context ("will fail to load", low confidence). With other apps open, only ~12 GB was free
-  or reclaimable, and 4.6 GB of swap was already in use. The owner has seen a long 27B run
-  black-screen this Mac. It needs a quiet Mac (Android Studio and browsers closed), a few
-  prompts at a time, no thinking, and `lms unload --all` after (`eval_text.py --methods llm-27b
-  --pick 0,11,15` does that).
+- **27B** (`qwen/qwen3.8-27b`, MLX 4-bit, 16 GB on disk, 15 GiB loaded at a 2k context):
+  run on six prompts (0, 1, 3, 9, 11, 15), no thinking, then unloaded.
+  - **Getting it to load:** LM Studio's guardrail refused it (estimate 21 GiB). With the
+    owner's OK it was turned off for this one run, with LM Studio restarted, then put back.
+  - **Memory:** swap rose from 3.4 to 7.5 GB while loading and settled near 5.2 GB. 14 % free
+    at the end, 82 % after unloading. The Mac stayed up.
+  - **Speed:** 13–35 s a look on the Mac (mean 18 s; the first includes warm-up).
+  - **The six prompts, every model:**
+
+    | Model | Checks | Judge | Mac s |
+    |---|---|---|---|
+    | Gemma 4 E2B | 78 % | 0.056 | 2.7 |
+    | Qwen3.5-2B, prompt v2 | 78 % | 0.059 | 4.9 |
+    | Qwen3.5-4B | 72 % | 0.048 | 7.6 |
+    | **Qwen3.5-27B** | **65 %** | **0.066** | **18.1** |
+    | Qwen3.5-9B | 63 % | 0.058 | 5.7 |
+    | Qwen3.5-2B | 57 % | 0.035 | 4.7 |
+
+  - **What it got right:** bleach bypass (all three checks; the 9B missed it). Grungy black
+    and white: mono, grain 70.
+  - **What it missed:** it picks sensible values but holds back, and some cancel each other once
+    rendered. Golden hour: warm temperature (+0.35), but fade 0.3, saturation 0.9 and dehaze −20
+    pull it back to +1.3 b* (check: > 2). Teal and orange, and cinematic night: a teal shadow
+    tint (hue 190, 0.45), undone by an overall warm temperature. Sepia: mono, like the rest.
+  - **Verdict:** six prompts is a small sample, but size doesn't buy the checks. The models
+    don't see how the parameters add up once rendered. That argues for the render-checked filter
+    in the teacher → student plan, or a render-and-retry step, more than for a bigger teacher.
+    The judge's best score (0.066, tied with the 9B) says the bigger models read the mood
+    better, even when they undercook it.
+  - **Raw answers:** `~/Desktop/Android-Projects/AuthRec-ml/27b_raw.json`; scored into
+    `results/text_eval.json` as `llm-27b`.
 - **Teacher → student, if needed** (not started):
-  - **Data:** a bigger model (27B, or a 9–14B) writes looks for thousands of varied prompts.
+  - **Data:** a bigger model (a 9–14B; the 27B is no better here and 3× slower) writes looks for thousands of varied prompts.
   - **Filter:** each look is rendered and kept only if it passes checks like the ones here (and
     the judge). The data can then be better than the teacher, which matters: the 9B didn't beat
     the 4B here.

@@ -53,6 +53,12 @@
    "checks_passed": 0.875,
    "judge_dir": 0.057423643753281794,
    "seconds": 5.024800169467926
+  },
+  "llm-27b": {
+   "n": 6,
+   "checks_passed": 0.6527777777777778,
+   "judge_dir": 0.0662231605189542,
+   "seconds": 18.09264103571574
   }
  },
  "rows": [
@@ -1016,6 +1022,106 @@
      "passed": 0.75,
      "judge_dir": 0.1610843390226364,
      "judge_sim": 0.1115904226899147
+    },
+    "llm-27b": {
+     "params": {
+      "exposure": 0.0,
+      "contrast": 0.15,
+      "highlights": -0.1,
+      "shadows": 0.1,
+      "fade": 0.35,
+      "temperature": 0.0,
+      "tint": 0.0,
+      "saturation": 1.0,
+      "vibrance": 0.0,
+      "shadowHue": 210.0,
+      "shadowTint": 0.0,
+      "highlightHue": 45.0,
+      "highlightTint": 0.0,
+      "mono": true,
+      "mixHue": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      "mixSat": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      "mixLum": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0
+      ]
+     },
+     "dials": {
+      "texture": -20,
+      "clarity": -15,
+      "dehaze": -30,
+      "grain": 70
+     },
+     "raw": {
+      "mono": true,
+      "exposure": 0,
+      "contrast": 0.15,
+      "highlights": -0.1,
+      "shadows": 0.1,
+      "fade": 0.35,
+      "temperature": 0,
+      "tint": 0,
+      "saturation": 1,
+      "vibrance": 0,
+      "shadowHue": 210,
+      "shadowTint": 0,
+      "highlightHue": 45,
+      "highlightTint": 0,
+      "mixer": [],
+      "texture": -20,
+      "clarity": -15,
+      "dehaze": -30,
+      "grain": 70
+     },
+     "seconds": 35.162145137786865,
+     "measures": {
+      "C": 7.978720153308435e-06,
+      "C0": 16.640833218892414,
+      "da": -5.0788447459538775,
+      "db": -6.812710324923198,
+      "L1": 12.46158742904663,
+      "L1_0": 9.090873956680298,
+      "Lsd": 16.36777114868164,
+      "Lsd0": 17.41587781906128,
+      "dL": 2.4168846905231476,
+      "de": 12.824417432149252,
+      "shadow_da": -6.231960117816925,
+      "shadow_db": -8.040316104888916,
+      "high_db": -11.62780753771464
+     },
+     "checks": {
+      "mono": true,
+      "grain": true,
+      "gritty": false,
+      "dreamy": true
+     },
+     "passed": 0.75,
+     "judge_dir": 0.16906358301639557,
+     "judge_sim": 0.09971430152654648
     }
    }
   },
@@ -1966,6 +2072,104 @@
      "passed": 0.5,
      "judge_dir": 0.01930571161210537,
      "judge_sim": 0.05725984647870064
+    },
+    "llm-27b": {
+     "params": {
+      "exposure": 0.15,
+      "contrast": -0.2,
+      "highlights": -0.15,
+      "shadows": 0.1,
+      "fade": 0.3,
+      "temperature": 0.35,
+      "tint": 0.05,
+      "saturation": 0.9,
+      "vibrance": 0.1,
+      "shadowHue": 30.0,
+      "shadowTint": 0.2,
+      "highlightHue": 45.0,
+      "highlightTint": 0.25,
+      "mono": false,
+      "mixHue": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      "mixSat": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      "mixLum": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0
+      ]
+     },
+     "dials": {
+      "texture": -10,
+      "clarity": -15,
+      "dehaze": -20,
+      "grain": 15
+     },
+     "raw": {
+      "mono": false,
+      "exposure": 0.15,
+      "contrast": -0.2,
+      "highlights": -0.15,
+      "shadows": 0.1,
+      "fade": 0.3,
+      "temperature": 0.35,
+      "tint": 0.05,
+      "saturation": 0.9,
+      "vibrance": 0.1,
+      "shadowHue": 30,
+      "shadowTint": 0.2,
+      "highlightHue": 45,
+      "highlightTint": 0.25,
+      "mixer": [],
+      "texture": -10,
+      "clarity": -15,
+      "dehaze": -20,
+      "grain": 15
+     },
+     "seconds": 13.557294845581055,
+     "measures": {
+      "C": 14.269192536671957,
+      "C0": 16.640833218892414,
+      "da": -0.08135743563373883,
+      "db": 1.2793098787466686,
+      "L1": 25.404618899027508,
+      "L1_0": 9.090873956680298,
+      "Lsd": 12.256669839223227,
+      "Lsd0": 17.41587781906128,
+      "dL": 7.660574118296306,
+      "de": 7.6418388684590655,
+      "shadow_da": -0.3677576184272766,
+      "shadow_db": 0.5063551068305969,
+      "high_db": 1.6625642677148182
+     },
+     "checks": {
+      "warm": false,
+      "soft": true
+     },
+     "passed": 0.5,
+     "judge_dir": 0.020999431610107422,
+     "judge_sim": 0.05758550763130188
     }
    }
   },
@@ -3941,6 +4145,118 @@
      "passed": 0.6666666666666666,
      "judge_dir": 0.003164583118632436,
      "judge_sim": 0.041950006037950516
+    },
+    "llm-27b": {
+     "params": {
+      "exposure": 0.0,
+      "contrast": 0.35,
+      "highlights": 0.1,
+      "shadows": -0.1,
+      "fade": 0.0,
+      "temperature": 0.15,
+      "tint": 0.0,
+      "saturation": 1.25,
+      "vibrance": 0.2,
+      "shadowHue": 190.0,
+      "shadowTint": 0.45,
+      "highlightHue": 35.0,
+      "highlightTint": 0.4,
+      "mono": false,
+      "mixHue": [
+       0.0,
+       0.0,
+       0.0,
+       10.0,
+       0.0,
+       -5.0,
+       0.0,
+       0.0
+      ],
+      "mixSat": [
+       0.0,
+       0.0,
+       0.0,
+       -0.2,
+       0.0,
+       0.1,
+       0.0,
+       0.0
+      ],
+      "mixLum": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0
+      ]
+     },
+     "dials": {
+      "texture": 20,
+      "clarity": 15,
+      "dehaze": 10,
+      "grain": 10
+     },
+     "raw": {
+      "mono": false,
+      "exposure": 0,
+      "contrast": 0.35,
+      "highlights": 0.1,
+      "shadows": -0.1,
+      "fade": 0,
+      "temperature": 0.15,
+      "tint": 0,
+      "saturation": 1.25,
+      "vibrance": 0.2,
+      "shadowHue": 190,
+      "shadowTint": 0.45,
+      "highlightHue": 35,
+      "highlightTint": 0.4,
+      "mixer": [
+       {
+        "band": "green",
+        "hue": 10,
+        "sat": -0.2,
+        "lum": 0
+       },
+       {
+        "band": "blue",
+        "hue": -5,
+        "sat": 0.1,
+        "lum": 0
+       }
+      ],
+      "texture": 20,
+      "clarity": 15,
+      "dehaze": 10,
+      "grain": 10
+     },
+     "seconds": 16.489853143692017,
+     "measures": {
+      "C": 25.228744347890217,
+      "C0": 16.640833218892414,
+      "da": 0.9763690928618113,
+      "db": 5.239697575569153,
+      "L1": 5.835110187530518,
+      "L1_0": 9.090873956680298,
+      "Lsd": 19.667933146158855,
+      "Lsd0": 17.41587781906128,
+      "dL": -1.2631154507398605,
+      "de": 6.085587739944458,
+      "shadow_da": -0.26430043888588745,
+      "shadow_db": 2.9078200459480286,
+      "high_db": 10.866825898488363
+     },
+     "checks": {
+      "teal_shadows": false,
+      "warm_highlights": true,
+      "hicon": true
+     },
+     "passed": 0.6666666666666666,
+     "judge_dir": 0.010598584078252316,
+     "judge_sim": 0.043226953595876694
     }
    }
   },
@@ -9791,6 +10107,118 @@
      "passed": 0.3333333333333333,
      "judge_dir": 0.01368270069360733,
      "judge_sim": 0.06892542541027069
+    },
+    "llm-27b": {
+     "params": {
+      "exposure": -0.15,
+      "contrast": 0.5,
+      "highlights": 0.1,
+      "shadows": -0.15,
+      "fade": 0.15,
+      "temperature": 0.15,
+      "tint": 0.05,
+      "saturation": 0.75,
+      "vibrance": -0.1,
+      "shadowHue": 180.0,
+      "shadowTint": 0.25,
+      "highlightHue": 45.0,
+      "highlightTint": 0.2,
+      "mono": false,
+      "mixHue": [
+       5.0,
+       0.0,
+       0.0,
+       -5.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      "mixSat": [
+       0.1,
+       0.0,
+       0.0,
+       -0.2,
+       0.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      "mixLum": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0
+      ]
+     },
+     "dials": {
+      "texture": 60,
+      "clarity": 40,
+      "dehaze": 10,
+      "grain": 60
+     },
+     "raw": {
+      "mono": false,
+      "exposure": -0.15,
+      "contrast": 0.5,
+      "highlights": 0.1,
+      "shadows": -0.15,
+      "fade": 0.15,
+      "temperature": 0.15,
+      "tint": 0.05,
+      "saturation": 0.75,
+      "vibrance": -0.1,
+      "shadowHue": 180,
+      "shadowTint": 0.25,
+      "highlightHue": 45,
+      "highlightTint": 0.2,
+      "mixer": [
+       {
+        "band": "red",
+        "hue": 5,
+        "sat": 0.1,
+        "lum": 0
+       },
+       {
+        "band": "green",
+        "hue": -5,
+        "sat": -0.2,
+        "lum": 0
+       }
+      ],
+      "texture": 60,
+      "clarity": 40,
+      "dehaze": 10,
+      "grain": 60
+     },
+     "seconds": 17.162366151809692,
+     "measures": {
+      "C": 12.929989178975424,
+      "C0": 16.640833218892414,
+      "da": -2.382684347530206,
+      "db": -1.2265444373091061,
+      "L1": 2.990406036376953,
+      "L1_0": 9.090873956680298,
+      "Lsd": 20.210387229919434,
+      "Lsd0": 17.41587781906128,
+      "dL": -5.252672910690308,
+      "de": 6.701008399327596,
+      "shadow_da": -4.432391385237376,
+      "shadow_db": -2.9305173655351004,
+      "high_db": 0.1065594603617986
+     },
+     "checks": {
+      "desat": true,
+      "hicon": true,
+      "gritty": true
+     },
+     "passed": 1.0,
+     "judge_dir": 0.030369119718670845,
+     "judge_sim": 0.07006971538066864
     }
    }
   },
@@ -11768,6 +12196,104 @@
      "passed": 0.5,
      "judge_dir": 0.18910624086856842,
      "judge_sim": 0.09271439909934998
+    },
+    "llm-27b": {
+     "params": {
+      "exposure": 0.0,
+      "contrast": 0.1,
+      "highlights": 0.0,
+      "shadows": 0.0,
+      "fade": 0.35,
+      "temperature": 0.25,
+      "tint": 0.0,
+      "saturation": 1.0,
+      "vibrance": 0.0,
+      "shadowHue": 30.0,
+      "shadowTint": 0.4,
+      "highlightHue": 45.0,
+      "highlightTint": 0.3,
+      "mono": true,
+      "mixHue": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      "mixSat": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      "mixLum": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0
+      ]
+     },
+     "dials": {
+      "texture": 0,
+      "clarity": -10,
+      "dehaze": -10,
+      "grain": 25
+     },
+     "raw": {
+      "mono": true,
+      "exposure": 0,
+      "contrast": 0.1,
+      "highlights": 0,
+      "shadows": 0,
+      "fade": 0.35,
+      "temperature": 0.25,
+      "tint": 0,
+      "saturation": 1,
+      "vibrance": 0,
+      "shadowHue": 30,
+      "shadowTint": 0.4,
+      "highlightHue": 45,
+      "highlightTint": 0.3,
+      "mixer": [],
+      "texture": 0,
+      "clarity": -10,
+      "dehaze": -10,
+      "grain": 25
+     },
+     "seconds": 12.630592107772827,
+     "measures": {
+      "C": 2.739136199156443,
+      "C0": 16.640833218892414,
+      "da": -4.418124079704285,
+      "db": -4.179525037606557,
+      "L1": 12.164587259292603,
+      "L1_0": 9.090873956680298,
+      "Lsd": 16.542648156483967,
+      "Lsd0": 17.41587781906128,
+      "dL": 1.2483893086512883,
+      "de": 11.452198108037313,
+      "shadow_da": -5.059615696469943,
+      "shadow_db": -4.136800487836202,
+      "high_db": -8.891597549120585
+     },
+     "checks": {
+      "sepia": false,
+      "faded": true
+     },
+     "passed": 0.5,
+     "judge_dir": 0.18330854177474976,
+     "judge_sim": 0.09226882457733154
     }
    }
   },
@@ -15610,6 +16136,104 @@
      "passed": 1.0,
      "judge_dir": -0.03817443549633026,
      "judge_sim": -0.00760676758363843
+    },
+    "llm-27b": {
+     "params": {
+      "exposure": -0.15,
+      "contrast": 0.3,
+      "highlights": 0.1,
+      "shadows": -0.1,
+      "fade": 0.1,
+      "temperature": -0.1,
+      "tint": 0.0,
+      "saturation": 1.1,
+      "vibrance": 0.1,
+      "shadowHue": 210.0,
+      "shadowTint": 0.35,
+      "highlightHue": 40.0,
+      "highlightTint": 0.3,
+      "mono": false,
+      "mixHue": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      "mixSat": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      "mixLum": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0
+      ]
+     },
+     "dials": {
+      "texture": 15,
+      "clarity": 10,
+      "dehaze": -10,
+      "grain": 25
+     },
+     "raw": {
+      "mono": false,
+      "exposure": -0.15,
+      "contrast": 0.3,
+      "highlights": 0.1,
+      "shadows": -0.1,
+      "fade": 0.1,
+      "temperature": -0.1,
+      "tint": 0,
+      "saturation": 1.1,
+      "vibrance": 0.1,
+      "shadowHue": 210,
+      "shadowTint": 0.35,
+      "highlightHue": 40,
+      "highlightTint": 0.3,
+      "mixer": [],
+      "texture": 15,
+      "clarity": 10,
+      "dehaze": -10,
+      "grain": 25
+     },
+     "seconds": 13.553594827651978,
+     "measures": {
+      "C": 18.742380062739056,
+      "C0": 16.640833218892414,
+      "da": -0.3549537758032481,
+      "db": -2.083376407623291,
+      "L1": 6.42284099260966,
+      "L1_0": 9.090873956680298,
+      "Lsd": 18.899023691813152,
+      "Lsd0": 17.41587781906128,
+      "dL": -2.9590246280034385,
+      "de": 4.6551620165507,
+      "shadow_da": -0.973584900299708,
+      "shadow_db": -4.158667127291362,
+      "high_db": 4.625532120466232
+     },
+     "checks": {
+      "teal_shadows": false,
+      "warm_highlights": true
+     },
+     "passed": 0.5,
+     "judge_dir": -0.017000297084450722,
+     "judge_sim": -0.004761000629514456
     }
    }
   },
