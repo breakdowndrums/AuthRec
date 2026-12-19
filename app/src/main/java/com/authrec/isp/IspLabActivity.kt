@@ -58,7 +58,7 @@ import java.nio.ByteOrder
  *   view = a look's label as the app lists it, or "Log"; look = false (`--ez`: viewfinder shows the log),
  *   y2y = false (`--ez`: the driver's Y'CbCr → RGB instead of ours), range = full | limited,
  *   cmd = rec (with secs = clip length, `--ei`, default 10; bake = true `--ez` records the look;
- *     bitrate = Mbps `--ei`; codec = HEVC_10 | HEVC_8 | AVC_8; audio = false `--ez`) | probe (with set = sizes | modes | one).
+ *     bitrate = Mbps `--ei`; codec = HEVC_10 | HEVC_8 | AVC_8; curve = gamma `--ef` with tonemap 0; audio = false `--ez`) | probe (with set = sizes | modes | one).
  * Every `am start` pauses and resumes the activity (the camera reopens), so a recording is timed
  * by `secs`, not stopped by a second command. Results: logcat tag AuthRec, lines "ISPLAB …".
  */
@@ -144,7 +144,7 @@ class IspLabActivity : Activity() {
         sizeAsked = x.getString("size")?.split("x")?.takeIf { it.size == 2 }?.let { Size(it[0].toInt(), it[1].toInt()) }
         fun mode(key: String) = if (x.containsKey(key)) x.getInt(key) else null
         modes = IspModes(fps = x.getInt("fps", prefs.getInt("fps", 30)), noiseReduction = mode("nr"), edge = mode("edge"),
-            tonemap = mode("tonemap"), stabilization = mode("stab"), evSteps = x.getInt("ev", 0), hlg = x.getBoolean("hlg", true))
+            tonemap = mode("tonemap"), stabilization = mode("stab"), evSteps = x.getInt("ev", 0), hlg = x.getBoolean("hlg", true), curveGamma = x.getFloat("curve", 1f))
         gainEv = x.getFloat("gain", 0f)
         profile = runCatching { LogProfile.valueOf(x.getString("profile") ?: prefs.getString("profile", null) ?: "SLOG3") }.getOrDefault(LogProfile.SLOG3)
         viewLabel = x.getString("view") ?: prefs.getString("view", null)

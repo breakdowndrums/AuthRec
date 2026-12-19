@@ -3178,8 +3178,9 @@ class CameraActivity : Activity() {
                 stopRecording()
             }
         }
-        // Nothing to clock up here (one draw a frame): the short pre-roll, for the encoder alone.
-        info.postDelayed(commitRecording, PRE_ROLL_2K_MS)
+        // The same pre-roll as the RAW path: at 4K the camera skipped frames for the first second
+        // after the encoder started (7 lost in 1.1 s with the short one, X14).
+        info.postDelayed(commitRecording, if (superpixel) PRE_ROLL_2K_MS else PRE_ROLL_MS)
         updateUi()
     }
 

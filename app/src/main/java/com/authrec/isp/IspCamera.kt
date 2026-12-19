@@ -40,6 +40,8 @@ data class IspModes(
     val hlg: Boolean = true,
     val aeLock: Boolean = false,
     val awbLock: Boolean = false,
+    /** With [tonemap] = CONTRAST_CURVE: out = in^(1/gamma) instead of the straight line (lab: what the curve acts on). */
+    val curveGamma: Float = 1f,
 )
 
 /**
@@ -206,7 +208,14 @@ class IspCamera(
         m.tonemap?.let {
             set(CaptureRequest.TONEMAP_MODE, it)
             if (it == CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE) {
-                val line = floatArrayOf(0f, 0f, 1f, 1f)
+                val line = if (m.curveGamma == 1f) floatArrayOf(0f, 0f, 1f, 1f) else FloatArray(128).also { pts ->
+                    // 64 points, close together near black where a power curve bends most.
+                    for (i in 0 until 64) {
+                        val x = (i / 63f) * (i / 63f)
+                        pts[i * 2] = x
+                        pts[i * 2 + 1] = Math.pow(x.toDouble(), 1.0 / m.curveGamma).toFloat()
+                    }
+                }
                 set(CaptureRequest.TONEMAP_CURVE, TonemapCurve(line, line, line))
             }
         }
