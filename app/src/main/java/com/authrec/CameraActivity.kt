@@ -551,7 +551,24 @@ class CameraActivity : Activity() {
             override fun onLongPress(e: MotionEvent) = onPreviewTap(e.x, e.y, lock = true)
             override fun onDoubleTap(e: MotionEvent): Boolean { resetFocusToAuto(); return true }
         })
-        surfaceView.setOnTouchListener { _, e -> gestures.onTouchEvent(e); true }
+        // Pinch: zoom. A pinch's fingers aren't taps: the tap detector is told the touch was cancelled.
+        val pinch = android.view.ScaleGestureDetector(this, object : android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(d: android.view.ScaleGestureDetector): Boolean {
+                zoomBy(d.scaleFactor)
+                return true
+            }
+        })
+        var pinching = false
+        surfaceView.setOnTouchListener { _, e ->
+            pinch.onTouchEvent(e)
+            if (pinch.isInProgress && !pinching) {
+                pinching = true
+                MotionEvent.obtain(e).apply { action = MotionEvent.ACTION_CANCEL }.also { gestures.onTouchEvent(it); it.recycle() }
+            }
+            if (!pinching) gestures.onTouchEvent(e)
+            if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) pinching = false
+            true
+        }
 
         info = com.authrec.ui.RimText(this).apply {
             setTextColor(Color.WHITE)
@@ -1190,6 +1207,10 @@ class CameraActivity : Activity() {
         var u = (x - (vw - iw) / 2) / iw
         var v = (y - (vh - ih) / 2) / ih
         if (u !in 0f..1f || v !in 0f..1f) return
+        // Zoomed, the screen shows the image's middle 1/zoom.
+        val z = renderer?.zoom?.coerceAtLeast(1f) ?: 1f
+        u = 0.5f + (u - 0.5f) / z
+        v = 0.5f + (v - 0.5f) / z
         if (mirrored()) u = 1 - u
         repeat(displayQuarterTurns) { val t = u; u = v; v = 1 - t }
 
@@ -2136,11 +2157,73 @@ class CameraActivity : Activity() {
         findLensesThenStart(forceScan = true)
     }
 
+    // ---- Zoom ----
+
+    /**
+     * Digital zoom on the lens in use (Renderer.zoom): 1 = the lens's whole frame. A pinch on the
+     * picture or a drag along the lens chips moves it; past the next lens's field of view that
+     * lens takes over at the matching zoom, and under 1 the shorter one does (between recordings).
+     */
+    internal var zoom = 1f
+        private set
+    /** What the gesture has asked for before the limits: it runs a little under 1 before a shorter lens takes over. */
+    private var zoomWish = 1f
+    private var lensHandoverMs = 0L
+
+    /** The lens's own factor as its label has it ("2.6x" → 2.6; the front camera and unnumbered lenses 1). */
+    private fun lensFactor(l: Lens) = l.label.substringBefore('x').trim().toFloatOrNull()?.takeIf { it > 0f } ?: 1f
+
+    /** The zoom as the chips show it: the lens's factor times the digital zoom ("3.4×"). */
+    internal fun zoomLabel(): String {
+        val total = (lenses.getOrNull(lensIndex)?.let { lensFactor(it) } ?: 1f) * zoom
+        return (if (total >= 9.95f) "%.0f×" else "%.1f×").format(total)
+    }
+
+    internal fun zoomBy(factor: Float) = setZoom(zoomWish * factor)
+
+    internal fun setZoom(wish: Float) {
+        val cur = lenses.getOrNull(lensIndex) ?: return
+        if (photoBusy || scanning) return
+        val z = wish.coerceIn(0.5f, MAX_ZOOM)
+        val mayChangeLens = recorder == null && !stopping && !warmingUp && !cur.front &&
+            SystemClock.elapsedRealtime() - lensHandoverMs > 900
+        if (mayChangeLens) {
+            val back = lensOrder().filter { !lenses[it].front }
+            val pos = back.indexOf(lensIndex)
+            val longer = back.getOrNull(pos + 1)
+            val shorter = back.getOrNull(pos - 1)
+            if (pos >= 0 && longer != null) {
+                val ratio = lenses[longer].equivFocalMm / cur.equivFocalMm
+                if (ratio > 1.05f && z >= ratio) return handOverTo(longer, z / ratio)
+            }
+            if (pos >= 0 && shorter != null && z < 0.94f) {
+                val ratio = cur.equivFocalMm / lenses[shorter].equivFocalMm
+                if (ratio > 1.05f) return handOverTo(shorter, z * ratio)
+            }
+        }
+        zoomWish = z
+        zoom = z.coerceAtLeast(1f)
+        renderer?.zoomTarget = zoom
+        ui.onZoom()
+    }
+
+    private fun handOverTo(index: Int, z: Float) {
+        lensHandoverMs = SystemClock.elapsedRealtime()
+        zoomWish = z.coerceIn(1f, MAX_ZOOM)
+        zoom = zoomWish
+        EventLog.log("Zoom hands over to ${lenses[index].label} at %.2f×".format(zoom))
+        switchLens(index, keepZoom = true)
+    }
+
     /** Switches to lens [index] with a fresh start (failure count, session layout). */
-    internal fun switchLens(index: Int, remember: Boolean = true) {
+    internal fun switchLens(index: Int, remember: Boolean = true, keepZoom: Boolean = false) {
         val l = lenses.getOrNull(index) ?: return
         if (photoBusy) return
         EventLog.log("Switching to ${l.label} (${l.key})")
+        if (!keepZoom) {
+            zoom = 1f
+            zoomWish = 1f
+        }
         lensIndex = index
         if (remember) prefs.edit().putString("lens", l.key).apply()
         cameraFailures = 0
@@ -2347,6 +2430,7 @@ class CameraActivity : Activity() {
         if (recordingLimits?.tenBit == false) r.tenBitRecording = false
         rendererLens = lenses.getOrNull(lensIndex)?.key
         r.pacingLabel = rendererLens
+        r.jumpZoom(zoom)
         r.seedAutoGain(rendererLens?.let { prefs.getFloat(autoGainKey(it), Float.NaN) } ?: Float.NaN)
         cam.reader.setOnImageAvailableListener({ r.onFrameAvailable() }, cameraHandler)
         cam.onResult = { r.onFrameAvailable() } // a frame waiting for its capture result
@@ -3327,6 +3411,7 @@ class CameraActivity : Activity() {
      * turn = 0 | 90 | 180 | 270 (`--ei`: as if the phone were held that many degrees clockwise from landscape: the
      * screen turns; -1 = follow the sensor again), layerturn = the same for the controls' layer alone (as before 2026-12-19),
      * torch = true|false (`--ez`), haptics = true|false (`--ez`: the taps at REC, stop, pause and a photo),
+     * zoom = digital zoom on the lens in use (`--ef`; past the next lens's field of view that lens takes over),
      * lutsoften = true|false (`--ez`: hard looks softened), softenhint = reset | show (the offer to soften a look).
      */
     private fun handleCommands(intent: Intent?) {
@@ -3413,6 +3498,7 @@ class CameraActivity : Activity() {
         if (extras.containsKey("evodim")) renderer?.evoDimWeight = extras.getFloat("evodim")
         if (extras.getBoolean("evodump")) info.postDelayed({ renderer?.evoDump = true }, 3000)
         if (extras.containsKey("lutsoften")) setLutSoften(extras.getBoolean("lutsoften"))
+        if (extras.containsKey("zoom")) setZoom(extras.getFloat("zoom"))
         when (extras.getString("softenhint")) {
             "reset" -> prefs.edit().apply { prefs.all.keys.filter { it.startsWith("softenHint:") }.forEach { remove(it) } }.apply()
             "show" -> showSoftenHint()
@@ -3553,6 +3639,8 @@ class CameraActivity : Activity() {
         const val EDR_SHADOWS = 30
         /** Share of the view blown out (but held by the RAW) that makes Simple suggest eDR. */
         private const val EDR_HINT_CLIP = 0.04f
+        /** Digital zoom's limit on one lens. */
+        internal const val MAX_ZOOM = 6f
         /** Share of the view in a look's hard steps from which softening is offered. */
         private const val SOFTEN_HINT_SHARE = 0.03f
         /** ± range of the EV slider. */

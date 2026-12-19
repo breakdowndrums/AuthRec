@@ -44,6 +44,9 @@ internal interface CameraUi {
 
     /** The screen has turned (see [rotatesWithScreen]): lay the controls out for its new shape. */
     fun onScreenTurned() = Unit
+
+    /** The zoom moved (CameraActivity.zoom): show it. */
+    fun onZoom() = Unit
 }
 
 /** "− value +" control (classic exposure bar, priority limits). */

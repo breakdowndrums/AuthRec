@@ -558,6 +558,36 @@ class Renderer(
      * preview darkens the rest so the framing shows while what's coming in stays visible.
      */
     @Volatile var frameCrop: Float = 1f
+    /**
+     * Digital zoom, 1 = the whole frame: the middle 1/zoom of the developed image, shown, recorded
+     * and photographed alike (a crop scaled to the output: past the point where the crop has fewer
+     * pixels than the output it is an enlargement). [zoomTarget] is what the user asked for;
+     * [zoom] follows it over ~0.1 s so a pinch or a jump between steps never shows as a step.
+     */
+    @Volatile var zoomTarget: Float = 1f
+    @Volatile var zoom: Float = 1f
+        private set
+    /** Sets the zoom at once (a lens that takes over at a matching field of view mustn't ease into it). */
+    fun jumpZoom(z: Float) {
+        zoomTarget = z
+        zoom = z
+    }
+
+    private fun easeZoom(dt: Float) {
+        val to = zoomTarget.coerceIn(1f, 16f)
+        val z = zoom
+        if (z == to) return
+        val next = z * (to / z).pow(1f - kotlin.math.exp(-dt / 0.09f))
+        zoom = if (abs(next / to - 1f) < 0.002f) to else next
+    }
+
+    /** [crop] (x, y, width, height; null = all) narrowed to its middle 1/[zoom]. */
+    private fun zoomed(crop: FloatArray?): FloatArray? {
+        val z = zoom
+        if (z <= 1.0005f) return crop
+        val c = crop ?: FULL_FRAME
+        return floatArrayOf(c[0] + c[2] * (1f - 1f / z) / 2f, c[1] + c[3] * (1f - 1f / z) / 2f, c[2] / z, c[3] / z)
+    }
     /** Glass controls over the preview: drawn with a blurred copy of it behind them (see [GlassBackdrop]). */
     @Volatile var glassRects: List<GlassRect> = emptyList()
     /**
@@ -1285,6 +1315,7 @@ class Renderer(
         val dt = if (lastTimestamp != 0L) ((timestamp - lastTimestamp) / 1e9f).coerceIn(0.001f, 0.2f) else 1f / 30
         frameBreak = lastTimestamp == 0L || timestamp - lastTimestamp > 500_000_000L || timestamp < lastTimestamp
         lastTimestamp = timestamp
+        easeZoom(dt)
         updateCompLag(frameExposure, dt)
         updateEvo(meta, dt)
         updateSteady(frameExposure, meta?.timestamp == timestamp)
@@ -1426,7 +1457,7 @@ class Renderer(
         drawTexture(
             recFinish?.out ?: if (rec.bakeLut) target.view else target.log,
             rotationQuarterTurns = rec.quarterTurns,
-            crop = rec.crop,
+            crop = zoomed(rec.crop),
             mirror = rec.mirror,
         )
         if (Recorder.debugBars) drawTestBars(rec.outW, rec.outH)
@@ -1492,19 +1523,30 @@ class Renderer(
         var recoverable = 0
         val gain = currentGain()
         val shading = meta.shading?.takeIf { meta.shadingCols > 0 && meta.shadingRows > 0 && it.size >= meta.shadingCols * meta.shadingRows * 4 }
+        // Plain locals and no calls inside the loop: a debug build inlines nothing, and with the
+        // getters and coerceAtLeast in it the 2961 samples took 0.9 ms a frame.
+        val line = gridLine
+        val grid = gridX
+        val shade = gridShade
+        val shadingCols = meta.shadingCols
+        val shadingRows = meta.shadingRows
+        val width = w
         for (gy in 1..GRID_ROWS) {
             val y = ((h * gy / (GRID_ROWS + 1)) and 1.inv()) + ry
             pixels.position(y * strideShorts)
-            pixels.get(gridLine, 0, w)
+            pixels.get(line, 0, width)
+            val shadeRow = (gy * shadingRows / (GRID_ROWS + 1)) * shadingCols
             for (gx in 1..GRID_COLS) {
                 // Green on a red row: red's row, the other column parity.
-                val x = ((w * gx / (GRID_COLS + 1)) and 1.inv()) + (1 - rx)
-                val v = ((gridLine[x].toInt() and 0xFFFF) - black) / range
-                sum += Math.log(v.coerceAtLeast(0f) + 1e-4)
+                val x = ((width * gx / (GRID_COLS + 1)) and 1.inv()) + (1 - rx)
+                val v = ((line[x].toInt() and 0xFFFF) - black) / range
+                sum += Math.log((if (v < 0f) 0f else v) + 1e-4)
                 if (v > 0.9f) clipped++ else if (v * gain > 2f) recoverable++
-                gridX[n] = v
-                gridShade[n] = if (shading == null) 1f else
-                    shading[((gy * meta.shadingRows / (GRID_ROWS + 1)) * meta.shadingCols + gx * meta.shadingCols / (GRID_COLS + 1)) * 4 + 1].coerceAtLeast(1f)
+                grid[n] = v
+                shade[n] = if (shading == null) 1f else {
+                    val g = shading[(shadeRow + gx * shadingCols / (GRID_COLS + 1)) * 4 + 1]
+                    if (g < 1f) 1f else g
+                }
                 n++
             }
         }
@@ -1988,7 +2030,7 @@ class Renderer(
             val now = SystemClock.elapsedRealtimeNanos()
             val refresh = now - lastGlassNs >= if (recording == null) GLASS_REFRESH_IDLE_NS else GLASS_REFRESH_RECORDING_NS
             if (refresh) lastGlassNs = now
-            it.prepare(tex, texW, texH, rotation, mirror, letterbox, viewW, viewH, frameCrop, refresh = refresh)
+            it.prepare(tex, texW, texH, rotation, mirror, letterbox, viewW, viewH, frameCrop, refresh = refresh, zoom = zoom)
         }
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
@@ -1997,8 +2039,8 @@ class Renderer(
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
         GLES30.glViewport(letterbox[0], letterbox[1], vw, vh)
         val across = if (quarter) texH else texW
-        drawTexture(tex, rotation, peakingTexel = if (peaking) w.toFloat() / texW else 0f,
-            smooth = beatsWithNoise(across.toFloat() / vw), mirror = mirror)
+        drawTexture(tex, rotation, peakingTexel = if (peaking) w.toFloat() / texW else 0f, crop = zoomed(null),
+            smooth = beatsWithNoise(across.toFloat() / zoom / vw), mirror = mirror)
         drawFrameMask(letterbox[0], letterbox[1], vw, vh)
         glass?.drawShapes(rects, viewW, viewH, density)
         if (timingStart > 0) {
@@ -2754,9 +2796,14 @@ class Renderer(
     /** [tex] ([width]×[height]) read back at 8 bits (the JPEG's), upright and cropped to [cropHeight] like a recording's frame. */
     private fun readView(tex: Int, width: Int, height: Int, cropHeight: Float): Bitmap {
         val keep = cropHeight.coerceIn(0.1f, 1f)
-        val outH = ((height * keep).roundToInt() / 2 * 2).coerceAtMost(height)
-        val band = outH.toFloat() / height
+        val fullH = ((height * keep).roundToInt() / 2 * 2).coerceAtMost(height)
+        val band = fullH.toFloat() / height
         val top = (1f - band) / 2f
+        // Zoomed: the pixels the crop really has (a 12 MP frame at 2× is a 3 MP picture), not an enlargement.
+        val z = zoom.coerceAtLeast(1f)
+        val fullW = width
+        @Suppress("NAME_SHADOWING") val width = ((fullW / z).roundToInt() / 2 * 2).coerceIn(2, fullW)
+        val outH = ((fullH / z).roundToInt() / 2 * 2).coerceIn(2, fullH)
         val out = Gl.texture2D(GLES30.GL_RGBA8, width, outH, linear = true)
         val fbo = IntArray(1).also { GLES30.glGenFramebuffers(1, it, 0) }[0]
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
@@ -2766,7 +2813,7 @@ class Renderer(
         GLES30.glViewport(0, 0, width, outH)
         // The band upside down (negative height): glReadPixels returns the bottom row first, so the
         // bitmap comes out upright without a flipped copy of 50 MB.
-        drawTexture(tex, rotationQuarterTurns = if (rotation == 2) 2 else 0, crop = floatArrayOf(0f, top + band, 1f, -band), mirror = mirror)
+        drawTexture(tex, rotationQuarterTurns = if (rotation == 2) 2 else 0, crop = zoomed(floatArrayOf(0f, top + band, 1f, -band)), mirror = mirror)
         val pixels = ByteBuffer.allocateDirect(width * outH * 4).order(ByteOrder.nativeOrder())
         GLES30.glReadPixels(0, 0, width, outH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixels)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)

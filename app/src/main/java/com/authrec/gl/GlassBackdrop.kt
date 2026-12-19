@@ -48,6 +48,8 @@ internal class GlassBackdrop {
     private var mirror = false
     private val letterbox = IntArray(4)
     private var frameKeep = 1f
+    /** The renderer's digital zoom: the glass shows the same middle 1/zoom of the image as the screen. */
+    private var zoom = 1f
 
     /**
      * Step 1, before anything is drawn to the window: [image] as the screen shows it ([rotation]
@@ -57,13 +59,14 @@ internal class GlassBackdrop {
      * [refresh] = false keeps the last blurred copy (while recording, every GPU millisecond counts).
      */
     fun prepare(image: Int, imageW: Int, imageH: Int, rotation: Int, mirror: Boolean, letterbox: IntArray, viewW: Int, viewH: Int,
-                frameKeep: Float, refresh: Boolean) {
+                frameKeep: Float, refresh: Boolean, zoom: Float = 1f) {
         if (timing) { GLES30.glFinish(); t0 = SystemClock.elapsedRealtimeNanos() }
         this.image = image
         this.rotation = rotation
         this.mirror = mirror
         letterbox.copyInto(this.letterbox)
         this.frameKeep = frameKeep
+        this.zoom = zoom.coerceAtLeast(1f)
         val w = (viewW / SCALE).coerceAtLeast(1)
         val h = (viewH / SCALE).coerceAtLeast(1)
         val fresh = w != bw || h != bh
@@ -97,6 +100,7 @@ internal class GlassBackdrop {
         GLES30.glUniform1i(Gl.uniform(downProgram, "uImage"), 0)
         GLES30.glUniform1i(Gl.uniform(downProgram, "uRotation"), rotation)
         GLES30.glUniform1i(Gl.uniform(downProgram, "uMirror"), if (mirror) 1 else 0)
+        GLES30.glUniform4f(Gl.uniform(downProgram, "uCrop"), (1f - 1f / zoom) / 2f, (1f - 1f / zoom) / 2f, 1f / zoom, 1f / zoom)
         // Each output pixel covers roughly imageW / (letterbox width / SCALE) source texels.
         val spread = (imageW.toFloat() / (letterbox[2].coerceAtLeast(1) / SCALE) / 4f).coerceAtLeast(0.5f)
         GLES30.glUniform2f(Gl.uniform(downProgram, "uTexel"), spread / imageW, spread / imageH)
@@ -128,6 +132,7 @@ internal class GlassBackdrop {
         GLES30.glUniform1i(Gl.uniform(glassProgram, "uRotation"), rotation)
         GLES30.glUniform1i(Gl.uniform(glassProgram, "uMirror"), if (mirror) 1 else 0)
         GLES30.glUniform1f(Gl.uniform(glassProgram, "uFrameKeep"), frameKeep)
+        GLES30.glUniform1f(Gl.uniform(glassProgram, "uZoom"), zoom)
         GLES30.glUniform1i(Gl.uniform(glassProgram, "uBandAcross"), if (rotation % 2 == 0) 1 else 0)
         GLES30.glUniform1f(Gl.uniform(glassProgram, "uDp"), density)
         GLES30.glEnable(GLES30.GL_BLEND)
@@ -252,6 +257,7 @@ internal class GlassBackdrop {
             uniform float uAlpha;
             uniform float uFrost;        // 0 = clear (buttons), 1 = frosted (panels holding text)
             uniform vec4 uLetterbox;     // the image on screen: x, y, w, h in GL pixels
+            uniform float uZoom;         // the screen shows the image's middle 1/uZoom
             uniform int uRotation;       // as the screen draws it
             uniform bool uMirror;
             uniform float uFrameKeep;    // share of the image the recorded frame keeps; the rest is dimmed
@@ -268,6 +274,7 @@ internal class GlassBackdrop {
                 float dim = abs((uBandAcross ? uv.y : uv.x) - 0.5) > 0.5 * uFrameKeep ? 0.38 : 1.0;
                 if (uMirror) uv.x = 1.0 - uv.x;
                 for (int i = 0; i < uRotation; i++) uv = vec2(uv.y, 1.0 - uv.x);
+                uv = 0.5 + (uv - 0.5) / max(uZoom, 1.0);
                 return texture(uImage, uv).rgb * dim;
             }
 

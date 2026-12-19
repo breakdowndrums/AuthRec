@@ -1013,6 +1013,62 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     /** "3x (backup AF)" → "3×"; a lens told apart by its megapixels ("1x 2MP") → "2MP". */
     private fun lensChipText(label: String) = label.split(" ").let { parts -> parts.firstOrNull { it.endsWith("MP") } ?: parts[0] }.replace("x", "×")
 
+    /** A tap on a lens: that lens; on the one in use while zoomed: back to its whole frame. */
+    private fun lensChipTapped(i: Int) {
+        if (i != a.lensIndex) { if (!a.recording) a.switchLens(i) } else if (a.zoom > 1.005f) a.setZoom(1f)
+    }
+
+    /**
+     * A drag that starts on a lens chip zooms: along the chips (up in landscape, towards the end
+     * of the row upright), a doubling every 90 dp. A touch that stays put is still the chip's tap
+     * or long press.
+     */
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    private fun zoomDrag(chip: View) {
+        var startX = 0f
+        var startY = 0f
+        var last = 0f
+        var dragging = false
+        val slop = android.view.ViewConfiguration.get(a).scaledTouchSlop
+        chip.setOnTouchListener { v, e ->
+            // The finger's travel along the chips, in screen pixels (raw: the chip itself may be turned).
+            fun along() = if (upright) e.rawX - startX else startY - e.rawY
+            when (e.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    startX = e.rawX
+                    startY = e.rawY
+                    last = 0f
+                    dragging = false
+                    v.animate().scaleX(0.94f).scaleY(0.94f).setDuration(70).start()
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    val d = along()
+                    if (!dragging && kotlin.math.abs(d) > slop) {
+                        dragging = true
+                        last = d
+                        v.cancelLongPress()
+                        v.isPressed = false
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    if (dragging) {
+                        a.zoomBy(Math.pow(2.0, ((d - last) / a.dp(90)).toDouble()).toFloat())
+                        last = d
+                    }
+                }
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> v.animate().scaleX(1f).scaleY(1f).setDuration(140).start()
+            }
+            // A drag keeps the touch from becoming the chip's click.
+            dragging
+        }
+    }
+
+    override fun onZoom() {
+        lensChips.forEach { (i, chip) ->
+            val text = if (i == a.lensIndex && a.zoom > 1.005f) a.zoomLabel() else lensChipText(a.lenses.getOrNull(i)?.label ?: return@forEach)
+            if (chip.text != text) chip.text = text
+        }
+    }
+
     private fun rebuildLenses() {
         val order = a.lensOrder().filter { !a.lenses[it].front }
         val keys = order.map { a.lenses[it].key }
@@ -1025,8 +1081,9 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         lensColumn.orientation = if (upright) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
         if (upright) {
             order.forEachIndexed { k, i ->
-                val chip = roundChip(lensChipText(a.lenses[i].label)) { if (i != a.lensIndex) a.switchLens(i) }
+                val chip = roundChip(lensChipText(a.lenses[i].label)) { lensChipTapped(i) }
                 chip.setOnLongClickListener { a.showLensMenu(it); true }
+                zoomDrag(chip)
                 lensChips[i] = chip
                 lensColumn.addView(chip, LinearLayout.LayoutParams(a.dp(44), a.dp(44)).apply { if (k > 0) marginStart = a.dp(10) })
             }
@@ -1045,8 +1102,9 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         order.chunked(cols).forEach { rowLenses ->
             val row = LinearLayout(a).apply { orientation = LinearLayout.HORIZONTAL }
             rowLenses.forEachIndexed { k, i ->
-                val chip = roundChip(lensChipText(a.lenses[i].label)) { if (i != a.lensIndex) a.switchLens(i) }
+                val chip = roundChip(lensChipText(a.lenses[i].label)) { lensChipTapped(i) }
                 chip.setOnLongClickListener { a.showLensMenu(it); true }
+                zoomDrag(chip)
                 lensChips[i] = chip
                 row.addView(chip, LinearLayout.LayoutParams(size, size).apply { if (k > 0) marginStart = gap })
             }
@@ -1111,9 +1169,11 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         rebuildLenses()
         val current = a.lenses.getOrNull(a.lensIndex)
         if (current != null && !current.front) lastBack = current.key
-        lensChips.values.forEach { it.isEnabled = !busy && !a.scanning }
+        // While recording the chips stay live for the zoom drag (a tap on another lens waits for the clip's end).
+        lensChips.values.forEach { it.isEnabled = (!busy || recording) && !a.scanning }
         // The accent pill rides from the old lens to the new one (none on the front camera).
         lensColumn.select(lensChips[a.lensIndex])
+        onZoom()
         flipButton.visibility = if (a.lenses.any { it.front } && !recording) View.VISIBLE else View.GONE
         kit.setOn(flipButton, current?.front == true)
         pauseButton.visibility = if (recording) View.VISIBLE else View.GONE

@@ -172,7 +172,6 @@ class Evo {
     private val avg = Measure()
     private var started = false
     private var wished = false
-    private var sinceSearch = 0
     private var viewTarget = 0f
     private var viewHeld = 0f
     private var viewSpeed = 0f
@@ -210,20 +209,14 @@ class Evo {
             started = true
             // The wish stays where it is until another shift is clearly better: a sky at the edge of
             // what can be held flipped between −2 and −0.3 as the light drifted (X14, 2026-11-12).
-            // The search over shifts every third frame (10 a second): its answer is calmed over
-            // most of a second below, and every frame it cost the GL thread ~5 ms on a warm X14's
-            // debug build (a quarter of a 4K frame's time there).
-            if (!wished || ++sinceSearch >= SEARCH_EVERY) {
-                sinceSearch = 0
-                val best = bestView(gain, tone, allowPush)
-                if (!wished || viewCost(gain, tone, viewWanted) - viewCost(gain, tone, best) > STICK) viewWanted = best
-                wished = true
-                sensorWanted = (sensorActualEv + bestSensor(noiseFloor, sensorActualEv, max(viewWanted, 0f), sensorLo, sensorHi,
-                    log2(gain / recordedWhite) + viewWanted))
-                    .coerceIn(max(-MAX_DOWN, sensorLo), min(MAX_UP, sensorHi))
-                blownNow = blown(gain, tone, viewEv)
-                blownWithout = blown(gain, tone, 0f)
-            }
+            val best = bestView(gain, tone, allowPush)
+            if (!wished || viewCost(gain, tone, viewWanted) - viewCost(gain, tone, best) > STICK) viewWanted = best
+            wished = true
+            sensorWanted = (sensorActualEv + bestSensor(noiseFloor, sensorActualEv, max(viewWanted, 0f), sensorLo, sensorHi,
+                log2(gain / recordedWhite) + viewWanted))
+                .coerceIn(max(-MAX_DOWN, sensorLo), min(MAX_UP, sensorHi))
+            blownNow = blown(gain, tone, viewEv)
+            blownWithout = blown(gain, tone, 0f)
         } else {
             started = false
             wished = false
@@ -401,8 +394,6 @@ class Evo {
 
     companion object {
         const val BINS = 64
-        /** Frames between searches for the best shift (see [update]). */
-        private const val SEARCH_EVERY = 3
         /** Bins are quarter stops from 14 stops under the clip point to 2 over (shading gain lifts corners past it). */
         private const val LOW = -14f
         private const val BIN = 0.25f
@@ -474,7 +465,27 @@ class Evo {
         private const val DEFAULT_NOISE = 1f / 2048f
 
         private fun log2(v: Float) = (ln(v.toDouble()) / ln(2.0)).toFloat()
-        private fun bin(v: Float): Int = if (v <= 0f) 0 else floor((log2(v) - LOW) / BIN).toInt().coerceIn(0, BINS - 1)
+        /**
+         * The quarter-stop bin of [v] ([LOW] + i · [BIN] ≤ log2 v), read off the float's exponent
+         * and mantissa: through a logarithm, the 6000 calls a frame of [Measure.fill] took 1.6 ms
+         * on the X14's debug build. (Against the logarithm: 23 of 20 million values land one bin
+         * apart, all within a rounding error of a bin's edge.)
+         */
+        private fun bin(v: Float): Int {
+            if (!(v > 0f)) return 0
+            val bits = v.toRawBits()
+            val e = ((bits ushr 23) and 0xFF) - 127
+            if (e < LOW_EXP) return 0
+            val m = Float.fromBits((bits and 0x007FFFFF) or 0x3F800000)
+            val quarter = if (m >= ROOT2) (if (m >= QUARTER3) 3 else 2) else (if (m >= QUARTER1) 1 else 0)
+            val i = (e - LOW_EXP) * 4 + quarter
+            return if (i > BINS - 1) BINS - 1 else i
+        }
+        // 2^¼, 2^½, 2^¾: the bins' edges inside one stop (BIN is a quarter stop, LOW a whole number).
+        private const val QUARTER1 = 1.1892071f
+        private const val ROOT2 = 1.4142135f
+        private const val QUARTER3 = 1.6817929f
+        private const val LOW_EXP = -14
         private fun level(i: Int) = LOW + (i + 0.5f) * BIN
         /** 0 at [a] and below, 1 at [b] and above, smooth between. */
         private fun ramp(x: Float, a: Float, b: Float): Float {
