@@ -126,6 +126,12 @@ class CameraActivity : Activity() {
     /** Photo mode also saves the burst's first RAW frame as a DNG (Settings → Photo). */
     internal var photoRaw = false
         private set
+    /** A photo's colour NR (Settings → Photo): 0 off, 1 low, 2 normal, 3 high (Renderer.photoNrStrength). */
+    internal var photoNr = 2
+        private set
+    /** The taps at REC, stop, pause and a photo (Settings → Haptics). */
+    internal var haptics = true
+        private set
     /** A photo's burst is being taken: the shutter, lenses and modes wait for it (saving doesn't hold them). */
     internal var photoBusy = false
         private set
@@ -301,9 +307,11 @@ class CameraActivity : Activity() {
      * falling off, in 1–4 ms steps of amplitude (the X14's motor has amplitude control but no
      * primitives or envelopes for apps). [shutter]: a photo, two quick taps 22 ms apart, the
      * second softer (a shutter's two stages, "extremely quick"). The click primitive where a
-     * motor has it, else a predefined click. As touch feedback: it follows the haptics setting.
+     * motor has it, else a predefined click. As touch feedback: it follows the haptics setting,
+     * and the app's own ([haptics]: on a hard surface the taps are loud, owner 2026-12-19).
      */
     private fun tap(shutter: Boolean = false) {
+        if (!haptics) return
         val vibrator = getSystemService(android.os.VibratorManager::class.java)?.defaultVibrator ?: return
         if (!vibrator.hasVibrator()) return
         val primitive = android.os.VibrationEffect.Composition.PRIMITIVE_CLICK
@@ -414,6 +422,8 @@ class CameraActivity : Activity() {
         simple = prefs.getBoolean("simple", true)
         photo = !simple && prefs.getBoolean("photo", false)
         photoRaw = prefs.getBoolean("photoRaw", false)
+        haptics = prefs.getBoolean("haptics", true)
+        photoNr = prefs.getInt("photoNr", 2).coerceIn(0, 3)
         photoTexture = prefs.getInt("photoTexture", 0)
         photoClarity = prefs.getInt("photoClarity", 0)
         photoDehaze = prefs.getInt("photoDehaze", 0)
@@ -463,6 +473,8 @@ class CameraActivity : Activity() {
             .putBoolean("simple", simple)
             .putBoolean("photo", photo)
             .putBoolean("photoRaw", photoRaw)
+            .putBoolean("haptics", haptics)
+            .putInt("photoNr", photoNr)
             .putInt("photoTexture", photoTexture)
             .putInt("photoClarity", photoClarity)
             .putInt("photoDehaze", photoDehaze)
@@ -939,6 +951,7 @@ class CameraActivity : Activity() {
         renderer?.photoTexture = photoTexture / 100f
         renderer?.photoClarity = photoClarity / 100f
         renderer?.photoDehaze = photoDehaze / 100f
+        renderer?.photoNrStrength = PHOTO_NR_STRENGTHS[photoNr]
     }
 
     /** The current lens has a flash unit the torch can use (the front cameras don't). */
@@ -958,6 +971,17 @@ class CameraActivity : Activity() {
 
     internal fun setPhotoRaw(on: Boolean) {
         photoRaw = on
+        settingsChanged()
+    }
+
+    internal fun setPhotoNr(level: Int) {
+        photoNr = level.coerceIn(0, 3)
+        applyPhotoFinish()
+        settingsChanged()
+    }
+
+    internal fun setHaptics(on: Boolean) {
+        haptics = on
         settingsChanged()
     }
 
@@ -1131,7 +1155,7 @@ class CameraActivity : Activity() {
             visibility = View.VISIBLE
             animate().alpha(if (lock) 1f else 0.45f).setStartDelay(1200).setDuration(400).start()
         }
-        if (lock) performHapticFeedbackCompat()
+        if (lock && haptics) performHapticFeedbackCompat()
         updateUi()
     }
 
@@ -3206,11 +3230,14 @@ class CameraActivity : Activity() {
      * photomerge = false (`--ez`: no burst merge, to compare), photoalign = false (`--ez`: merged
      * without aligning), photoshake = quads (`--ei`: each burst frame read that far off, 0 = off),
      * photoedge = false (`--ez`: merge burst frames past their own edge too, the smeared bands of before 2026-12-19),
+     * photodemosaic = false (`--ez`: photos demosaiced as video is, the dotted edges under LED light of before 2026-12-19),
+     * photonr = 0..3 (`--ei`: a photo's colour NR: off, low, normal, high), photonrold = true (`--ez`: the video NR run
+     * four times on the view, as before 2026-12-19),
      * texture / clarity / dehaze = −100..100 (`--ei`: Photo mode's dials), cmd = snap (a still while recording),
      * presetsave / preset / presetdelete = name (save the current settings as a profile, apply one, delete one),
      * presetshare = name (write it as a file and open the share sheet), presetimport = uri (import that file),
      * turn = 0 | 90 | 180 | 270 (`--ei`: lay the controls out for that pose until the phone's next real turn),
-     * torch = true|false (`--ez`).
+     * torch = true|false (`--ez`), haptics = true|false (`--ez`: the taps at REC, stop, pause and a photo).
      */
     private fun handleCommands(intent: Intent?) {
         // Launchers add their own extras (Xiaomi's sends e.g. "profile"); only adb-style intents
@@ -3335,6 +3362,10 @@ class CameraActivity : Activity() {
         if (extras.containsKey("photoalign")) Renderer.debugPhotoAlign = extras.getBoolean("photoalign")
         if (extras.containsKey("photoshake")) Renderer.debugPhotoShake = extras.getInt("photoshake")
         if (extras.containsKey("photoedge")) Renderer.debugPhotoEdge = extras.getBoolean("photoedge")
+        if (extras.containsKey("haptics")) setHaptics(extras.getBoolean("haptics"))
+        if (extras.containsKey("photonr")) setPhotoNr(extras.getInt("photonr"))
+        if (extras.containsKey("photonrold")) Renderer.debugPhotoNrOld = extras.getBoolean("photonrold")
+        if (extras.containsKey("photodemosaic")) Renderer.debugPhotoDemosaic = extras.getBoolean("photodemosaic")
         if (extras.containsKey("texture") || extras.containsKey("clarity") || extras.containsKey("dehaze")) {
             setPhotoFinish(extras.getInt("texture", photoTexture), extras.getInt("clarity", photoClarity), extras.getInt("dehaze", photoDehaze))
         }
@@ -3393,6 +3424,8 @@ class CameraActivity : Activity() {
     }
 
     companion object {
+        /** Renderer.photoNrStrength for [photoNr]'s off, low, normal, high. */
+        private val PHOTO_NR_STRENGTHS = floatArrayOf(0f, 0.5f, 1f, 2f)
         private const val TAG = "AuthRec"
         private const val REQ_PERMISSIONS = 1
         private const val REQ_PICK_LUT = 2

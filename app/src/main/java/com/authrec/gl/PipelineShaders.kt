@@ -780,6 +780,120 @@ internal object PipelineShaders {
         }
     """.trimIndent()
 
+    /** Texture unit of [photoGreen]'s image in a photo's develop pass (0–3 are taken). */
+    const val PHOTO_GREEN_UNIT = 4
+
+    /**
+     * A photo's demosaic, step 1: green at every pixel. Malvar-He-Cutler ([mhc], what video
+     * uses: one pass, 13 reads) corrects each colour by the other colours' curvature, in every
+     * direction at once, which takes for granted that the colours rise and fall together. Under
+     * one-colour light they don't (LED strings, neon, a blue-lit tree): green at the red and
+     * blue sites came out wrong by the strong colour's curvature, a 2-px dot pattern along every
+     * edge (owner, 2026-12-19: "pixelated … like a videogame at a lower resolution with no AA").
+     * Here green comes from the direction the image changes less in (up/down or left/right, a
+     * soft choice from the steps in the 5×5 around the pixel), corrected by the *ratio* of the
+     * pixel's own colour to its mean along that line (as RCD does: a ratio follows a colour of
+     * any saturation, a difference doesn't), and never outside the four greens next to it.
+     * Against known answers (the stock camera's photos of the LED-lit tree and daylight frames,
+     * halved, mosaiced, demosaiced; numpy, same maths): PSNR +2.5 to +6.3 dB over [mhc], the
+     * 2-px pattern's energy −35 to −64 %. A photo has the time for the extra pass.
+     */
+    val photoGreen = """
+        #version 310 es
+        precision highp float;
+        precision highp int;
+        layout(local_size_x = 16, local_size_y = 16) in;
+        layout(binding = 0) uniform highp sampler2D uLinear;
+        layout(r32f, binding = 0) writeonly uniform highp image2D uGreen;
+        uniform ivec2 uRedOffset;
+
+        const float FLOOR = 1e-4;   // where differences and ratios stop meaning anything (prep values, 0..1)
+
+        float px(ivec2 p) {
+            p = clamp(p, ivec2(0), textureSize(uLinear, 0) - 1);
+            return texelFetch(uLinear, p, 0).r;
+        }
+
+        void main() {
+            ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+            ivec2 size = textureSize(uLinear, 0);
+            if (p.x >= size.x || p.y >= size.y) return;
+            float C = px(p);
+            ivec2 site = (p + uRedOffset) & 1;
+            if (site.x != site.y) {
+                imageStore(uGreen, p, vec4(C));
+                return;
+            }
+            float N = px(p + ivec2(0, -1)), S = px(p + ivec2(0, 1));
+            float W = px(p + ivec2(-1, 0)), E = px(p + ivec2(1, 0));
+            float NN = px(p + ivec2(0, -2)), SS = px(p + ivec2(0, 2));
+            float WW = px(p + ivec2(-2, 0)), EE = px(p + ivec2(2, 0));
+            float NW = px(p + ivec2(-1, -1)), NE = px(p + ivec2(1, -1));
+            float SW = px(p + ivec2(-1, 1)), SE = px(p + ivec2(1, 1));
+            // How much the image changes up/down and left/right: this pixel's line and the lines
+            // beside it (their steps, and how far each neighbour is from its own line's mean).
+            float dv = abs(N - S) + abs(2.0 * C - NN - SS) + 0.5 * (abs(NW - SW) + abs(NE - SE))
+                + 0.5 * (abs(W - 0.5 * (px(p + ivec2(-1, -2)) + px(p + ivec2(-1, 2)))) + abs(E - 0.5 * (px(p + ivec2(1, -2)) + px(p + ivec2(1, 2)))));
+            float dh = abs(W - E) + abs(2.0 * C - WW - EE) + 0.5 * (abs(NW - NE) + abs(SW - SE))
+                + 0.5 * (abs(N - 0.5 * (px(p + ivec2(-2, -1)) + px(p + ivec2(2, -1)))) + abs(S - 0.5 * (px(p + ivec2(-2, 1)) + px(p + ivec2(2, 1)))));
+            float wv = (dh + FLOOR) / (dv + dh + 2.0 * FLOOR);
+            float c = max(C, 0.0);
+            float gv = 0.5 * (N + S) * (2.0 * c + FLOOR) / (c + 0.5 * max(NN + SS, 0.0) + FLOOR);
+            float gh = 0.5 * (W + E) * (2.0 * c + FLOOR) / (c + 0.5 * max(WW + EE, 0.0) + FLOOR);
+            float g = clamp(mix(gh, gv, wv), min(min(N, S), min(W, E)), max(max(N, S), max(W, E)));
+            imageStore(uGreen, p, vec4(g));
+        }
+    """.trimIndent()
+
+    /**
+     * A photo's demosaic, step 2 (in the develop pass): red and blue as their difference from
+     * [photoGreen]'s green, which is smooth where the colours aren't: at a green site the mean of
+     * the two beside it, at a red or blue site the other colour's from the diagonal it changes
+     * less along.
+     */
+    private val photoMain = """
+        layout(binding = $PHOTO_GREEN_UNIT) uniform highp sampler2D uGreen;
+
+        float green(ivec2 p) {
+            p = clamp(p, ivec2(0), textureSize(uGreen, 0) - 1);
+            return texelFetch(uGreen, p, 0).r;
+        }
+
+        /** The mosaic's colour at [p] minus green there: red's or blue's difference at their sites. */
+        float diff(ivec2 p) { return px(p) - green(p); }
+
+        void main() {
+            ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+            ivec2 size = textureSize(uLinear, 0);
+            bool valid = p.x < size.x && p.y < size.y;
+            float C = px(p);
+            float G = green(p);
+            float N = px(p + ivec2(0, -1)), S = px(p + ivec2(0, 1));
+            float W = px(p + ivec2(-1, 0)), E = px(p + ivec2(1, 0));
+            float NW = px(p + ivec2(-1, -1)), NE = px(p + ivec2(1, -1));
+            float SW = px(p + ivec2(-1, 1)), SE = px(p + ivec2(1, 1));
+            ivec2 site = (p + uRedOffset) & 1;
+            vec3 cam;
+            if (site.x != site.y) {
+                float across = G + 0.5 * ((W - green(p + ivec2(-1, 0))) + (E - green(p + ivec2(1, 0))));
+                float along = G + 0.5 * ((N - green(p + ivec2(0, -1))) + (S - green(p + ivec2(0, 1))));
+                // Green on a red row has red beside it and blue above and below.
+                cam = site == ivec2(1, 0) ? vec3(across, G, along) : vec3(along, G, across);
+            } else {
+                float gNW = green(p + ivec2(-1, -1)), gNE = green(p + ivec2(1, -1));
+                float gSW = green(p + ivec2(-1, 1)), gSE = green(p + ivec2(1, 1));
+                float d1 = abs((NW - gNW) - (SE - gSE)) + abs(2.0 * G - gNW - gSE);
+                float d2 = abs((NE - gNE) - (SW - gSW)) + abs(2.0 * G - gNE - gSW);
+                float w1 = (d2 + 1e-4) / (d1 + d2 + 2e-4);
+                float opp = G + mix(0.5 * ((NE - gNE) + (SW - gSW)), 0.5 * ((NW - gNW) + (SE - gSE)), w1);
+                cam = site == ivec2(0, 0) ? vec3(C, G, opp) : vec3(opp, G, C);
+            }
+            // The same 3×3 binomial brightness as mhcAt's, for colour NR.
+            float smoothed = (4.0 * C + 2.0 * (N + S + W + E) + NW + NE + SW + SE) / 16.0;
+            developA(p, cam, smoothed, (vec2(p) + 0.5) / vec2(size), valid);$STEPS
+        }
+    """.trimIndent()
+
     /**
      * Output smaller than the RAW (recording where the encoder takes less, e.g. the Xiaomi 12's
      * 2880×2160 from 4096×3072), so colour, log, the view, colour NR and the writes run on the
@@ -892,10 +1006,153 @@ internal object PipelineShaders {
         }
     """.trimIndent()
 
+    /** Brightness bins of the photo colour NR's noise tables, and magnitude bins (quarter stops) of its histograms. */
+    const val NR_BINS = 8
+    const val NR_MAGS = 64
+
+    /**
+     * A photo's colour noise reduction, on the log image before the look (so a steep LUT has no
+     * colour noise to tear into patches; owner, 2026-12-19: the video NR run four times over one
+     * frame reaches ~3 px and left 4–16 px blotches that a teal/orange LUT stretched). A
+     * Laplacian pyramid of the image's colour (channels minus their Rec.709 mean; brightness,
+     * grain and all, is never touched): at each level the colour detail (this level minus the
+     * coarser one's result) is dropped where it's within that level's noise and kept from twice
+     * it; where brightness has detail of its own at that scale the bar is 40 % of that (a thin
+     * coloured line faded without it; with no bar at all there, noise speckled strong edges). Each level's noise is measured, not modelled: the lower quartile
+     * of the detail's size per brightness bin ([photoNrStats]; log noise falls with brightness,
+     * and the merge, the demosaic and the lens all change it).
+     * numpy on a RAW of a dim LED-lit room, one frame, ISO 3200: colour noise in the 0–2 px band
+     * 41 → 3 codes of 1023, 2–8 px 19 → 2, where nothing but noise was.
+     */
+    private val photoNrCommon = """
+        #version 310 es
+        precision highp float;
+        precision highp int;
+        layout(local_size_x = 16, local_size_y = 16) in;
+        // (Unit 1 is the look's LUT in the last level's pass.)
+        layout(binding = 0) uniform highp sampler2D uLevel;      // this level of the log image's pyramid
+        layout(binding = 2) uniform highp sampler2D uCoarse;     // the next coarser level
+        layout(binding = 3) uniform highp sampler2D uCoarseOut;  // that level, colour NR done
+
+        const vec3 W709 = vec3(0.2126, 0.7152, 0.0722);
+
+        vec3 colourOf(vec3 c) { return c - vec3(dot(c, W709)); }
+
+        /** This level's colour detail at [p] ([c]: its pixel; [uv]: its place in the level). */
+        vec3 colourDetail(vec3 c, vec2 uv) { return colourOf(c) - colourOf(texture(uCoarseOut, uv).rgb); }
+
+        /** How much brightness detail the level has around [p]: the mean over 3×3 of its distance from the coarser level. */
+        float brightnessDetail(ivec2 p, ivec2 size) {
+            float s = 0.0;
+            for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+                ivec2 q = clamp(p + ivec2(x, y), ivec2(0), size - 1);
+                s += abs(dot(texelFetch(uLevel, q, 0).rgb - texture(uCoarse, (vec2(q) + 0.5) / vec2(size)).rgb, W709));
+            }
+            return s / 9.0;
+        }
+    """.trimIndent() + "\n"
+
+    /** [photoNrCommon]'s pyramid, one level per pass: [1 3 3 1] each way, half the size (four bilinear taps). */
+    val photoNrDown = """
+        #version 310 es
+        precision highp float;
+        precision highp int;
+        layout(local_size_x = 16, local_size_y = 16) in;
+        layout(binding = 0) uniform highp sampler2D uIn;
+        layout(rgba16f, binding = 0) writeonly uniform highp image2D uOut;
+        void main() {
+            ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+            if (o.x >= imageSize(uOut).x || o.y >= imageSize(uOut).y) return;
+            vec2 texel = 1.0 / vec2(textureSize(uIn, 0));
+            vec3 a = vec3(0.0);
+            for (int i = 0; i < 4; i++) {
+                vec2 uv = (vec2(o * 2) + vec2((i & 1) == 0 ? 0.25 : 1.75, (i >> 1) == 0 ? 0.25 : 1.75)) * texel;
+                a += 0.25 * texture(uIn, uv).rgb;
+            }
+            imageStore(uOut, o, vec4(a, 1.0));
+        }
+    """.trimIndent()
+
+    /**
+     * Histograms of a level's colour detail (the larger of red's and blue's) and brightness
+     * detail, per brightness bin, quarter-stop bins (bin 64 would be 1), every [uStep]th pixel
+     * each way: hist[(kind * NR_BINS + brightness bin) * NR_MAGS + size bin], kind 0 colour, 1 brightness.
+     */
+    val photoNrStats = photoNrCommon + """
+        layout(std430, binding = 1) buffer Hist { uint hist[]; };
+        uniform int uStep;
+
+        shared uint sHist[${2 * NR_BINS * NR_MAGS}];
+
+        int magBin(float m) { return clamp(int(floor(log2(max(m, 1e-7)) * 4.0)) + $NR_MAGS, 0, ${NR_MAGS - 1}); }
+
+        void main() {
+            uint li = gl_LocalInvocationIndex;
+            for (uint k = li; k < ${2 * NR_BINS * NR_MAGS}u; k += 256u) sHist[k] = 0u;
+            memoryBarrierShared();
+            barrier();
+            ivec2 size = textureSize(uLevel, 0);
+            ivec2 p = ivec2(gl_GlobalInvocationID.xy) * uStep;
+            if (p.x < size.x && p.y < size.y) {
+                vec3 c = texelFetch(uLevel, p, 0).rgb;
+                vec3 d = colourDetail(c, (vec2(p) + 0.5) / vec2(size));
+                int bin = clamp(int(dot(c, W709) * $NR_BINS.0), 0, ${NR_BINS - 1});
+                atomicAdd(sHist[bin * $NR_MAGS + magBin(max(abs(d.r), abs(d.b)))], 1u);
+                atomicAdd(sHist[($NR_BINS + bin) * $NR_MAGS + magBin(brightnessDetail(p, size))], 1u);
+            }
+            memoryBarrierShared();
+            barrier();
+            for (uint k = li; k < ${2 * NR_BINS * NR_MAGS}u; k += 256u) if (sHist[k] > 0u) atomicAdd(hist[k], sHist[k]);
+        }
+    """.trimIndent()
+
+    /**
+     * One level of [photoNrCommon]'s colour NR: the coarser level's result plus what's kept of
+     * this level's colour detail. [view]: the last level, the photo itself, written as its view
+     * (the look on top) instead of the log.
+     */
+    private fun photoNrUp(view: Boolean) = photoNrCommon + """
+        layout(rgba16f, binding = 0) writeonly uniform highp image2D uOut;
+        uniform float uColourT[$NR_BINS];      // colour detail below this is noise, per brightness bin
+        uniform float uBrightnessT[$NR_BINS];  // brightness detail from this up is detail (twice it: for sure)
+        uniform int uCurve;
+    """.trimIndent() + "\n" + (if (view) viewCommon else "") + """
+        /** [t] at brightness [y], between the bins' centres. */
+        float at(float t[$NR_BINS], float y) {
+            float x = clamp(y * $NR_BINS.0 - 0.5, 0.0, ${NR_BINS - 1}.0);
+            int i = min(int(x), ${NR_BINS - 2});
+            return mix(t[i], t[i + 1], x - float(i));
+        }
+
+        void main() {
+            ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+            ivec2 size = imageSize(uOut);
+            if (p.x >= size.x || p.y >= size.y) return;
+            vec2 uv = (vec2(p) + 0.5) / vec2(size);
+            vec3 c = texelFetch(uLevel, p, 0).rgb;
+            float y = dot(c, W709);
+            vec3 coarse = colourOf(texture(uCoarseOut, uv).rgb);
+            vec3 d = colourOf(c) - coarse;
+            // Where brightness has detail the bar for colour detail drops to 40 %: enough for a thin
+            // coloured line, not for noise (kept outright there, it speckled strong edges).
+            float tb = max(at(uBrightnessT, y), 1e-7);
+            float detail = clamp((brightnessDetail(p, size) - tb) / tb, 0.0, 1.0);
+            float t = max(at(uColourT, y), 1e-7) * (1.0 - 0.6 * detail);
+            float keep = clamp((max(abs(d.r), abs(d.b)) - t) / t, 0.0, 1.0);
+            vec3 clean = vec3(y) + coarse + d * keep;
+            imageStore(uOut, p, vec4(${if (view) "viewOf(clean)" else "clean"}, 1.0));
+        }
+    """.trimIndent()
+
+    val photoNrLevel get() = photoNrUp(false)
+    val photoNrFinal get() = photoNrUp(true)
+
     private fun variant(fast: Boolean, main: String) =
         developBase + (if (fast) fastNr else qualityNr) + main.replace(STEPS, if (fast) "" else DEVELOP_STEPS)
 
     val develop = variant(false, demosaicMain)
+    // A photo's final develop (Quality colour NR), compiled at the first photo.
+    val developPhoto get() = variant(false, photoMain)
     val developSuperpixel = variant(false, superpixelMain)
     val developScaled = variant(false, scaledMain)
     // Fast colour NR (Settings → Colour NR → Fast), compiled when first chosen.

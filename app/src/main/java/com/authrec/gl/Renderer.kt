@@ -527,7 +527,8 @@ class Renderer(
      * needs; colour NR runs once on the merged photo (owner: NR after, a lighter viewfinder).
      */
     private fun activeCleanup() = when {
-        photo?.final == true -> 2
+        // A photo's own colour NR comes after its develop pass ([photoNr]); the video one only for comparison.
+        photo?.final == true -> if (debugPhotoNrOld) 2 else 1
         photoMode || photo != null -> 1
         recording?.nrShed == true -> minOf(cleanup, 1)
         else -> cleanup
@@ -648,6 +649,7 @@ class Renderer(
             fastScaledProgram = Gl.computeProgram(PipelineShaders.developScaledFast)
         }
         return when {
+            photoGreenTex != 0 -> DevelopTarget(photoDevelopProgram, viewTex, logTex, w, h)
             activeSuperpixel() -> DevelopTarget(if (fast) fastSuperpixelProgram else superpixelProgram, spViewTex, spLogTex, w / 2, h / 2)
             recording?.scaled == true && scViewTex != 0 -> DevelopTarget(if (fast) fastScaledProgram else scaledProgram, scViewTex, scLogTex, scW, scH)
             else -> DevelopTarget(if (fast) fastDevelopProgram else developProgram, viewTex, logTex, w, h)
@@ -1635,6 +1637,7 @@ class Renderer(
         val outH = target.height
         GLES30.glUseProgram(prog)
         Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, linearTex)
+        if (prog == photoDevelopProgram) Gl.bindTexture(PipelineShaders.PHOTO_GREEN_UNIT, GLES30.GL_TEXTURE_2D, photoGreenTex)
         GLES31.glBindImageTexture(0, target.view, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
         GLES31.glBindImageTexture(1, target.log, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
         if (prog == scaledProgram || prog == fastScaledProgram) GLES30.glUniform2f(Gl.uniform(prog, "uRawPerOut"), w.toFloat() / outW, h.toFloat() / outH)
@@ -1845,8 +1848,8 @@ class Renderer(
         if (key != null && !baked) requestBake(key)
         Gl.bindTexture(1, GLES30.GL_TEXTURE_3D, if (baked) bakedTex else lutTex)
         // Writing the full-size log image costs ~100 MB of memory traffic a frame; skip it unless used.
-        GLES30.glUniform1i(Gl.uniform(prog, "uWriteLog"), if (recording?.bakeLut == false || pendingLogCapture != null) 1 else 0)
-        GLES30.glUniform1i(Gl.uniform(prog, "uWriteView"), if (viewFromLog()) 0 else 1)
+        GLES30.glUniform1i(Gl.uniform(prog, "uWriteLog"), if (recording?.bakeLut == false || pendingLogCapture != null || photoNrPending) 1 else 0)
+        GLES30.glUniform1i(Gl.uniform(prog, "uWriteView"), if (viewFromLog() || photoNrPending) 0 else 1)
         GLES30.glUniform1i(Gl.uniform(prog, "uUseLut"), if (lutEnabled) 1 else 0)
         if (baked) {
             GLES30.glUniform1i(Gl.uniform(prog, "uLutConvert"), 0)
@@ -2463,7 +2466,21 @@ class Renderer(
             }
             p.final = true
             historyFresh = true
-            repeat(PHOTO_NR_PASSES) { develop(p.refMeta) }
+            val ownGreen = photoGreen()
+            if (debugPhotoNrOld) {
+                repeat(PHOTO_NR_PASSES) { develop(p.refMeta) }
+            } else {
+                // With colour NR the develop pass writes the log alone; photoNr makes the view from it.
+                photoNrPending = photoNrStrength > 0f && ensurePhotoNr()
+                try {
+                    develop(p.refMeta)
+                    if (photoNrPending) photoNr()
+                } finally {
+                    photoNrPending = false
+                }
+            }
+            if (ownGreen) GLES30.glDeleteTextures(1, intArrayOf(photoGreenTex), 0)
+            photoGreenTex = 0
             val image = if (finishOn()) {
                 FinishTarget(w, h).also {
                     photoFinish = it
@@ -2483,11 +2500,186 @@ class Renderer(
             (if (p.otherExposure > 0) ", ${p.otherExposure} left out (exposure changed)" else "") +
             (if (!p.merge) ", merge off" else if (mergeState < 0) ", no merge (shaders failed)" else "") +
             (if (debugPhotoShake > 0) ", debug shake $debugPhotoShake" else "") +
+            (if (!debugPhotoDemosaic || photoDemosaicState < 0) ", video demosaic" else "") +
+            (if (debugPhotoNrOld) ", video colour NR ×$PHOTO_NR_PASSES" else if (photoNrStrength <= 0f) ", colour NR off"
+                else if (photoNrState < 0) ", no colour NR (shaders failed)" else ", colour NR ×%.1f".format(photoNrStrength)) +
             ", ISO ${m?.iso ?: "-"} 1/${m?.exposureNs?.takeIf { it > 0 }?.let { (1e9 / it).roundToInt() } ?: "-"}, gain %+.1f EV".format(totalGainEv) +
             (if (finishOn()) ", texture %+.0f clarity %+.0f dehaze %+.0f".format(photoTexture * 100, photoClarity * 100, photoDehaze * 100) else "") +
             ", done in %.0f ms (burst %.0f, develop %.0f)".format((SystemClock.elapsedRealtimeNanos() - p.startNs) / 1e6,
                 (p.finalNs - p.startNs) / 1e6, (SystemClock.elapsedRealtimeNanos() - p.finalNs) / 1e6)
         p.onDone(shot?.let { Photo(it, p.refTimestamp, m, p.raw, w, h, summary) })
+    }
+
+    // ---- A photo's colour NR (PipelineShaders.photoNrCommon) ----
+
+    /**
+     * How hard a photo's colour NR works: 0 off, else how many of a level's noise sigmas of
+     * colour detail it drops, over [PHOTO_NR_SIGMAS] (Settings → Photo → Colour NR: Low ½,
+     * Normal 1, High 2).
+     */
+    @Volatile var photoNrStrength = 1f
+    /** The develop pass running now writes a photo's log alone: [photoNr] follows. */
+    private var photoNrPending = false
+    private var nrDownProgram = 0
+    private var nrStatsProgram = 0
+    private var nrLevelProgram = 0
+    private var nrFinalProgram = 0
+    private var nrHistBuffer = 0
+    /** 0 not tried, 1 compiled, -1 failed (photos come without colour NR then). */
+    private var photoNrState = 0
+
+    private fun ensurePhotoNr(): Boolean {
+        if (photoNrState == 0) {
+            photoNrState = runCatching {
+                nrDownProgram = Gl.computeProgram(PipelineShaders.photoNrDown)
+                nrStatsProgram = Gl.computeProgram(PipelineShaders.photoNrStats)
+                nrLevelProgram = Gl.computeProgram(PipelineShaders.photoNrLevel)
+                nrFinalProgram = Gl.computeProgram(PipelineShaders.photoNrFinal)
+                nrHistBuffer = IntArray(1).also { GLES30.glGenBuffers(1, it, 0) }[0]
+                GLES30.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, nrHistBuffer)
+                GLES30.glBufferData(GLES31.GL_SHADER_STORAGE_BUFFER, 4 * NR_HIST, zeroInts(NR_HIST), GLES30.GL_DYNAMIC_DRAW)
+                1
+            }.getOrElse {
+                EventLog.log("Photo: the colour NR's shaders failed; photos come without it", it)
+                -1
+            }
+        }
+        return photoNrState > 0
+    }
+
+    /**
+     * Colour NR on the photo's log image ([logTex], just developed) and its view into [viewTex]:
+     * the pyramid down, then level by level back up, each level's noise measured first.
+     */
+    private fun photoNr() {
+        val lw = IntArray(NR_LEVELS + 1)
+        val lh = IntArray(NR_LEVELS + 1)
+        val pyr = IntArray(NR_LEVELS + 1)
+        val out = IntArray(NR_LEVELS)
+        lw[0] = w
+        lh[0] = h
+        pyr[0] = logTex
+        for (k in 1..NR_LEVELS) {
+            lw[k] = (lw[k - 1] + 1) / 2
+            lh[k] = (lh[k - 1] + 1) / 2
+            pyr[k] = Gl.texture2D(GLES30.GL_RGBA16F, lw[k], lh[k], linear = true)
+            if (k < NR_LEVELS) out[k] = Gl.texture2D(GLES30.GL_RGBA16F, lw[k], lh[k], linear = true)
+        }
+        try {
+            GLES30.glUseProgram(nrDownProgram)
+            for (k in 1..NR_LEVELS) {
+                Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, pyr[k - 1])
+                GLES31.glBindImageTexture(0, pyr[k], 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
+                GLES31.glDispatchCompute((lw[k] + 15) / 16, (lh[k] + 15) / 16, 1)
+                GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT)
+            }
+            val p = profile
+            for (l in NR_LEVELS - 1 downTo 0) {
+                val coarseOut = if (l == NR_LEVELS - 1) pyr[NR_LEVELS] else out[l + 1]
+                val bind = {
+                    Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, pyr[l])
+                    Gl.bindTexture(2, GLES30.GL_TEXTURE_2D, pyr[l + 1])
+                    Gl.bindTexture(3, GLES30.GL_TEXTURE_2D, coarseOut)
+                }
+                // This level's noise: every pixel of the small levels, every 2nd or 4th of the large.
+                val step = if (lw[l] > 2048) 4 else if (lw[l] > 1024) 2 else 1
+                GLES30.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, nrHistBuffer)
+                GLES30.glBufferSubData(GLES31.GL_SHADER_STORAGE_BUFFER, 0, 4 * NR_HIST, zeroInts(NR_HIST))
+                GLES30.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 1, nrHistBuffer)
+                GLES30.glUseProgram(nrStatsProgram)
+                bind()
+                GLES30.glUniform1i(Gl.uniform(nrStatsProgram, "uStep"), step)
+                GLES31.glDispatchCompute((lw[l] / step + 15) / 16, (lh[l] / step + 15) / 16, 1)
+                GLES31.glMemoryBarrier(GLES31.GL_BUFFER_UPDATE_BARRIER_BIT)
+                val counts = IntArray(NR_HIST)
+                GLES30.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, nrHistBuffer)
+                (GLES30.glMapBufferRange(GLES31.GL_SHADER_STORAGE_BUFFER, 0, 4 * NR_HIST, GLES30.GL_MAP_READ_BIT) as? ByteBuffer)?.let {
+                    it.order(ByteOrder.nativeOrder()).asIntBuffer().get(counts)
+                    GLES30.glUnmapBuffer(GLES31.GL_SHADER_STORAGE_BUFFER)
+                }
+                // Colour: the quartile of the larger of two channels' sizes is 0.6745 σ, as one channel's
+                // median is; brightness detail (a mean of nine): its quartile × 3 is ~2.5 × its usual size.
+                val colourT = nrQuartiles(counts, 0).map { (it / 0.6745 * PHOTO_NR_SIGMAS * photoNrStrength).toFloat() }.toFloatArray()
+                val brightnessT = nrQuartiles(counts, 1).map { (it * 3.0).toFloat() }.toFloatArray()
+
+                val prog = if (l == 0) nrFinalProgram else nrLevelProgram
+                GLES30.glUseProgram(prog)
+                if (l == 0) {
+                    setViewUniforms(prog, p) // the look's LUT on unit 1
+                    GLES30.glUniform1i(Gl.uniform(prog, "uCurve"), p.shaderId)
+                }
+                bind()
+                GLES31.glBindImageTexture(0, if (l == 0) viewTex else out[l], 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
+                GLES30.glUniform1fv(Gl.uniform(prog, "uColourT"), PipelineShaders.NR_BINS, colourT, 0)
+                GLES30.glUniform1fv(Gl.uniform(prog, "uBrightnessT"), PipelineShaders.NR_BINS, brightnessT, 0)
+                GLES31.glDispatchCompute((lw[l] + 15) / 16, (lh[l] + 15) / 16, 1)
+                GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT or GLES31.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT)
+            }
+        } finally {
+            GLES30.glDeleteTextures(NR_LEVELS, pyr, 1)
+            GLES30.glDeleteTextures(NR_LEVELS - 1, out, 1)
+            GLES30.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 1, histBuffer)
+        }
+    }
+
+    /**
+     * The lower quartile of PipelineShaders.photoNrStats' sizes per brightness bin ([kind] 0
+     * colour, 1 brightness detail): what noise alone makes (real detail only fills the upper
+     * bins). A bin with few pixels takes the whole image's.
+     */
+    private fun nrQuartiles(counts: IntArray, kind: Int): DoubleArray {
+        val bins = PipelineShaders.NR_BINS
+        val mags = PipelineShaders.NR_MAGS
+        fun quartile(hist: IntArray): Double {
+            val target = hist.sum() * 0.25
+            var below = 0.0
+            for (k in hist.indices) {
+                if (hist[k] > 0 && below + hist[k] >= target) return 2.0.pow((k - mags + (target - below) / hist[k]) / 4.0)
+                below += hist[k]
+            }
+            return 0.0
+        }
+        val all = IntArray(mags)
+        val each = Array(bins) { b -> IntArray(mags) { m -> counts[(kind * bins + b) * mags + m] } }
+        for (h in each) for (m in 0 until mags) all[m] += h[m]
+        val whole = quartile(all)
+        return DoubleArray(bins) { b -> if (each[b].sum() >= 500) quartile(each[b]) else whole }
+    }
+
+    /** PipelineShaders.photoGreen's image while a photo is developed (its demosaic), else 0. */
+    private var photoGreenTex = 0
+    private var photoGreenProgram = 0
+    private var photoDevelopProgram = 0
+    /** 0 not tried, 1 compiled, -1 failed (photos keep the video demosaic then). */
+    private var photoDemosaicState = 0
+
+    /**
+     * Green for the photo's demosaic (PipelineShaders.photoGreen) from the prep image, into the
+     * merge's sum image when there is one (resolved, it's free), else its own; true if its own.
+     */
+    private fun photoGreen(): Boolean {
+        if (!debugPhotoDemosaic) return false
+        if (photoDemosaicState == 0) {
+            photoDemosaicState = runCatching {
+                photoGreenProgram = Gl.computeProgram(PipelineShaders.photoGreen)
+                photoDevelopProgram = Gl.computeProgram(PipelineShaders.developPhoto)
+                1
+            }.getOrElse {
+                EventLog.log("Photo: the photo demosaic's shaders failed; photos get the video one", it)
+                -1
+            }
+        }
+        if (photoDemosaicState < 0) return false
+        val own = sumTex == 0
+        val tex = if (own) Gl.texture2D(GLES30.GL_R32F, w, h, linear = false) else sumTex
+        GLES30.glUseProgram(photoGreenProgram)
+        Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, linearTex)
+        GLES31.glBindImageTexture(0, tex, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_R32F)
+        GLES30.glUniform2i(Gl.uniform(photoGreenProgram, "uRedOffset"), sensor.redOffset.first, sensor.redOffset.second)
+        GLES31.glDispatchCompute((w + 15) / 16, (h + 15) / 16, 1)
+        GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT)
+        photoGreenTex = tex
+        return own
     }
 
     /** [tex] ([width]×[height]) read back at 8 bits (the JPEG's), upright and cropped to [cropHeight] like a recording's frame. */
@@ -2833,6 +3025,14 @@ class Renderer(
         @Volatile var debugPhotoAlign = true
         /** Debug (adb photoshake=quads): each burst frame read that far off (a known shake for the alignment to undo). */
         @Volatile var debugPhotoShake = 0
+        /** Debug (adb photodemosaic=false): photos demosaiced as video is (Malvar-He-Cutler, as before 2026-12-19). */
+        @Volatile var debugPhotoDemosaic = true
+        /** Debug (adb photonrold=true): a photo's colour NR as before 2026-12-19, the video one run [PHOTO_NR_PASSES] times on the view. */
+        @Volatile var debugPhotoNrOld = false
+        /** Levels of a photo's colour NR pyramid (the coarsest 32× smaller), its histograms' size, and the sigmas of colour detail Normal drops. */
+        private const val NR_LEVELS = 5
+        private const val NR_HIST = 2 * PipelineShaders.NR_BINS * PipelineShaders.NR_MAGS
+        private const val PHOTO_NR_SIGMAS = 3.0
         /** Debug (adb photoedge=false): burst frames merged past their own edge too (as before 2026-12-19: smeared bands). */
         @Volatile var debugPhotoEdge = true
         /** For the preview's waiting rule (recordings use their own frame rate). */

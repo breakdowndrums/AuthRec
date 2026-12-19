@@ -901,6 +901,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         }
         choice("Mode", false, listOf("Simple" to 0, "Pro" to 1, "Photo" to 2), { a.modeIndex }) { a.setModeIndex(it) }
         photoRows += choice("Photo", false, listOf("JPEG" to false, "JPEG + RAW" to true), { a.photoRaw }) { a.setPhotoRaw(it) }
+        photoRows += choice("Colour NR", false, listOf("Off" to 0, "Low" to 1, "Normal" to 2, "High" to 3), { a.photoNr }) { a.setPhotoNr(it) }
         val resNote = kit.label("", 11f, dim = true)
         videoRows += resNote
         videoRows += choice("Resolution", false, listOf("4K open gate" to false, "2K superpixel" to true), {
@@ -936,6 +937,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         videoRows += choice("Audio", false, listOf("On" to true, "Off" to false), { a.audioOn }) { if (it != a.audioOn) a.toggleAudio() }
         // How readily EVO darkens the picture to hold bright surfaces (the chip by eDR switches it on).
         choice("EVO", false, listOf("Gentle" to 0, "Balanced" to 1, "Strong" to 2, "Extra" to 3), { a.evoStrength }) { a.setEvoStrength(it) }
+        choice("Haptics", false, listOf("On" to true, "Off" to false), { a.haptics }) { a.setHaptics(it) }
         choice("Layout", false, listOf("Glass" to false, "Classic" to true), { a.classicUi }) { a.setClassicUi(it) }
         fun buttons(pro: Boolean, vararg items: Pair<String, () -> Unit>) {
             val r = LinearLayout(a).apply {

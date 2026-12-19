@@ -27,6 +27,8 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
     private val modeSwitch = kit.button("") { a.setModeIndex((a.modeIndex + 1) % 3) }
     /** Photo mode: a DNG too (Glass: Settings → Photo). */
     private val rawButton = kit.button("") { a.setPhotoRaw(!a.photoRaw) }
+    /** Photo mode's colour NR: off, low, normal, high (Glass: Settings → Colour NR). */
+    private val photoNrButton = kit.button("") { a.setPhotoNr((a.photoNr + 1) % 4) }
     // The way back to Glass (and the lens tools) where it can be seen: this layout has no
     // settings sheet, and the same items in the lens menu went unnoticed.
     private val settingsButton = kit.button("⚙") { showSettingsMenu() }
@@ -117,7 +119,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
             views.forEach { addView(it, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)) }
         }
         val left = column(profileButton, viewButton, importButton, adjustButton, edrButton, evoButton, torchButton)
-        val right = column(recButton, pauseButton, snapButton, rawButton, codecButton, bitrateButton, resButton, aspectButton, audioButton, bakeButton, cleanButton, nrButton)
+        val right = column(recButton, pauseButton, snapButton, rawButton, photoNrButton, codecButton, bitrateButton, resButton, aspectButton, audioButton, bakeButton, cleanButton, nrButton)
         right.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
             val lp = a.exposureSlider.layoutParams as FrameLayout.LayoutParams
             val margin = v.width + 48 + 12
@@ -256,6 +258,8 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
         rawButton.visibility = if (a.photo) View.VISIBLE else View.GONE
         rawButton.text = if (a.photoRaw) "RAW: DNG" else "RAW: off"
         rawButton.isEnabled = !a.photoBusy
+        photoNrButton.visibility = rawButton.visibility
+        photoNrButton.text = "NR: " + arrayOf("off", "low", "normal", "high")[a.photoNr]
         a.info.visibility = View.VISIBLE // Glass hides it behind its settings sheet
         modeSwitch.text = when (a.modeIndex) {
             0 -> "Pro ▸"
@@ -337,6 +341,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
         menu.menu.add(0, 2, 2, "Send diagnostics…")
         if (!a.scanning) menu.menu.add(0, 3, 3, "Run capability bench")
         if (!a.scanning && a.recordingLimits != null) menu.menu.add(0, 6, 4, "Re-check recording")
+        menu.menu.add(0, 7, 5, if (a.haptics) "Haptics: on" else "Haptics: off")
         menu.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 0 -> a.setClassicUi(false)
@@ -346,6 +351,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
                 4 -> a.openRecordings()
                 5 -> com.authrec.About.show(a, a.kit)
                 6 -> a.recheckRecording()
+                7 -> a.setHaptics(!a.haptics)
             }
             true
         }
