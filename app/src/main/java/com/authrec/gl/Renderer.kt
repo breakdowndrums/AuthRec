@@ -675,7 +675,9 @@ class Renderer(
      * us, and a frame queued behind the teardown crashed on the destroyed context (EGL_BAD_CONTEXT
      * on a 2.6x → 1x switch, which replaces the renderer: another RAW size).
      */
-    private var released = false
+    /** Set on the GL thread as [release] begins there: nothing posted before it runs any more. */
+    @Volatile var released = false
+        private set
 
     private lateinit var egl: EglCore
     private var windowSurface: EGLSurface = EGL14.EGL_NO_SURFACE
@@ -2157,7 +2159,8 @@ class Renderer(
             viewFinish = null
             null
         }
-        val tex = finished?.out ?: if (fromLog) spViewTex else target.view
+        val scene = sceneTexture()
+        val tex = if (scene != 0) scene else finished?.out ?: if (fromLog) spViewTex else target.view
         val letterbox = intArrayOf((viewW - vw) / 2, (viewH - vh) / 2, vw, vh)
         val rects = glassRects
         val glass = if (rects.isNotEmpty()) (backdrop ?: GlassBackdrop().also { backdrop = it }) else null
@@ -2194,6 +2197,35 @@ class Renderer(
                 screenNs = 0
             }
         }
+    }
+
+    private var sceneTex = 0
+    private var sceneOf: String? = null
+
+    /**
+     * Debug (adb `scene`): the picture [scenePath] names, shown in the camera image's place (turned
+     * and letterboxed as the sensor's image is), so the controls can be looked at over any scene,
+     * also where there is nothing to point the camera at (owner, 2026-12-19: "put like a purple
+     * etc diff scenes / pictures in the middle as a simulated scene"). 0 = none.
+     */
+    private fun sceneTexture(): Int {
+        val path = scenePath
+        if (path == sceneOf) return sceneTex
+        sceneOf = path
+        if (sceneTex != 0) GLES30.glDeleteTextures(1, intArrayOf(sceneTex), 0)
+        sceneTex = 0
+        val bitmap = path?.let { android.graphics.BitmapFactory.decodeFile(it) }
+        if (bitmap == null) {
+            if (path != null) android.util.Log.w("AuthRec", "scene: can't read $path")
+            return 0
+        }
+        sceneTex = IntArray(1).also { GLES30.glGenTextures(1, it, 0) }[0]
+        Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, sceneTex)
+        for (name in intArrayOf(GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_TEXTURE_MAG_FILTER)) GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, name, GLES30.GL_LINEAR)
+        for (name in intArrayOf(GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_TEXTURE_WRAP_T)) GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, name, GLES30.GL_CLAMP_TO_EDGE)
+        android.opengl.GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
+        bitmap.recycle()
+        return sceneTex
     }
 
     private var screenFrames = 0
@@ -3269,6 +3301,8 @@ class Renderer(
         private const val VIEW_INTERVAL_NS = 100_000_000L
         /** The glass's blur of the preview is refreshed at most this often: between recordings (every 2nd frame at 24–30 fps) and while recording. */
         private const val GLASS_REFRESH_IDLE_NS = 50_000_000L
+        /** Debug: an image file to show instead of the camera's picture (see [sceneTexture]); it outlives the renderer. */
+        @Volatile var scenePath: String? = null
         private const val GLASS_REFRESH_RECORDING_NS = 500_000_000L
         /** Frames taken from the reader at most (it has 10; the camera needs some): preview, recording. */
         private const val MAX_PENDING = 4

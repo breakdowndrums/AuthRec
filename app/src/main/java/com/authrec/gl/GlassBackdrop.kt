@@ -15,25 +15,48 @@ class GlassRect(val left: Float, val top: Float, val right: Float, val bottom: F
  * itself, sharp, or the bending can't be seen; owner: "not bending like real glass" when they
  * showed a blurred copy), panels holding text frosted (a quarter-size blurred copy). The middle
  * magnifies a little; towards the rim the surface turns down steeply and shows what lies just
- * beyond the edge, pulled in, as a drop of glass does (a little more for red than for blue). A
- * thin specular line runs along the lit top-left rim; over bright scenes the glass darkens so
- * white labels stay readable. The views then draw only a light tint and a hairline rim on top.
+ * beyond the edge, pulled in, as a drop of glass does (a little more for red than for blue). Over
+ * bright scenes the glass darkens so white labels stay readable. The views then draw only a light
+ * tint and a hairline rim on top.
+ *
+ * The rim (owner, 2026-12-19, with a reference: "see the shimmer/shine around", and: the edges
+ * could "reflect or shine a little bit" of the scene, "the same way glass would"): a fine line
+ * whose brightness runs round the shape as [sheen] says, brightest at the lit top-left corner,
+ * nearly gone half way, a second, fainter light at the far corner; the views draw the same
+ * gradient as their hairline (`GlassSheen`), this adds its soft inner fall-off. On top of that
+ * the scene's own light: the rim takes the colour of the image nearest to it (a tiny, widely
+ * blurred copy of the screen, [amb]), all round for glass over the image, on the side facing the
+ * image and fading with distance for glass on the black margins.
  *
  * Cost on the X14 (`glasstiming` adb hook, which glFinishes around the screen draw): screen draw
  * 1.8 ms a frame without glass, ~3.3 ms with ~18 shapes and a fresh blur every frame. The
  * renderer refreshes the blur every other frame between recordings (the whole screen pass 1.9 →
  * 1.45 ms of GPU time, 2026-10-21) and twice a second while recording. Nothing at all while
- * [GlassRect]s are empty (Classic layout). GL thread only; created on first use.
+ * [GlassRect]s are empty (Classic layout). GL thread only; created on first use. The scene's
+ * light on the rims (two more passes into an 83×37 target per blur refresh, worked out at the
+ * corners of a 4×4 grid per shape) costs ~0.07 ms a frame on the X14's main screen, inside the
+ * noise, and ~0.2 ms with the settings sheet open (2026-12-19; per pixel it was 0.2 and 0.65 ms,
+ * with an 8×8 grid 0.15 and 0.26): see CLAUDE.md, "Glass rim".
  */
 internal class GlassBackdrop {
     private val downProgram = Gl.renderProgram(PipelineShaders.displayVertex, DOWN_FRAGMENT)
     private val blurProgram = Gl.renderProgram(PLAIN_VERTEX, BLUR_FRAGMENT)
-    private val glassProgram = Gl.renderProgram(PLAIN_VERTEX, GLASS_FRAGMENT)
+    private val glassProgram = Gl.renderProgram(GLASS_VERTEX, GLASS_FRAGMENT)
     /** 0: the small screen, then the light blur; 1: scratch; 2: the heavy blur. */
     private val tex = IntArray(3)
     private val fbo = IntArray(3)
     private var bw = 0
     private var bh = 0
+    /**
+     * The scene's light: the heavy blur at an eighth of its size again (1/32 of the screen),
+     * blurred once more, so a sample is the average colour of a hand's width of the image.
+     * 0: the result, eased towards each new one; 1: scratch.
+     */
+    private val amb = IntArray(2)
+    private val ambFbo = IntArray(2)
+    private var aw = 0
+    private var ah = 0
+    private var ambFresh = true
 
     /** Debug: measure the GPU time of [draw] (with glFinish around it) and log the average. */
     var timing = false
@@ -115,6 +138,22 @@ internal class GlassBackdrop {
         blurPass(tex[1], fbo[0], 0f, 1f / bh)
         blurPass(tex[0], fbo[1], 1f / bw, 0f)
         blurPass(tex[1], fbo[2], 0f, 1f / bh)
+
+        // 3. The scene's light for the rims: the heavy blur, tiny and blurred again (~100 px at
+        // full size). Eased in over a few refreshes, so noise and flicker don't make the rims
+        // shimmer and the colour doesn't step while recording (two refreshes a second).
+        if (rimStyle >= 2) {
+            GLES30.glViewport(0, 0, aw, ah)
+            blurPass(tex[2], ambFbo[1], 1f / aw, 0f)
+            if (!ambFresh) {
+                GLES30.glEnable(GLES30.GL_BLEND)
+                GLES30.glBlendColor(0f, 0f, 0f, AMBIENT_EASE)
+                GLES30.glBlendFunc(GLES30.GL_CONSTANT_ALPHA, GLES30.GL_ONE_MINUS_CONSTANT_ALPHA)
+            }
+            blurPass(amb[1], ambFbo[0], 0f, 1f / ah)
+            GLES30.glDisable(GLES30.GL_BLEND)
+            ambFresh = false
+        } else ambFresh = true
     }
 
     private fun drawShapesNow(rects: List<GlassRect>, viewW: Int, viewH: Int, density: Float) {
@@ -124,8 +163,17 @@ internal class GlassBackdrop {
         GLES30.glUseProgram(glassProgram)
         Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, image)
         Gl.bindTexture(1, GLES30.GL_TEXTURE_2D, tex[2])
+        Gl.bindTexture(2, GLES30.GL_TEXTURE_2D, amb[0])
         GLES30.glUniform1i(Gl.uniform(glassProgram, "uImage"), 0)
         GLES30.glUniform1i(Gl.uniform(glassProgram, "uHeavy"), 1)
+        GLES30.glUniform1i(Gl.uniform(glassProgram, "uAmbient"), 2)
+        // Sheen on the rim (0 = the uniform line of before) and the scene's light on it; none
+        // of that before its first copy exists.
+        val style = if (ambFresh) rimStyle.coerceAtMost(1) else rimStyle
+        GLES30.glUniform2f(Gl.uniform(glassProgram, "uRim"), if (style >= 1) 1f else 0f,
+            when (style) { 2 -> 1.7f; 3 -> 2.1f; else -> 0f })
+        val g = grid.coerceIn(1, 16)
+        GLES30.glUniform1i(Gl.uniform(glassProgram, "uGrid"), g)
         GLES30.glUniform2f(Gl.uniform(glassProgram, "uScreen"), viewW.toFloat(), viewH.toFloat())
         GLES30.glUniform4f(Gl.uniform(glassProgram, "uLetterbox"), letterbox[0].toFloat(), letterbox[1].toFloat(),
             letterbox[2].toFloat(), letterbox[3].toFloat())
@@ -158,7 +206,7 @@ internal class GlassBackdrop {
             GLES30.glUniform1f(alphaLoc, r.alpha)
             // Panels that hold text are frosted; buttons clear, so the bend shows.
             GLES30.glUniform1f(frostLoc, if (minOf(r.right - r.left, r.bottom - r.top) > viewH * 0.16f) 1f else 0f)
-            GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 6 * g * g)
         }
         GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
         GLES30.glDisable(GLES30.GL_BLEND)
@@ -180,6 +228,17 @@ internal class GlassBackdrop {
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo[i])
             GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, tex[i], 0)
         }
+        aw = (w / AMBIENT_SCALE).coerceAtLeast(1)
+        ah = (h / AMBIENT_SCALE).coerceAtLeast(1)
+        GLES30.glGenFramebuffers(2, ambFbo, 0)
+        for (i in 0..1) {
+            amb[i] = Gl.texture2D(GLES30.GL_RGBA8, aw, ah, linear = true)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, ambFbo[i])
+            GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, amb[i], 0)
+            GLES30.glClearColor(0f, 0f, 0f, 1f)
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        }
+        ambFresh = true
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         bw = w
         bh = h
@@ -189,12 +248,57 @@ internal class GlassBackdrop {
         if (bw == 0) return
         GLES30.glDeleteFramebuffers(3, fbo, 0)
         GLES30.glDeleteTextures(3, tex, 0)
+        GLES30.glDeleteFramebuffers(2, ambFbo, 0)
+        GLES30.glDeleteTextures(2, amb, 0)
         bw = 0
         bh = 0
     }
 
     companion object {
         private const val SCALE = 4
+        private const val AMBIENT_SCALE = 8
+        /**
+         * A shape is drawn as grid × grid squares; the sheen and the scene's light are worked out
+         * at their corners. 4: against 8 no pixel differs by more than 16/255 (190 pixels of a
+         * screen by more than 8), 2 shows kinks. adb `--ei glassgrid N`.
+         */
+        @Volatile var grid = 4
+        /**
+         * How a lit shape (an "on" chip, the selection pill, a dialog's main button) is filled, see
+         * `GlassSheen.drawLit`: 1 = the accent with a faint gradient (owner: "bland… flat"),
+         * 2 = tinted glass up to the edge: light caught inside the rim, a shaded far side, a rounder
+         * body (what ships), 3 = that with the tint thinning out over its last dp (more of the rim's
+         * light through it, at the price of a faint line inside the rim), 4 = 2 with a soft gloss on
+         * the upper half, 5 = 2 with the rim left clear (owner: "looks like there is a border in
+         * between"). adb `--ei glasslit N`.
+         */
+        @Volatile var litStyle = 2
+        /** Share of each new ambient copy taken (the rest stays from before). */
+        private const val AMBIENT_EASE = 0.5f
+
+        /**
+         * The rim's look: 0 = the uniform hairline of before (kept to compare), 1 = the sheen
+         * alone, 2 = sheen + the scene's light on the rims (what ships), 3 = that light stronger.
+         * adb `--ei glassrim N`. Read by the GL thread and by the views (`GlassSheen`).
+         */
+        @Volatile var rimStyle = 2
+
+        // The sheen round a shape, shared by the shader below and the views' hairline.
+        const val SHEEN_PEAK = 0.66f
+        const val SHEEN_BASE = 0.07f
+        const val SHEEN_SECOND = 0.32f
+        /** How far from the lit corner (as [sheen]'s u) the full light reaches. */
+        const val SHEEN_REACH = 0.7f
+
+        /**
+         * The rim's brightness (a white's alpha) at a point of a shape. [u]: 1 at the lit
+         * top-left corner of the shape's box, -1 at the far corner, 0 along the other diagonal
+         * (u = y - x, with x rightwards and y upwards as shares, 0..1, of the box).
+         */
+        fun sheen(u: Float): Float {
+            fun s(x: Float): Float { val t = (x / SHEEN_REACH).coerceIn(0f, 1f); return t * t * (3f - 2f * t) }
+            return SHEEN_BASE + (SHEEN_PEAK - SHEEN_BASE) * s(u) + (SHEEN_SECOND - SHEEN_BASE) * s(-u)
+        }
 
         /** Full-viewport triangle with texture coordinates in GL's own orientation (FBO to FBO). */
         private val PLAIN_VERTEX = """
@@ -242,6 +346,60 @@ internal class GlassBackdrop {
         """.trimIndent()
 
         /**
+         * A control's box as a grid of squares. The scene's light on it is worked out here, at
+         * the grid's corners, and interpolated: it changes slowly across a shape (the ambient
+         * copy is blurred a hand's width), and per pixel it cost 0.2 ms a frame on the main
+         * screen and 0.65 ms with the settings sheet open (X14, 2026-12-19); here, nothing
+         * measurable.
+         */
+        private val GLASS_VERTEX = """
+            #version 300 es
+            precision highp float;
+            uniform vec2 uScreen;
+            uniform vec4 uRect;          // left, bottom, right, top in GL pixels
+            uniform vec4 uLetterbox;     // the image on screen: x, y, w, h in GL pixels
+            uniform float uDp;
+            uniform sampler2D uAmbient;  // the screen, tiny and blurred wide: the light the scene throws
+            uniform vec2 uRim;           // sheen on the rim (0: the old line), the scene's light on it
+            uniform int uGrid;           // squares a side
+            out vec4 vLight;             // rgb: the scene's light reaching this part of the shape; a: the sheen here
+            out vec3 vToImage;           // xy: the way to the image; z: 0 over the image, 1 off it
+            void main() {
+                int square = gl_VertexID / 6;
+                int corner = gl_VertexID - square * 6;   // 00 10 01, 10 11 01
+                vec2 t = vec2(float(square % uGrid + ((corner == 1 || corner == 3 || corner == 4) ? 1 : 0)),
+                              float(square / uGrid + ((corner == 2 || corner == 4 || corner == 5) ? 1 : 0))) / float(uGrid);
+                vec2 p = mix(uRect.xy - 1.0, uRect.zw + 1.0, t);
+                gl_Position = vec4(p / uScreen * 2.0 - 1.0, 0.0, 1.0);
+                // The sheen round the shape (GlassBackdrop.sheen): u = 1 at the lit top-left
+                // corner, -1 at the far one. GL y points up.
+                float u = t.y - t.x;
+                vLight = vec4(0.0, 0.0, 0.0, $SHEEN_BASE + ${SHEEN_PEAK - SHEEN_BASE} * smoothstep(0.0, $SHEEN_REACH, u)
+                    + ${SHEEN_SECOND - SHEEN_BASE} * smoothstep(0.0, $SHEEN_REACH, -u));
+                vToImage = vec3(0.0);
+                if (uRim.y <= 0.0) return;
+
+                // Where this part of the glass looks: the image under it, or the nearest of it
+                // from the margins (a little way in: the ambient copy fades into the black there).
+                vec2 inset = min(vec2(24.0 * uDp), 0.5 * uLetterbox.zw);
+                vec2 v = clamp(p, uLetterbox.xy + inset, uLetterbox.xy + uLetterbox.zw - inset) - p;
+                float dist = length(v);
+                vec3 amb = textureLod(uAmbient, (p + v) / uScreen, 0.0).rgb;
+                // Its colour more than its brightness: a dim room still tints the rim, a bright
+                // window doesn't flood it; black gives nothing.
+                amb /= max(amb.r, max(amb.g, amb.b)) + 0.22;
+                amb = max(mix(vec3(dot(amb, vec3(0.2126, 0.7152, 0.0722))), amb, 1.35), 0.0);
+                float reach = 140.0 * uDp;
+                float fall = 1.0 / (1.0 + dist * dist / (reach * reach));
+                // Glass over the image is lit from all round: a little less there, or over a
+                // bright scene the rim is one even line again and the sheen is lost in it.
+                float share = 0.65 + 0.35 * smoothstep(22.0 * uDp, 60.0 * uDp, dist);
+                vLight.rgb = amb * fall * share * uRim.y;
+                vToImage = vec3(v / max(dist, 1.0), smoothstep(0.0, 16.0 * uDp, dist));
+            }
+        """.trimIndent()
+
+        /**
          * One control as a slab of glass (see the class comment). The rounded rectangle's signed
          * distance gives the antialiased outline, the rim's normal and the bend. highp: pixel
          * coordinates beyond 2048 don't fit mediump.
@@ -263,6 +421,9 @@ internal class GlassBackdrop {
             uniform float uFrameKeep;    // share of the image the recorded frame keeps; the rest is dimmed
             uniform bool uBandAcross;    // that band runs along the screen's width
             uniform float uDp;
+            uniform vec2 uRim;           // sheen on the rim (0: the old line), the scene's light on it
+            in vec4 vLight;              // from the vertex shader: the scene's light (rgb), the sheen (a)
+            in vec3 vToImage;
             out vec4 fragColor;
 
             /** What the screen shows at [p] (GL pixels): the image, dimmed outside the frame, black around it. */
@@ -304,12 +465,27 @@ internal class GlassBackdrop {
                 float bright = dot(texture(uHeavy, c / uScreen).rgb, vec3(0.2126, 0.7152, 0.0722));
                 col *= 1.0 - (frosted ? 0.25 : 0.4) * smoothstep(0.35, 0.85, bright);
 
-                // A thin specular line along the lit (top-left) rim, a faint one all round, a little
-                // shade inside the far side. GL y points up.
-                float facing = max(dot(n, normalize(vec2(-0.55, 0.85))), 0.0);
+                // A little shade inside the far side (the light comes from the top left; GL y
+                // points up), and the rim.
                 float away = max(dot(n, normalize(vec2(0.55, -0.85))), 0.0);
-                float edge = exp(-max(-d, 0.0) / (1.2 * uDp));
-                col += edge * (0.10 + 0.55 * facing * facing) - 0.10 * e * e * e * away;
+                float inside = max(-d, 0.0);
+                if (uRim.x <= 0.0) {
+                    // Before 2026-12-19: one line, as bright all along every edge that faces the light.
+                    float facing = max(dot(n, normalize(vec2(-0.55, 0.85))), 0.0);
+                    col += exp(-inside / (1.2 * uDp)) * (0.10 + 0.55 * facing * facing) - 0.10 * e * e * e * away;
+                    fragColor = vec4(col, a);
+                    return;
+                }
+                // The sheen: under the views' hairline (the same gradient), its soft fall-off inwards.
+                float line = exp(-inside / (0.9 * uDp));
+                col += line * 0.5 * vLight.a * vec3(0.92, 0.97, 1.0) - 0.10 * e * e * e * away;
+
+                // The scene's light (from the vertex shader): full where the rim faces the image,
+                // a little round the corner, none on the far side; all round over the image.
+                // On the line, and as a soft glow a few dp into the glass.
+                float toward = mix(1.0, clamp((dot(n, vToImage.xy) + 0.35) / 1.35, 0.0, 1.0), vToImage.z);
+                float glow = max(1.0 - inside / (13.0 * uDp), 0.0);
+                col += vLight.rgb * (0.55 * line + 0.18 * glow * glow * glow) * toward;
                 fragColor = vec4(col, a);
             }
         """.trimIndent()

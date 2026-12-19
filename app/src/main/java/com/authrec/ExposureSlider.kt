@@ -3,10 +3,8 @@ package com.authrec
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RectF
-import android.graphics.Shader
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
@@ -85,7 +83,7 @@ class ExposureSlider(context: Context, private val glass: Boolean = false, priva
     fun glassBox(): RectF? = if (glass && width > 0) RectF(trackX - 30f, 4f, trackX + 30f, height - 4f) else null
 
     private val capsule = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 3f }
+    private val sheen = com.authrec.ui.GlassSheen()
     private val knobRing = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 5f; color = 0xFF4FD8FF.toInt() }
     private val box = RectF()
 
@@ -93,16 +91,14 @@ class ExposureSlider(context: Context, private val glass: Boolean = false, priva
         val x = trackX
         if (glass) {
             // A glass capsule around the track, like the other Glass controls: the glass itself is
-            // GL's (glassBox), this adds the same light tint and hairline rim as GlassDrawable.
-            box.set(x - 30f, 4f, x + 30f, height - 4f)
-            capsule.shader = null
+            // GL's (glassBox), this adds the same light tint and fine rim as GlassDrawable.
+            val half = sheen.width / 2
+            box.set(x - 30f + half, 4f + half, x + 30f - half, height - 4f - half)
             capsule.color = 0x1F101418
             c.drawRoundRect(box, 30f, 30f, capsule)
             capsule.color = 0x14FFFFFF
             c.drawRoundRect(box, 30f, 30f, capsule)
-            rim.strokeWidth = resources.displayMetrics.density
-            rim.shader = LinearGradient(0f, box.top, 0f, box.bottom, 0x66FFFFFF, 0x14FFFFFF, Shader.TileMode.CLAMP)
-            c.drawRoundRect(box, 30f, 30f, rim)
+            sheen.drawRim(c, box, 30f)
         }
         c.drawText("EV", x, if (glass) 42f else 30f, title)
         val lo = sensorRange.start.coerceIn(-range, range)

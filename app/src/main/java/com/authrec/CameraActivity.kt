@@ -542,11 +542,13 @@ class CameraActivity : Activity() {
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
                 surface = Triple(holder, width, height)
                 attachSurface()
+                if (stageReady) stage?.attach(holder.surface, width, height)
             }
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 surface = null
                 renderer?.detachSurface()
                 ispRenderer?.detachSurface()
+                stage?.detach()
             }
         })
         // Tap: focus and meter there, and keep tracking it. Long-press: lock focus there.
@@ -954,6 +956,50 @@ class CameraActivity : Activity() {
         glassRects = rects
         renderer?.glassRects = rects
         ispRenderer?.glassRects = rects
+        stage?.glassRects = rects
+    }
+
+    /** Debug (adb `scene` + `stage`): a picture in the camera's place, the camera off. See [com.authrec.gl.SceneStage]. */
+    private var stage: com.authrec.gl.SceneStage? = null
+    /** The renderer before the stage has let go of the surface (see [enterStage]). */
+    private var stageReady = false
+
+    private fun enterStage(path: String) {
+        // The camera and its renderer go for good (until the activity is made anew): the stage
+        // draws on the preview surface, and a surface takes one EGL window surface at a time.
+        info.removeCallbacks(retryCamera)
+        retryPending = false
+        camera?.close()
+        val old = renderer
+        old?.release()
+        renderer = null
+        camera?.release()
+        camera = null
+        // The ISP source's pair too (its release waits for its GL thread to let go of the surface).
+        ispCamera?.close()
+        ispCamera = null
+        ispRenderer?.release()
+        ispRenderer = null
+        stage?.release()
+        val s = com.authrec.gl.SceneStage(path)
+        s.glassRects = glassRects
+        stage = s
+        stageReady = false
+        // A renderer still starting up (seconds on the emulator, longer than release() waits) has
+        // the surface's attach waiting on its thread; had the stage taken the surface by then, that
+        // attach failed and took the app down (EGL_BAD_ALLOC). So the stage waits for it to be gone.
+        object : Runnable {
+            override fun run() {
+                if (stage !== s) return
+                if (old != null && !old.released) {
+                    info.postDelayed(this, 100)
+                    return
+                }
+                stageReady = true
+                surface?.let { (holder, w, h) -> s.attach(holder.surface, w, h) }
+            }
+        }.run()
+        showMessage("Simulated scene: ${java.io.File(path).name} (no camera)")
     }
 
     /** eDR shapes looks and LUTs; the plain log view shows the log as recorded. */
@@ -2491,7 +2537,7 @@ class CameraActivity : Activity() {
     }
 
     private fun setupPipeline() {
-        if (camera != null || ispCamera != null) return
+        if (camera != null || ispCamera != null || stage != null) return
         if (wantIsp() && setupIspPipeline()) return
         lateinit var cam: RawCamera
         cam = try {
@@ -2734,6 +2780,7 @@ class CameraActivity : Activity() {
     override fun onDestroy() {
         getSystemService(android.hardware.camera2.CameraManager::class.java).unregisterAvailabilityCallback(availabilityCallback)
         renderer?.release()
+        stage?.release()
         camera?.release()
         ispCamera?.close()
         ispRenderer?.release()
@@ -3787,6 +3834,12 @@ class CameraActivity : Activity() {
      * ui = glass | classic (rebuilds the screen),
      * edrhint = reset (the one-time eDR suggestion may come again) | show (show it now),
      * aspect = 4:3 | 16:9 | 2:1 | 2.39:1 (recorded frame), glasstiming = true (log the backdrop's GPU time),
+     * glassrim = 0..3 (`--ei`: the Glass rim: the old hairline | sheen | sheen + the scene's light (default) | that stronger),
+     * glasslit = 1..5 (`--ei`: lit shapes' fill, see GlassBackdrop.litStyle; 2 ships), glassgrid = N (`--ei`: squares a side the glass shapes are drawn with),
+     * scene = <image file> | off (a picture in the camera image's place, to look at the controls over any scene;
+     *   a bare name is a file in the app's external files folder: `adb push x.jpg /sdcard/Android/data/com.authrec/files/`),
+     * stage = true (with scene: no camera at all, the picture and the controls' glass only; works on the emulator;
+     *   until the app is stopped),
      * pipetiming = true (log each pipeline stage's time, with glFinish between them; pipefinish = false: without it,
      * the GL thread's own time per stage),
      * nrdebug = true (log colour NR's frame-wide motion measure every 30 frames),
@@ -3922,6 +3975,24 @@ class CameraActivity : Activity() {
         if (extras.getBoolean("afreset", false)) resetFocusToAuto()
         if (extras.containsKey("fullpreview")) renderer?.previewFullRes = extras.getBoolean("fullpreview")
         if (extras.containsKey("glasstiming")) renderer?.glassTiming = extras.getBoolean("glasstiming")
+        extras.getString("scene")?.let {
+            com.authrec.gl.Renderer.scenePath = when {
+                it == "off" -> null
+                it.startsWith("/") -> it
+                else -> java.io.File(getExternalFilesDir(null), it).path
+            }
+            if (extras.getBoolean("stage", false) || stage != null) com.authrec.gl.Renderer.scenePath?.let { path -> enterStage(path) }
+        }
+        if (extras.containsKey("glassgrid")) com.authrec.gl.GlassBackdrop.grid = extras.getInt("glassgrid")
+        if (extras.containsKey("glassrim") || extras.containsKey("glasslit")) {
+            com.authrec.gl.GlassBackdrop.rimStyle = extras.getInt("glassrim", com.authrec.gl.GlassBackdrop.rimStyle)
+            com.authrec.gl.GlassBackdrop.litStyle = extras.getInt("glasslit", com.authrec.gl.GlassBackdrop.litStyle)
+            fun redraw(v: android.view.View) {
+                v.invalidate()
+                (v as? android.view.ViewGroup)?.let { for (i in 0 until it.childCount) redraw(it.getChildAt(i)) }
+            }
+            redraw(window.decorView)
+        }
         if (extras.containsKey("pipetiming")) renderer?.pipeTiming = extras.getBoolean("pipetiming")
         if (extras.containsKey("pipefinish")) renderer?.pipeFinish = extras.getBoolean("pipefinish")
         if (extras.containsKey("nrdebug")) renderer?.nrDebug = extras.getBoolean("nrdebug")
