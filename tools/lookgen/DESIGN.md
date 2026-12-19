@@ -299,6 +299,39 @@ and the evaluated instructions are kept in a file beside the model (`prompt.stat
 only if its tokens are the prompt's: a new prompt or model evaluates again). Mac: the second load
 skips the 1,427-token evaluation (1.4 s there, ~10–12 s on the phone) and the answer is identical.
 
+**Getting the model, revised:** on the X14, "Now, any network" through DownloadManager started
+over mobile data, then stopped after a second and waited for Wi-Fi ("meteredAllowed=false" in
+logcat). The phone's `download_manager_recommended_max_bytes_over_mobile` is 2,147,483,647 (2 GiB),
+the model is 2.84 GB, and an app cannot lift that limit (the bypass flag is not in the public API).
+So **"Now" is the app's own download** (`ModelStore`): HTTP into `models/<file>.part`, Hugging
+Face's redirect followed by hand so the `Range` header survives, resumed from the part's length
+whenever the screen next asks for the state (after the app was closed), retried after network
+errors (up to 20 in a row, waits growing to 30 s). It runs while AuthRec is open, and the screen
+says so. **"On Wi-Fi"** keeps DownloadManager (waits for Wi-Fi, survives the app being closed,
+its own notification). No permission beyond INTERNET.
+
+**On the phone (X14, 2026-12-19 15:09–15:14, mobile data with Wi-Fi off, 30–32 °C, the owner's
+room, the owner's S-Log3 setup):**
+
+| | |
+|---|---|
+| Way in | Glass: Looks → "Make a look from words or a picture" (top of the sheet) |
+| Download, "Now", mobile data | 2,841,481,184 bytes in ~92 s (~31 MB/s), part → file |
+| SHA-256 check → Ready | ~3 s, `checked=true` |
+| Preload (screen open, Ready) | model 2.0 s, instructions 1,427 tokens in 10.0 s, `prompt.state` written (15 MB) |
+| Next open of the screen | model 1.9 s, instructions from `prompt.state` in 0.0 s: ready in ~2 s, not ~12 s |
+| Look from words ("faded 70s film") | 16.8 s (12 + 146 tokens), model already loaded |
+| Progress while writing | "Deciding shadows… 4 s", bar, Cancel |
+| Cancel after 3 s | screen free in < 0.6 s ("Stopped"), the earlier look kept |
+| Look from a picture | 202 ms, named "From a picture" (the picker's names are numbers) |
+| Use | saved in files/luts, the camera's LOOK shows it, prefs `view = ★ <name>` |
+| Recording with it | 6 s, 2048×1536 HEVC 10-bit S-Log3, look baked in, 216 frames, 0 lost |
+
+Emulator (`Lookgen_Phone`, API 37): Classic's look menu item opens the screen; the in-app download
+resumes after a force-stop (from 137 MB, not from zero); Stop deletes the part at once.
+Not run: "On Wi-Fi" to the end; the upright layout on the
+phone; Edit… from the made look into the editor on the phone.
+
 ## Caveats
 
 - The dials (Texture / Clarity / Dehaze) and grain are rough stand-ins here (`dials.py`), so the
