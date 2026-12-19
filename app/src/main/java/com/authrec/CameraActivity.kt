@@ -2249,6 +2249,7 @@ class CameraActivity : Activity() {
         zoomWish = z
         zoom = z.coerceAtLeast(1f)
         renderer?.zoomTarget = zoom
+        ispRenderer?.zoom = zoom
         ui.onZoom()
     }
 
@@ -2269,6 +2270,7 @@ class CameraActivity : Activity() {
         if (recorder != null) {
             val from = lenses.getOrNull(lensIndex)
             if (!recording || stopping || l.front || from == null || from.front || index == lensIndex) return
+            if (ispRunning) return note("Changing lens while recording needs the RAW source")
             pendingHandover = renderer?.detachRecording() ?: return
             EventLog.log("Recording: lens change ${from.label} → ${l.label}")
         }
@@ -2920,6 +2922,7 @@ class CameraActivity : Activity() {
      * recorded, at its size, with the look (Renderer.takeSnap). No haptic tap: it would shake the clip.
      */
     internal fun takeSnap() {
+        if (ispRunning) return note("A still while recording needs the RAW source")
         val r = renderer ?: return
         val cam = camera ?: return
         if (recorder == null || snapBusy || photosSaving.get() >= MAX_PHOTOS_SAVING) return
@@ -3230,6 +3233,7 @@ class CameraActivity : Activity() {
         ispCamera = cam
         ispRenderer = r
         r.profile = profile
+        r.zoom = zoom
         applyTone()
         applyLookAdjust()
         applyExposure()
@@ -3438,6 +3442,7 @@ class CameraActivity : Activity() {
 
     /** Grabs the live log frame and opens the editor on the current look. */
     internal fun openLookEditor() {
+        if (ispRunning) return note("The look editor needs the RAW source")
         val r = renderer ?: return
         val sample = File(cacheDir, "look-sample.png")
         r.captureLogFrame(1000) { bmp ->
@@ -3979,6 +3984,7 @@ class CameraActivity : Activity() {
                 info.postDelayed({ takePhoto() }, 2500)
             }
             "stop" -> stopRecording()
+            "pause" -> togglePause()
             "snap" -> takeSnap()
             "edit" -> info.postDelayed({ openLookEditor() }, 1500)
             "dumpcams" -> Thread { dumpCameras() }.start()

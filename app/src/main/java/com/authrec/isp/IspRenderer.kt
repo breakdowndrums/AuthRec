@@ -73,6 +73,14 @@ internal class IspRenderer(
     @Volatile var mirror = false
     /** Share of the image's height a recording keeps (its centre band, as Renderer.frameCrop); the viewfinder marks the rest. */
     @Volatile var frameCrop = 1f
+    /** Digital zoom: the middle 1/zoom of the image, in the viewfinder and the recording (as Renderer's, without its easing). */
+    @Volatile var zoom = 1f
+    private fun zoomed(crop: FloatArray?): FloatArray? {
+        val z = zoom
+        if (z <= 1.0005f) return crop
+        val c = crop ?: FULL
+        return floatArrayOf(c[0] + c[2] * (1f - 1f / z) / 2f, c[1] + c[3] * (1f - 1f / z) / 2f, c[2] / z, c[3] / z)
+    }
     /** Glass controls over the viewfinder, drawn with the image behind them (as Renderer.glassRects). */
     @Volatile var glassRects: List<GlassRect> = emptyList()
     /** Elapsed-realtime ms of the last frame, for the activity's watchdog and the probe. */
@@ -187,6 +195,8 @@ internal class IspRenderer(
         var clipMs = 0.0
         var slowestMs = 0.0
         var slowestSwapMs = 0.0
+        /** Time paused before the frames now being recorded (see Recorder.pauses). */
+        var shiftNs = 0L
     }
 
     private var recording: Recording? = null
@@ -291,13 +301,13 @@ internal class IspRenderer(
             EGL14.eglSwapBuffers(egl.display, windowSurface)
             lastViewNs = SystemClock.elapsedRealtimeNanos()
             statsViews++
-            rec?.let { if (!it.preroll) it.viewFrames++ }
+            rec?.let { if (!it.preroll && !it.recorder.pauses.paused) it.viewFrames++ }
         }
         val ns = SystemClock.elapsedRealtimeNanos() - t0
         latchNs += t1 - t0
         encodeNs += t3 - t2
         viewNs += t0 + ns - t3
-        rec?.takeIf { !it.preroll }?.let {
+        rec?.takeIf { !it.preroll && !it.recorder.pauses.paused }?.let {
             it.clipMs += ns / 1e6
             it.slowestMs = maxOf(it.slowestMs, ns / 1e6)
         }
@@ -406,7 +416,7 @@ internal class IspRenderer(
             ensureViewTarget(tw, th)
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, viewFbo)
             GLES30.glViewport(0, 0, tw, th)
-            useProgram(out, 2, true) // upside down for GL: its row 0 gets the image's top
+            useProgram(out, 2, true, zoomed(null)) // upside down for GL: its row 0 gets the image's top
             GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
             val glass = backdrop ?: GlassBackdrop().also { backdrop = it }
             val now = SystemClock.elapsedRealtimeNanos()
@@ -429,7 +439,7 @@ internal class IspRenderer(
         }
         clearScreen()
         GLES30.glViewport(letterbox[0], letterbox[1], vw, vh)
-        useProgram(out, rotation, mirror)
+        useProgram(out, rotation, mirror, zoomed(null))
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
         drawFrameMask(letterbox[0], letterbox[1], vw, vh)
     }
@@ -486,8 +496,17 @@ internal class IspRenderer(
         GLES30.glDisable(GLES30.GL_BLEND)
     }
 
-    private fun encodeFrame(rec: Recording, timestamp: Long) {
+    private fun encodeFrame(rec: Recording, captured: Long) {
         if (rec.failed) return
+        // Paused (Recorder.pause): this frame isn't recorded, and after a pause frames move back by
+        // the time paused, as in gl/Renderer and as the audio does. Without it the picture ran on
+        // through a pause while the sound stopped, and the two were apart from there on.
+        val shift = rec.recorder.pauses.shift(captured) ?: return
+        if (shift != rec.shiftNs) {
+            rec.shiftNs = shift
+            rec.lastTimestamp = -1L // the frame interval across the pause isn't a loss
+        }
+        val timestamp = captured - shift
         if (rec.originNs < 0) {
             rec.originNs = timestamp
             rec.recorder.onFirstVideoFrame(timestamp)
@@ -516,7 +535,7 @@ internal class IspRenderer(
         // Half turns baked in like the RAW path (a front camera is upside down in landscape);
         // the frame's centre band of the image (open gate: all of it).
         val keep = rec.keep
-        useProgram(if (rec.bake) 1 else 0, if (rotation == 2) 2 else 0, mirror, floatArrayOf(0f, (1f - keep) / 2f, 1f, keep))
+        useProgram(if (rec.bake) 1 else 0, if (rotation == 2) 2 else 0, mirror, zoomed(floatArrayOf(0f, (1f - keep) / 2f, 1f, keep)))
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
         EGLExt.eglPresentationTimeANDROID(egl.display, rec.surface, timestamp - rec.originNs)
         val s0 = SystemClock.elapsedRealtimeNanos()
