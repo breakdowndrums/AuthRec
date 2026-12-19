@@ -36,6 +36,21 @@ import kotlin.math.roundToInt
 private const val SHEET_PAD_DP = 18
 
 /**
+ * The settings sheet with tabs and one track per row (the default), or the flat list of capsules
+ * it replaced, to compare: adb `--ei settingssheet 0|1`. Read when the layout is built.
+ */
+internal var tabbedSettings = true
+
+/**
+ * adb `--es fakelenses "0.6x,1x,2.6x"`: the lens control drawn for these back lenses instead of the
+ * phone's (a tap only moves the pill), to look at one, three or four lenses on any device.
+ */
+internal var fakeLensLabels: List<String>? = null
+
+/** The tab the settings sheet was left on; it reopens there until the app's process ends. */
+private var lastSettingsTab = 0
+
+/**
  * The Glass layout. Controls live in the black margins beside the 4:3 image where they can:
  * on the right the lenses, the big record button and the EV slider (where the right thumb rests
  * while filming); on the left mode, look, eDR, adjustments and settings. Pro adds a bar along
@@ -70,8 +85,11 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     /** Width of a slider's label: the longest, "LUT strength 100%", is 105 dp. */
     private val sliderLabelW = a.dp(112)
     private val recSize = a.dp(78)
-    /** The record button sits a little below the middle, where the right thumb rests. */
-    private val recTop = screenH / 2 + a.dp(24) - recSize / 2
+    /**
+     * The record button's centre is the screen's middle, level with the EV slider's knob at 0
+     * beside it (it sat 24 dp lower, for the thumb, and looked misaligned: owner, 2026-12-19).
+     */
+    private val recTop = screenH / 2 - recSize / 2
     private val lensTop = a.dp(14)
     /** Width of the ISO / shutter dials (declared before the panels that use it). */
     private val dialWidth = minOf(a.dp(520), imageW - a.dp(60))
@@ -106,7 +124,9 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         contentDescription = "Torch"
     }
     private var lensKeys = emptyList<String>()
-    private val lensChips = mutableMapOf<Int, Button>()
+    /** Which of [fakeLensLabels] is "in use" (their chips are keyed -1, -2, …). */
+    private var fakeLens = -2
+    private val lensChips = mutableMapOf<Int, TextView>()
     /** Back lens to return to from the front camera. */
     private var lastBack: String? = null
 
@@ -438,7 +458,12 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     private val videoRows = mutableListOf<View>()
     private val photoRows = mutableListOf<View>()
     private lateinit var settingsScroll: ScrollView
-    private val settingsSheet: View = buildSettings()
+    /** The sheet is about to open. */
+    private var settingsOpened: () -> Unit = { settingsScroll.scrollTo(0, 0) }
+    /** The tabbed sheet's tabs and page, brought in line with the mode ([update]). */
+    private var settingsSync: () -> Unit = { }
+    private val tabbed = tabbedSettings
+    private val settingsSheet: View = if (tabbed) buildTabbedSettings() else buildSettings()
 
     private val panels: List<View> = listOf(aePanel, isoPanel, shutterPanel, wbPanel, fpsPanel, adjustPanel, settingsSheet, lookSheet)
 
@@ -597,7 +622,6 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         // Right margin: the EV slider against the image, then the lens column / record / flip.
         place(a.exposureSlider, sliderW + ExposureSlider.LABEL_ROOM, (screenH * 0.66f).toInt(), Gravity.CENTER_VERTICAL or end, right = rightColumnW)
         place(recordButton, recSize, recSize, top or end, right = (rightColumnW - recSize) / 2, top = recTop)
-        place(lensColumn, rightColumnW, WRAP_CONTENT, top or end, top = lensTop)
         val roundRight = (rightColumnW - a.dp(46)) / 2
         place(flipButton, a.dp(46), a.dp(46), bottom or end, right = roundRight, bottom = a.dp(18))
         place(pauseButton, a.dp(46), a.dp(46), bottom or end, right = roundRight, bottom = a.dp(18))
@@ -619,7 +643,9 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         // In the middle of its room (a centred view moves by its left margin less its right).
         val shift = (adjustLeft - adjustRight) / 2
         place(adjustPanel, WRAP_CONTENT, WRAP_CONTENT, bottom or centreH, left = maxOf(shift, 0), right = maxOf(-shift, 0), bottom = aboveBar)
-        place(settingsSheet, minOf(a.dp(560), imageW - a.dp(24)), MATCH_PARENT, centreH, top = a.dp(12), bottom = a.dp(12))
+        // Tabbed, it's as tall as the open tab's rows (from the top, so the tabs stay put).
+        if (tabbed) place(settingsSheet, minOf(a.dp(480), imageW - a.dp(24)), WRAP_CONTENT, centreH, top = a.dp(12), bottom = a.dp(12))
+        else place(settingsSheet, minOf(a.dp(560), imageW - a.dp(24)), MATCH_PARENT, centreH, top = a.dp(12), bottom = a.dp(12))
         fitSettingsLines(minOf(a.dp(560), imageW - a.dp(24)))
         // Over the image's left side, beside the column with the Look chip (which stays lit).
         place(lookSheet, minOf(a.dp(320), imageW - a.dp(24)), MATCH_PARENT, start, left = side + a.dp(8), top = a.dp(12), bottom = a.dp(12))
@@ -664,7 +690,6 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
 
         val recCentre = imgBottom + below / 2 + a.dp(10)
         place(recordButton, recSize, recSize, top or centreH, top = recCentre - recSize / 2)
-        place(lensColumn, WRAP_CONTENT, WRAP_CONTENT, top or centreH, top = imgBottom + a.dp(10))
         val beside = w / 2 + recSize / 2  // right of the record button
         val roundLeft = beside + (w - beside - a.dp(46)) / 2
         place(flipButton, a.dp(46), a.dp(46), top or start, left = roundLeft, top = recCentre - a.dp(23))
@@ -689,7 +714,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         curveBox.layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { bottomMargin = a.dp(10) }
         place(adjustPanel, WRAP_CONTENT, WRAP_CONTENT, bottom or centreH, bottom = aboveBar)
         // Both sheets over the image only: across the bands they covered the controls there.
-        place(settingsSheet, w - a.dp(24), imageW, top or centreH, top = imgTop)
+        if (tabbed) place(settingsSheet, w - a.dp(24), WRAP_CONTENT, top or centreH, top = imgTop, bottom = below)
+        else place(settingsSheet, w - a.dp(24), imageW, top or centreH, top = imgTop)
         fitSettingsLines(w - a.dp(24))
         place(lookSheet, w - a.dp(24), imageW, top or centreH, top = imgTop)
     }
@@ -858,7 +884,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         panels.forEach { if (it !== panel) it.visibility = View.GONE }
         if (show && panel === adjustPanel) a.priorityPanelOpen = false
         // From the top each time: it reopened where it was left, with Mode and Resolution out of view.
-        if (show && panel === settingsSheet) settingsScroll.scrollTo(0, 0)
+        if (show && panel === settingsSheet) settingsOpened()
         panel.visibility = if (show) View.VISIBLE else View.GONE
         if (show) kit.reveal(panel)
         update()
@@ -884,6 +910,205 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         }
     }
 
+    /**
+     * The settings sheet (owner, 2026-12-19, of the flat list: "so cluttered and just looks
+     * confusing"): three tabs, each short enough to show whole in landscape. The first is the
+     * mode's own (Video, or Photo in Photo mode), then Picture (what the image is made of) and App.
+     * A row is a name with one track of its values; what opens or does something is a plain list
+     * row under a hairline, the rarely used ones last in App. The mode switch isn't repeated here:
+     * it's on the screen beside the sheet.
+     */
+    private fun buildTabbedSettings(): View {
+        class Page {
+            val content = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
+            /** Scrolls only where a screen is too short for the tab (fading at the edges, as the old sheet). */
+            val scroll = ScrollView(a).apply {
+                isVerticalScrollBarEnabled = false
+                isVerticalFadingEdgeEnabled = true
+                setFadingEdgeLength(a.dp(28))
+                visibility = View.GONE
+                addView(content)
+            }
+        }
+        val video = Page()
+        val photo = Page()
+        val picture = Page()
+        val app = Page()
+        var into = video.content
+        val inset = a.dp(10)
+
+        fun <T> choice(label: String, pro: Boolean, options: List<Pair<String, T>>, current: () -> T,
+                       offered: ((T) -> Boolean)? = null, usable: ((T) -> Boolean)? = null, note: TextView? = null,
+                       pick: (T) -> Unit): View {
+            val (seg, mark) = kit.track(options.map { it.first }) { i -> pick(options[i].second) }
+            val r = LinearLayout(a).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(inset, a.dp(3), inset, a.dp(3))
+                addView(kit.label(label, 13f).apply {
+                    isSingleLine = true
+                    ellipsize = TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = a.dp(8) })
+                addView(seg)
+            }
+            into.addView(r)
+            if (pro) proSettings += r
+            note?.let {
+                it.setPadding(inset, 0, inset, a.dp(4))
+                into.addView(it)
+            }
+            settingsRows += {
+                offered?.let { show -> options.forEachIndexed { i, o -> seg.getChildAt(i).visibility = if (show(o.second)) View.VISIBLE else View.GONE } }
+                usable?.let { can ->
+                    options.forEachIndexed { i, o ->
+                        seg.getChildAt(i).isEnabled = can(o.second)
+                        seg.getChildAt(i).alpha = if (can(o.second)) 1f else 0.4f
+                    }
+                }
+                // Nothing lit where no option can be used (Colour NR with the colour clean-up off).
+                mark(if (usable != null && options.none { usable(it.second) }) -1 else options.indexOfFirst { it.second == current() })
+            }
+            return r
+        }
+        /** A hairline between a tab's options and its actions. */
+        fun divider(pro: Boolean) {
+            val line = View(a).apply { setBackgroundColor(0x1FFFFFFF) }
+            into.addView(line, LinearLayout.LayoutParams(MATCH_PARENT, maxOf(1, a.dp(1) / 2)).apply { setMargins(inset, a.dp(6), inset, a.dp(4)) })
+            if (pro) proSettings += line
+        }
+        fun action(pro: Boolean, text: String, run: () -> Unit) {
+            val r = kit.action(text, run)
+            into.addView(r)
+            if (pro) proSettings += r
+        }
+        fun frame() = choice("Frame", false, CameraActivity.FrameAspect.entries.map { it.label to it }, { a.aspect }) { a.setAspect(it) }
+
+        // Video.
+        val resNote = kit.label("", 11f, dim = true)
+        choice("Resolution", false, listOf("4K open gate" to false, "2K superpixel" to true), {
+            val limit = a.fourKLimit()
+            resNote.text = when {
+                limit == null -> ""
+                !a.fourKOffered() -> "This phone's video encoder takes ${limit.first}×${limit.second} at most here: 2K superpixel " +
+                    "records that with a quarter of the work, so it's used instead of 4K."
+                else -> "4K records at ${limit.first}×${limit.second} on this phone (its video encoder's limit)."
+            }
+            resNote.visibility = if (resNote.text.isEmpty()) View.GONE else View.VISIBLE
+            a.effectiveSuperpixel()
+        }, usable = { it || a.fourKOffered() }, note = resNote) { a.setSuperpixel(it) }
+        // Where the picture comes from (the ISP source, feedback item 114): as in the flat list.
+        val sourceNote = kit.label("", 11f, dim = true)
+        choice("Source", true, CameraActivity.Source.entries.map { it.label to it }, {
+            sourceNote.text = when {
+                !a.ispOffered() -> "ISP needs the camera's own 10-bit HLG video, which this lens doesn't offer."
+                a.source == CameraActivity.Source.ISP -> "The camera's own 10-bit video with your log and look on top: little work for the phone, " +
+                    "but its noise reduction, sharpening and tone are in the picture. Exposure and focus are automatic (EV and the locks work)."
+                else -> ""
+            }
+            sourceNote.visibility = if (sourceNote.text.isEmpty() || a.simple) View.GONE else View.VISIBLE
+            a.source
+        }, usable = { it == CameraActivity.Source.RAW || a.ispOffered() }, note = sourceNote) { a.setSource(it) }
+        frame()
+        choice("Frame rate", false, listOf("24" to 24, "25" to 25, "30" to 30), { a.capture.fps }) { a.setFps(it) }
+        val codecNote = kit.label("", 11f, dim = true)
+        choice("Codec", true, VideoCodec.entries.map { it.label to it }, {
+            codecNote.text = if (a.codec != a.effectiveCodec()) "This phone can't record 10-bit: it records ${a.effectiveCodec().label}." else ""
+            codecNote.visibility = if (codecNote.text.isEmpty() || a.simple) View.GONE else View.VISIBLE
+            a.effectiveCodec()
+        }, usable = { a.codecOffered(it) }, note = codecNote) { a.setCodec(it) }
+        choice("Bitrate (Mbps)", true, (CameraActivity.BITRATES_2K + CameraActivity.BITRATES_4K).distinct().sorted().map { "$it" to it },
+            { a.bitrateMbps }, offered = { it in a.bitrateOptions() }) { a.setBitrate(it) }
+        choice("Audio", false, listOf("On" to true, "Off" to false), { a.audioOn }) { if (it != a.audioOn) a.toggleAudio() }
+
+        // Photo (in the first tab's place in Photo mode).
+        into = photo.content
+        choice("Format", false, listOf("JPEG" to false, "JPEG + RAW" to true), { a.photoRaw }) { a.setPhotoRaw(it) }
+        frame()
+        choice("Colour NR", false, listOf("Off" to 0, "Low" to 1, "Normal" to 2, "High" to 3), { a.photoNr }) { a.setPhotoNr(it) }
+
+        // Picture. Photos always get the full clean-up (Renderer.takePhoto), so its rows are video's.
+        into = picture.content
+        videoRows += choice("Record", true, listOf("Look" to true, "Log" to false), { a.bakeLut }) { a.setBake(it) }
+        choice("Log profile", true, LogProfile.entries.map { it.label to it }, { a.profile }) { a.setProfile(it) }
+        videoRows += choice("Clean-up", true, listOf("Off" to 0, "Pixels" to 1, "+ Colour" to 2, "+ Colour+" to 3), { a.cleanup }) { a.setCleanup(it) }
+        // It's the colour clean-up's: greyed out while Clean-up is Off or Pixels.
+        videoRows += choice("Colour NR", true, listOf("Quality" to false, "Fast" to true), { a.nrFast }, usable = { a.cleanup >= 2 }) { a.setNrFast(it) }
+        // How readily EVO darkens the picture to hold bright surfaces (the chip by eDR switches it on).
+        choice("EVO", false, listOf("Gentle" to 0, "Balanced" to 1, "Strong" to 2, "Extra" to 3), { a.evoStrength }) { a.setEvoStrength(it) }
+        divider(true)
+        action(true, "Import .cube LUT") { a.pickLut() }
+        action(true, "Edit look / make LUT") { a.openLookEditor() }
+
+        // App.
+        into = app.content
+        choice("Haptics", false, listOf("On" to true, "Off" to false), { a.haptics }) { a.setHaptics(it) }
+        choice("Layout", false, listOf("Glass" to false, "Classic" to true), { a.classicUi }) { a.setClassicUi(it) }
+        divider(false)
+        action(false, "Recordings") { a.openRecordings() }
+        action(false, "Lenses") { a.showLensMenu(settingsChip) }
+        divider(false)
+        action(false, "Rescan lenses") { toggle(settingsSheet); a.rescanLenses() }
+        action(false, "Send diagnostics") { a.sendDiagnostics() }
+        action(false, "About & licences") { com.authrec.About.show(a, kit, heldTurn) }
+        into.addView(kit.label("AuthRec ${a.packageManager.getPackageInfo(a.packageName, 0).versionName}", 11f, dim = true).apply {
+            setPadding(inset, a.dp(6), inset, a.dp(2))
+        })
+
+        val pager = SheetPager(a)
+        listOf(video, photo, picture, app).forEach { pager.addView(it.scroll, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)) }
+        fun pageOf(tab: Int) = when (tab) {
+            0 -> if (a.photo) photo else video
+            1 -> picture
+            else -> app
+        }
+        var tab = lastSettingsTab
+        lateinit var markTab: (Int) -> Unit
+        val (tabs, mark) = kit.track(listOf("Video", "Picture", "App"), tabs = true) { i ->
+            val from = tab
+            tab = i
+            lastSettingsTab = i
+            markTab(i)
+            pager.show(pageOf(i).scroll, Integer.signum(i - from), animate = true)
+        }
+        markTab = mark
+        val first = tabs.getChildAt(0) as TextView
+        settingsSync = {
+            val name = if (a.photo) "Photo" else "Video"
+            if (first.text.toString() != name) first.text = name
+            markTab(tab)
+            // The mode changed under the open sheet (its switch is beside it): Video's rows fade to Photo's.
+            pager.show(pageOf(tab).scroll, 0, animate = settingsSheet.visibility == View.VISIBLE)
+        }
+        settingsOpened = { listOf(video, photo, picture, app).forEach { it.scroll.scrollTo(0, 0) } }
+
+        val close = kit.label("✕", 13f).apply {
+            gravity = Gravity.CENTER
+            contentDescription = "Close settings"
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(Glass.TRACK)
+            }
+            setOnClickListener { toggle(settingsSheet) }
+            UiKit.pressAnimation(this)
+        }
+        val header = LinearLayout(a).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(tabs)
+            addView(View(a), LinearLayout.LayoutParams(0, 1, 1f))
+            addView(close, LinearLayout.LayoutParams(a.dp(36), a.dp(36)))
+        }
+        return LinearLayout(a).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GlassDrawable(a.dp(24).toFloat(), solid = true).apply { baseColor = 0x99101418.toInt() }
+            setPadding(a.dp(10), a.dp(10), a.dp(10), a.dp(10))
+            visibility = View.GONE
+            addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = a.dp(6) })
+            addView(pager, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+    }
+
+    /** The flat sheet the tabbed one replaced, kept to compare (adb `settingssheet=0`); to go with the switch. */
     private fun buildSettings(): View {
         val content = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
         fun row(label: String, pro: Boolean, control: View): View {
@@ -944,6 +1169,18 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             resNote.visibility = if (resNote.text.isEmpty()) View.GONE else View.VISIBLE
             a.effectiveSuperpixel()
         }, usable = { it || a.fourKOffered() }, note = resNote) { a.setSuperpixel(it) }
+        val sourceNote = kit.label("", 11f, dim = true)
+        videoRows += sourceNote
+        videoRows += choice("Source", true, CameraActivity.Source.entries.map { it.label to it }, {
+            sourceNote.text = when {
+                !a.ispOffered() -> "ISP needs the camera's own 10-bit HLG video, which this lens doesn't offer."
+                a.source == CameraActivity.Source.ISP -> "The camera's own 10-bit video with your log and look on top: little work for the phone, " +
+                    "but its noise reduction, sharpening and tone are in the picture. Exposure and focus are automatic (EV and the locks work)."
+                else -> ""
+            }
+            sourceNote.visibility = if (sourceNote.text.isEmpty() || a.simple) View.GONE else View.VISIBLE
+            a.source
+        }, usable = { it == CameraActivity.Source.RAW || a.ispOffered() }, note = sourceNote) { a.setSource(it) }
         choice("Frame", false, CameraActivity.FrameAspect.entries.map { it.label to it }, { a.aspect }) { a.setAspect(it) }
         videoRows += choice("Frame rate", false, listOf("24" to 24, "25" to 25, "30" to 30), { a.capture.fps }) { a.setFps(it) }
         val codecNote = kit.label("", 11f, dim = true)
@@ -1070,49 +1307,75 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     }
 
     private fun rebuildLenses() {
-        val order = a.lensOrder().filter { !a.lenses[it].front }
-        val keys = order.map { a.lenses[it].key }
+        val fake = fakeLensLabels
+        val order = fake?.indices?.map { -1 - it } ?: a.lensOrder().filter { !a.lenses[it].front }
+        val keys = fake?.map { "fake $it" } ?: order.map { a.lenses[it].key }
+        fun label(i: Int) = if (i < 0) fake!![-1 - i] else a.lenses[i].label
+        fun pick(i: Int) {
+            if (i < 0) { fakeLens = i; update() } else lensChipTapped(i) // the lens in use while zoomed: back to its whole frame
+        }
         if (keys == lensKeys && lensChips.size == order.size) return
         lensKeys = keys
         lensColumn.reset()
         lensColumn.removeAllViews()
         lensChips.clear()
-        // Upright: one row over the record button.
-        lensColumn.orientation = if (upright) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-        if (upright) {
-            order.forEachIndexed { k, i ->
-                val chip = roundChip(lensChipText(a.lenses[i].label)) { lensChipTapped(i) }
-                chip.setOnLongClickListener { a.showLensMenu(it); true }
-                zoomDrag(chip)
-                lensChips[i] = chip
-                lensColumn.addView(chip, LinearLayout.LayoutParams(a.dp(44), a.dp(44)).apply { if (k > 0) marginStart = a.dp(10) })
-            }
-            if (order.isEmpty()) lensColumn.addView(kit.button("Lens") { a.showLensMenu(lensColumn) })
+        val imgBottom = side + imageW  // upright: the image's lower edge
+        if (order.isEmpty()) {
+            lensColumn.background = null
+            lensColumn.setPadding(0, 0, 0, 0)
+            lensColumn.addView(kit.button("Lens") { a.showLensMenu(lensColumn) })
+            if (upright) place(lensColumn, WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = imgBottom + a.dp(10))
+            else place(lensColumn, rightColumnW, WRAP_CONTENT, Gravity.TOP or Gravity.END, top = lensTop)
             return
         }
-        // The chips fit between the top edge and the record button, keeping a clear gap above it so
-        // a lens tap can't land on record. A short screen (15 Ultra: ~384 dp tall) or a fourth back
-        // lens would squeeze one column below a comfortable size, so then they go two abreast.
-        val gap = a.dp(7)
-        val room = recTop - a.dp(16) - lensTop
-        val n = order.size.coerceAtLeast(1)
-        val cols = if (n == 1 || room / n - gap >= a.dp(40)) 1 else 2
-        val rows = (n + cols - 1) / cols
-        val size = minOf(a.dp(44), room / rows - gap, (rightColumnW - gap) / cols - gap)
-        order.chunked(cols).forEach { rowLenses ->
-            val row = LinearLayout(a).apply { orientation = LinearLayout.HORIZONTAL }
-            rowLenses.forEachIndexed { k, i ->
-                val chip = roundChip(lensChipText(a.lenses[i].label)) { lensChipTapped(i) }
-                chip.setOnLongClickListener { a.showLensMenu(it); true }
-                zoomDrag(chip)
-                lensChips[i] = chip
-                row.addView(chip, LinearLayout.LayoutParams(size, size).apply { if (k > 0) marginStart = gap })
-            }
-            lensColumn.addView(row, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { bottomMargin = gap })
+        // One track with the lenses as its segments and the pill sliding between them (the
+        // settings rows' control, top-level here: one glass shape instead of a chip per lens).
+        // No gaps, so three fit one column above the record button now that it sits in the
+        // middle: X14 131 dp of room, 15 Ultra 123. The room ends 16 dp above the button, so a
+        // lens tap can't land on record. Segments under 36 dp (a fourth back lens) go two abreast.
+        val pad = a.dp(3)
+        val n = order.size
+        val cols: Int
+        val cellW: Int
+        val cellH: Int
+        if (upright) {
+            // A row over the record button.
+            cols = n
+            cellW = minOf(a.dp(48), (screenH - a.dp(48) - 2 * pad) / n)
+            cellH = a.dp(40)
+        } else {
+            val room = recTop - a.dp(16) - lensTop - 2 * pad
+            cols = if (room / n >= a.dp(36)) 1 else 2
+            cellW = minOf(a.dp(46), (rightColumnW - a.dp(8) - 2 * pad) / cols)
+            cellH = minOf(a.dp(44), room / ((n + cols - 1) / cols))
         }
-        if (order.isEmpty()) {
-            lensColumn.addView(kit.button("Lens") { a.showLensMenu(lensColumn) })
+        lensColumn.orientation = if (upright) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        lensColumn.background = GlassDrawable((minOf(cellW, cellH) / 2 + pad).toFloat()).apply { baseColor = Glass.TRACK }
+        lensColumn.setPadding(pad, pad, pad, pad)
+        fun cell(i: Int) = TextView(a).apply {
+            text = lensChipText(label(i))
+            textSize = 13f
+            setTextColor(Glass.TEXT)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setShadowLayer(3f, 0f, 1f, 0x80000000.toInt())
+            gravity = Gravity.CENTER
+            maxLines = 1
+            setOnClickListener { pick(i) }
+            setOnLongClickListener { a.showLensMenu(it); true }
+            UiKit.pressAnimation(this)
+            if (i >= 0) zoomDrag(this)
+            lensChips[i] = this
         }
+        if (cols == 1 || upright) order.forEach { lensColumn.addView(cell(it), LinearLayout.LayoutParams(cellW, cellH)) }
+        else order.chunked(cols).forEach { rowLenses ->
+            lensColumn.addView(LinearLayout(a).apply {
+                orientation = LinearLayout.HORIZONTAL
+                rowLenses.forEach { addView(cell(it), LinearLayout.LayoutParams(cellW, cellH)) }
+            }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        }
+        val trackW = cols * cellW + 2 * pad
+        if (upright) place(lensColumn, WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = imgBottom + a.dp(10))
+        else place(lensColumn, WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END, right = (rightColumnW - trackW) / 2, top = lensTop)
     }
 
     private fun flipCamera() {
@@ -1169,10 +1432,13 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         rebuildLenses()
         val current = a.lenses.getOrNull(a.lensIndex)
         if (current != null && !current.front) lastBack = current.key
-        // While recording the chips stay live: the zoom drag, and a lens change inside the clip.
-        lensChips.values.forEach { it.isEnabled = (!busy || recording) && !a.scanning }
+        // While recording the lenses stay live: the zoom drag, and a lens change inside the clip.
+        lensChips.values.forEach {
+            it.isEnabled = (!busy || recording) && !a.scanning
+            it.alpha = if (it.isEnabled) 1f else 0.45f
+        }
         // The accent pill rides from the old lens to the new one (none on the front camera).
-        lensColumn.select(lensChips[a.lensIndex])
+        lensColumn.select(lensChips[if (fakeLensLabels != null) fakeLens else a.lensIndex])
         onZoom()
         flipButton.visibility = if (a.lenses.any { it.front } && !recording) View.VISIBLE else View.GONE
         kit.setOn(flipButton, current?.front == true)
@@ -1261,6 +1527,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         sync(dehazeBar, a.photoDehaze + 100)
 
         // Settings.
+        settingsSync()
         settingsRows.forEach { it() }
         proSettings.forEach { it.visibility = if (pro) View.VISIBLE else View.GONE }
         // After the rows' own updates (the resolution note shows itself when it has something to say).

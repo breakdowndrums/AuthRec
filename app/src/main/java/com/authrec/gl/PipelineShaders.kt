@@ -134,7 +134,7 @@ internal object PipelineShaders {
      * The view half of the pipeline (eDR, LUT input conversion, tetrahedral LUT, saturation and
      * vibrance), pasted into the develop shader after its declarations.
      */
-    private val viewCommon = """
+    internal val viewCommon = """
         layout(binding = 1) uniform mediump sampler3D uLut;
 
         uniform bool uWriteLog;      // the clean log image is wanted (recording log, or a capture)

@@ -61,6 +61,15 @@
             android:label="AuthRec Recordings"
             android:screenOrientation="landscape"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
+        <!-- The ISP source as a prototype (HLG from the camera's ISP + the look), adb only: see IspLabActivity. -->
+        <activity
+            android:name=".isp.IspLabActivity"
+            android:exported="true"
+            android:taskAffinity="com.authrec.isplab"
+            android:label="AuthRec ISP lab"
+            android:launchMode="singleTask"
+            android:screenOrientation="landscape"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
         <activity
             android:name=".bench.BenchActivity"
             android:exported="true"

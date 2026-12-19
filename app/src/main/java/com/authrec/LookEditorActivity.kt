@@ -61,7 +61,6 @@ import com.authrec.ui.DialBar
 import com.authrec.ui.Glass
 import com.authrec.ui.GlassDialog
 import com.authrec.ui.GlassDrawable
-import com.authrec.ui.SelectionLayout
 import com.authrec.ui.UiKit
 import com.authrec.ui.dp
 import org.json.JSONObject
@@ -621,41 +620,8 @@ class LookEditorActivity : Activity() {
         }
     }
 
-    /**
-     * A choice as one shape: a dark track, the chosen cell on a pill that slides. The settings
-     * sheet's `UiKit.track` on the branch that has it (`claude/settings-tabs-e33286`); once that is
-     * on main this goes and the kit's is called. [tabs]: larger, the pill grey (it navigates).
-     */
-    private fun track(options: List<String>, tabs: Boolean, onPick: (Int) -> Unit): Pair<SelectionLayout, (Int) -> Unit> {
-        val row = SelectionLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            if (tabs) color = TAB_PILL
-            background = GradientDrawable().apply {
-                setColor(0x47000000)
-                cornerRadius = dp(40).toFloat()
-            }
-            setPadding(dp(3), dp(3), dp(3), dp(3))
-        }
-        val cells = options.mapIndexed { i, o ->
-            TextView(this).apply {
-                text = o
-                textSize = if (tabs) 13f else 12f
-                setTextColor(Glass.TEXT_DIM)
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                gravity = Gravity.CENTER
-                maxLines = 1 // not isSingleLine: a centred one scrolls itself away and the pill follows
-                setPadding(dp(if (tabs) 15 else 11), dp(if (tabs) 7 else 6), dp(if (tabs) 15 else 11), dp(if (tabs) 7 else 6))
-                setOnClickListener { onPick(i) }
-                UiKit.pressAnimation(this)
-            }.also { row.addView(it, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)) }
-        }
-        val mark: (Int) -> Unit = { chosen ->
-            row.select(cells.getOrNull(chosen))
-            cells.forEachIndexed { i, c -> c.setTextColor(if (i == chosen) Glass.TEXT else Glass.TEXT_DIM) }
-        }
-        return row to mark
-    }
+    /** The settings sheet's track ([UiKit.track]): the chosen cell on a pill that slides; [tabs]: the light pill. */
+    private fun track(options: List<String>, tabs: Boolean, onPick: (Int) -> Unit) = kit.track(options, tabs, onPick)
 
     /** Every control shows [params] again. */
     private fun refresh(render: Boolean = true) {
@@ -1087,7 +1053,6 @@ class LookEditorActivity : Activity() {
         private const val REQ_CLIP = 1
         private const val ROW = 38
         private const val LABEL = 96
-        private const val TAB_PILL = 0xFF4C5158.toInt()
         private const val WARM = 0xFFFFB45C.toInt()
         private const val COOL = 0xFF6FB6FF.toInt()
         private const val GREEN = 0xFF7BE08A.toInt()
