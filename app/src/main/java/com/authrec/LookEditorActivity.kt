@@ -662,7 +662,7 @@ class LookEditorActivity : Activity() {
         setPadding(dp(12), 0, dp(12), 0)
         background = StateListDrawable().apply {
             addState(intArrayOf(android.R.attr.state_pressed), GradientDrawable().apply {
-                setColor(0x1FFFFFFF)
+                setColor(Glass.PRESSED)
                 cornerRadius = dp(12).toFloat()
             })
             addState(intArrayOf(), ColorDrawable(Color.TRANSPARENT))
@@ -708,6 +708,7 @@ class LookEditorActivity : Activity() {
 
     /** The picture the look is judged on: a frame of a clip instead of the camera's, and the log it is in. */
     private fun askFrame() {
+        var dialog: Dialog? = null
         val (profiles, markProfile) = track(LogProfile.entries.map { it.label }, tabs = false) { i ->
             profile = LogProfile.entries[i]
             profileMark(i)
@@ -728,11 +729,17 @@ class LookEditorActivity : Activity() {
                 addView(kit.label("Frame's log", 13f), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 addView(profiles)
             }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) })
+            // It opens something: a row with a chevron, as in the settings sheet.
+            addView(kit.action("Frame from a clip…") {
+                dialog?.dismiss()
+                pickClip()
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                topMargin = dp(8)
+                marginStart = -dp(10)
+                marginEnd = -dp(10)
+            })
         }
-        GlassDialog.show(this, kit, content, listOf(
-            GlassDialog.Action("Frame from a clip…") { pickClip() },
-            GlassDialog.Action("Done", main = true),
-        ))
+        dialog = GlassDialog.show(this, kit, content, listOf(GlassDialog.Action("Done", main = true)))
     }
     private var profileMark: (Int) -> Unit = {}
 
