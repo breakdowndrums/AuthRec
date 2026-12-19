@@ -35,6 +35,9 @@ import kotlin.math.roundToInt
 /** The settings sheet's side padding (dp). */
 private const val SHEET_PAD_DP = 18
 
+/** How long the zoom ruler stays after the finger lifts, before it fades out. */
+private const val RULER_HOLD_MS = 700L
+
 /**
  * The settings sheet with tabs and one track per row (the default), or the flat list of capsules
  * it replaced, to compare: adb `--ei settingssheet 0|1`. Read when the layout is built.
@@ -126,7 +129,16 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     private var lensKeys = emptyList<String>()
     /** Which of [fakeLensLabels] is "in use" (their chips are keyed -1, -2, …). */
     private var fakeLens = -2
+    /** The digital zoom a drag sets on [fakeLensLabels]' lens in use (nothing behind it: for the ruler and the chip's label). */
+    private var fakeZoom = 1f
     private val lensChips = mutableMapOf<Int, TextView>()
+    /** Beside the lens track while a drag along it zooms; [rulerShown] is how far it has faded in. */
+    private val zoomRuler = ZoomRuler(a).apply { visibility = View.GONE }
+    private var rulerShown = 0f
+    private var rulerFade: ValueAnimator? = null
+    private val hideRuler = Runnable { fadeRuler(false) }
+    /** The back lenses' factors and names, the ruler's marks ([rebuildLenses]). */
+    private var rulerMarks: List<Pair<Float, String>> = emptyList()
     /** Back lens to return to from the front camera. */
     private var lastBack: String? = null
 
@@ -527,7 +539,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         addView(controls, FrameLayout.LayoutParams(screenW, screenH, Gravity.CENTER))
         // Back to front. The REC pill sits in the mode switch's place (locked while recording):
         // over the image it covered Pro's statistics (owner, 2026-10-21).
-        listOf(a.info, recPill, hint, modeBox, leftColumn, settingsChip, a.exposureSlider, recordButton, lensColumn,
+        listOf(a.info, recPill, hint, modeBox, leftColumn, settingsChip, a.exposureSlider, zoomRuler, recordButton, lensColumn,
             flipButton, pauseButton, snapButton, mirrorButton, torchButton, proBarScroll,
             aePanel, isoPanel, shutterPanel, wbPanel, fpsPanel, a.focusBar, a.priorityPanel, adjustPanel, settingsSheet, lookSheet,
         ).forEach { controls.addView(it) }
@@ -576,6 +588,10 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         val h = if (upright) screenW else screenH
         controls.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.CENTER)
         controls.rotation = -turn.toFloat()
+        // The ruler steps the control it covers back while it shows; that one may change with the pose.
+        rulerFade?.cancel()
+        zoomRuler.removeCallbacks(hideRuler)
+        setRulerShown(0f)
         if (upright) arrangeUpright(w, h) else arrangeLandscape()
         lensKeys = emptyList()
         rebuildLenses()
@@ -1260,8 +1276,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
 
     /**
      * A drag that starts on a lens chip zooms: along the chips (up in landscape, towards the end
-     * of the row upright), a doubling every 90 dp. A touch that stays put is still the chip's tap
-     * or long press.
+     * of the row upright), a doubling every 90 dp, with the zoom ruler up beside the track until
+     * shortly after the finger lifts. A touch that stays put is still the chip's tap or long press.
      */
     @android.annotation.SuppressLint("ClickableViewAccessibility")
     private fun zoomDrag(chip: View) {
@@ -1289,13 +1305,17 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
                         v.cancelLongPress()
                         v.isPressed = false
                         v.parent?.requestDisallowInterceptTouchEvent(true)
+                        fadeRuler(true)
                     }
                     if (dragging) {
-                        a.zoomBy(Math.pow(2.0, ((d - last) / a.dp(90)).toDouble()).toFloat())
+                        zoomBy(Math.pow(2.0, ((d - last) / a.dp(90)).toDouble()).toFloat())
                         last = d
                     }
                 }
-                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> v.animate().scaleX(1f).scaleY(1f).setDuration(140).start()
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(140).start()
+                    if (dragging) zoomRuler.postDelayed(hideRuler, RULER_HOLD_MS)
+                }
             }
             // A drag keeps the touch from becoming the chip's click.
             dragging
@@ -1303,10 +1323,83 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     }
 
     override fun onZoom() {
+        val fake = fakeLensLabels
         lensChips.forEach { (i, chip) ->
-            val text = if (i == a.lensIndex && a.zoom > 1.005f) a.zoomLabel() else lensChipText(a.lenses.getOrNull(i)?.label ?: return@forEach)
+            val text = when {
+                fake != null -> if (i == fakeLens && fakeZoom > 1.005f) zoomText(fakeTotal()) else lensChipText(fake.getOrNull(-1 - i) ?: return@forEach)
+                i == a.lensIndex && a.zoom > 1.005f -> a.zoomLabel()
+                else -> lensChipText(a.lenses.getOrNull(i)?.label ?: return@forEach)
+            }
             if (chip.text != text) chip.text = text
         }
+        if (zoomRuler.visibility == View.VISIBLE || rulerFade?.isRunning == true) updateRuler()
+    }
+
+    private fun zoomBy(factor: Float) = if (fakeLensLabels != null) fakeZoomBy(factor) else a.zoomBy(factor)
+
+    /** "2.6x" → 2.6, as [CameraActivity.lensFactor] reads a lens's label. */
+    private fun factorOf(label: String) = label.substringBefore('x').trim().toFloatOrNull()?.takeIf { it > 0f } ?: 1f
+
+    private fun zoomText(total: Float) = (if (total >= 9.95f) "%.0f×" else "%.1f×").format(total)
+
+    private fun fakeTotal() = factorOf(fakeLensLabels?.getOrNull(-1 - fakeLens) ?: "1x") * fakeZoom
+
+    /**
+     * adb fakelenses: a drag zooms the drawn lenses as the camera would, handing over to the
+     * longest lens the zoom has reached (no camera changes), so the ruler can be looked at anywhere.
+     */
+    private fun fakeZoomBy(factor: Float) {
+        val factors = fakeLensLabels?.map { factorOf(it) } ?: return
+        val total = (fakeTotal() * factor).coerceIn(factors.min(), factors.max() * CameraActivity.MAX_ZOOM)
+        val i = factors.indices.filter { factors[it] <= total * 1.0001f }.maxByOrNull { factors[it] } ?: factors.indices.minBy { factors[it] }
+        fakeLens = -1 - i
+        fakeZoom = total / factors[i]
+        lensColumn.select(lensChips[fakeLens])
+        onZoom()
+    }
+
+    /** The ruler fades in as a drag starts and out [RULER_HOLD_MS] after it ends. */
+    private fun fadeRuler(show: Boolean) {
+        zoomRuler.removeCallbacks(hideRuler)
+        val target = if (show) 1f else 0f
+        if (rulerShown == target && rulerFade?.isRunning != true) return
+        if (show) updateRuler()
+        rulerFade?.cancel()
+        rulerFade = ValueAnimator.ofFloat(rulerShown, target).apply {
+            duration = if (show) 140 else 280
+            addUpdateListener { setRulerShown(it.animatedValue as Float) }
+            start()
+        }
+    }
+
+    /**
+     * The ruler at [f] (0..1), and the control it lies over stepped back as much: the EV slider
+     * beside the track in landscape (the readout sits over its top), upright the Pro bar along the
+     * image's foot. Neither is in use while a finger zooms on the track.
+     */
+    private fun setRulerShown(f: Float) {
+        rulerShown = f
+        zoomRuler.alpha = f
+        a.exposureSlider.alpha = if (upright) 1f else 1f - f
+        proBarScroll.alpha = if (upright) 1f - f else 1f
+        zoomRuler.visibility = if (f > 0f) View.VISIBLE else View.GONE
+    }
+
+    private fun updateRuler() {
+        if (fakeLensLabels != null) {
+            val f = rulerMarks.map { it.first }
+            val total = fakeTotal()
+            // A 24 mm main lens, as most phones have.
+            zoomRuler.set(total, 24f * total, f.minOrNull() ?: 1f, (f.maxOrNull() ?: 1f) * CameraActivity.MAX_ZOOM, rulerMarks)
+            return
+        }
+        val cur = a.lenses.getOrNull(a.lensIndex) ?: return
+        val own = a.lensFactor(cur)
+        // With "Zoom changes lens" the drum runs over every back lens; else over this one's zoom only.
+        val all = a.zoomLens && !cur.front && rulerMarks.size > 1
+        val from = if (all) rulerMarks.minOf { it.first } else own
+        val to = (if (all) rulerMarks.maxOf { it.first } else own) * CameraActivity.MAX_ZOOM
+        zoomRuler.set(a.zoomTotal(), a.zoomEquivMm(), from, to, if (cur.front) emptyList() else rulerMarks)
     }
 
     private fun rebuildLenses() {
@@ -1315,13 +1408,14 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         val keys = fake?.map { "fake $it" } ?: order.map { a.lenses[it].key }
         fun label(i: Int) = if (i < 0) fake!![-1 - i] else a.lenses[i].label
         fun pick(i: Int) {
-            if (i < 0) { fakeLens = i; update() } else lensChipTapped(i) // the lens in use while zoomed: back to its whole frame
+            if (i < 0) { fakeLens = i; fakeZoom = 1f; update() } else lensChipTapped(i) // the lens in use while zoomed: back to its whole frame
         }
         if (keys == lensKeys && lensChips.size == order.size) return
         lensKeys = keys
         lensColumn.reset()
         lensColumn.removeAllViews()
         lensChips.clear()
+        rulerMarks = order.map { factorOf(label(it)) to lensChipText(label(it)) }
         val imgBottom = side + imageW  // upright: the image's lower edge
         if (order.isEmpty()) {
             lensColumn.background = null
@@ -1366,7 +1460,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             setOnClickListener { pick(i) }
             setOnLongClickListener { a.showLensMenu(it); true }
             UiKit.pressAnimation(this)
-            if (i >= 0) zoomDrag(this)
+            zoomDrag(this)
             lensChips[i] = this
         }
         if (cols == 1 || upright) order.forEach { lensColumn.addView(cell(it), LinearLayout.LayoutParams(cellW, cellH)) }
@@ -1379,6 +1473,22 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         val trackW = cols * cellW + 2 * pad
         if (upright) place(lensColumn, WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = imgBottom + a.dp(10))
         else place(lensColumn, WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END, right = (rightColumnW - trackW) / 2, top = lensTop)
+
+        // The zoom ruler, against the track on the side the thumb isn't: upright a row over it (on
+        // the image's foot, where the Pro bar steps back), its mark over the track's middle; in
+        // landscape a column on its left (over the EV slider's top, which steps back), its mark
+        // level with the track's middle and its foot clear of the record button (the top may run
+        // off the screen: the drum fades out there anyway).
+        zoomRuler.vertical = !upright
+        if (upright) {
+            val h = a.dp(78)
+            place(zoomRuler, minOf(screenH - a.dp(24), a.dp(340)), h, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = imgBottom + a.dp(9) - h)
+        } else {
+            val trackH = (n + cols - 1) / cols * cellH + 2 * pad
+            val mid = lensTop + trackH / 2
+            val half = recTop - a.dp(6) - mid
+            place(zoomRuler, a.dp(78), 2 * half, Gravity.TOP or Gravity.END, right = (rightColumnW - trackW) / 2 + trackW + a.dp(2), top = mid - half)
+        }
     }
 
     private fun flipCamera() {

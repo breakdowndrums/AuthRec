@@ -2283,11 +2283,17 @@ class CameraActivity : Activity() {
     private var lensHandoverMs = 0L
 
     /** The lens's own factor as its label has it ("2.6x" → 2.6; the front camera and unnumbered lenses 1). */
-    private fun lensFactor(l: Lens) = l.label.substringBefore('x').trim().toFloatOrNull()?.takeIf { it > 0f } ?: 1f
+    internal fun lensFactor(l: Lens) = l.label.substringBefore('x').trim().toFloatOrNull()?.takeIf { it > 0f } ?: 1f
 
-    /** The zoom as the chips show it: the lens's factor times the digital zoom ("3.4×"). */
+    /** The lens's factor times the digital zoom: 3.4 on the 2.6x at 1.3. */
+    internal fun zoomTotal() = (lenses.getOrNull(lensIndex)?.let { lensFactor(it) } ?: 1f) * zoom
+
+    /** The picture's 35 mm equivalent focal length: the lens's times the digital zoom (null without a lens). */
+    internal fun zoomEquivMm() = lenses.getOrNull(lensIndex)?.let { it.equivFocalMm * zoom }
+
+    /** The zoom as the chips show it ("3.4×"). */
     internal fun zoomLabel(): String {
-        val total = (lenses.getOrNull(lensIndex)?.let { lensFactor(it) } ?: 1f) * zoom
+        val total = zoomTotal()
         return (if (total >= 9.95f) "%.0f×" else "%.1f×").format(total)
     }
 
