@@ -1,13 +1,30 @@
 package com.authrec
 
-import com.authrec.ui.dp
 import android.app.Activity
-import android.app.AlertDialog
+import android.app.Dialog
 import android.content.ContentValues
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.LinearGradient
+import android.graphics.Matrix
+import android.graphics.Outline
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.RectF
+import android.graphics.RenderEffect
+import android.graphics.Shader
+import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
@@ -16,51 +33,104 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.provider.MediaStore
+import android.text.TextUtils
+import android.view.Gravity
 import android.view.MotionEvent
+import android.view.OrientationEventListener
+import android.view.View
+import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.ViewOutlineProvider
 import android.view.WindowInsets
-import android.widget.Button
-import android.widget.CompoundButton
+import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
-import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import com.authrec.color.LogProfile
 import com.authrec.color.Look
 import com.authrec.color.LookParams
 import com.authrec.color.Looks
-import com.authrec.color.LogProfile
+import com.authrec.ui.DialBar
+import com.authrec.ui.Glass
+import com.authrec.ui.GlassDialog
+import com.authrec.ui.GlassDrawable
+import com.authrec.ui.SelectionLayout
+import com.authrec.ui.UiKit
+import com.authrec.ui.dp
+import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 
 /**
- * Simple look editor: shows a log frame (grabbed from the camera or from a clip) through the
- * look being edited, with a handful of sliders. Saving stores an editable look for the app and
- * exports a .cube for the frame's log profile to Download/AuthRec (for Resolve and friends).
- * Press and hold the image to compare with the plain Rec.709 view.
+ * The look editor: a log frame (grabbed from the camera, or from a clip) shown through the look
+ * being made, and the look's parameters on a glass panel beside it (under it with the phone
+ * upright), a tab per kind: Tone, Colour, Toning (split toning), Mixer. Save stores an editable
+ * look for the app and, unless switched off there, a .cube for a log profile in Download/AuthRec
+ * (for Resolve and friends). Press and hold the picture to compare with the plain Rec.709 view.
+ *
+ * Opened with [EXTRA_SAMPLE] (the frame) and [EXTRA_PROFILE] (its log), on [EXTRA_LOOK] (a
+ * `.look.json` anywhere: one from the app's looks is edited, any other is a start) or
+ * [EXTRA_PRESET] (a built-in's name); hands back [EXTRA_LOOK], the saved file.
+ *
+ * Rebuilt in the Glass look in 2026-12 (the one before: [OldLookEditorActivity]). What changed
+ * besides the paint: sliders move from where they were instead of jumping to the finger (the old
+ * list scrolled under the same finger), stop at their neutral value and go back to it on a
+ * double-tap; one step back (Undo) for everything, Reset and "Start from" included; a list to
+ * start from instead of a button that stepped through the built-ins; the .cube's log profile is
+ * asked at Save instead of being whatever "Frame is" said; leaving with changes asks first.
  */
 class LookEditorActivity : Activity() {
 
     private var profile = LogProfile.APPLE_LOG
     private var params = LookParams()
     private var lookName = "My look"
-    private var presetIndex = 0
+    /** The saved look this is an edit of (a file among the app's looks), or null: a new one. */
+    private var openedFile: File? = null
+    /** What Save would write nothing new over: the parameters as opened or as last saved. */
+    private var cleanParams = params
+    private val undo = ArrayDeque<LookParams>()
+    /** The parameters when a gesture began: pushed to [undo] at its end if it changed anything. */
+    private var gestureStart: LookParams? = null
 
+    private val kit by lazy { UiKit(this, glass = true) }
+    private val style by lazy { intent.getStringExtra(EXTRA_STYLE).orEmpty().split('+', ',') }
+    private val asList get() = "list" in style
+    private val ambientOn get() = "black" !in style
+
+    private lateinit var root: FrameLayout
+    private lateinit var frame: LinearLayout
+    private lateinit var pictureBox: FrameLayout
     private lateinit var image: ImageView
+    private lateinit var ambient: ImageView
     private lateinit var hint: TextView
-    private lateinit var profileButton: Button
-    private lateinit var sliderPanel: LinearLayout
-    private val sliders = mutableListOf<() -> Unit>() // refreshers, after params change wholesale
+    private lateinit var panel: LinearLayout
+    private lateinit var title: TextView
+    private lateinit var undoButton: View
+    private lateinit var scroll: ScrollView
+    private lateinit var pager: ViewGroup
+    private var pages = listOf<View>()
+    private var markTab: (Int) -> Unit = {}
+    private var tab = 0
+    /** Refreshers of every control, for when the parameters change wholesale. */
+    private val controls = mutableListOf<() -> Unit>()
 
     private var source: IntArray? = null
     private var sourceW = 0
     private var sourceH = 0
-    private var output: Bitmap? = null
+    /** A quarter of the pixels, shown while a slider is dragged. */
+    private var small: IntArray? = null
+    private var smallW = 0
+    private var smallH = 0
     private var showingBefore = false
+    private var dragging = false
 
     private val worker = HandlerThread("look-preview").apply { start() }
     private val workerHandler = Handler(worker.looper)
@@ -69,24 +139,69 @@ class LookEditorActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        intent.getStringExtra(EXTRA_PROFILE)?.let { profile = LogProfile.valueOf(it) }
+        // The way up the camera's screen was; from then on the phone's pose (below), where the camera's does.
+        requestedOrientation = intent.getIntExtra(EXTRA_ORIENTATION, ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE)
+        intent.getStringExtra(EXTRA_PROFILE)?.let { name -> runCatching { LogProfile.valueOf(name) }.onSuccess { profile = it } }
         intent.getStringExtra(EXTRA_LOOK)?.let { path ->
             runCatching { Look.load(File(path)) }.onSuccess {
                 params = it.params
                 lookName = it.name
+                // A look from elsewhere (a generated one in the cache) is a new look here.
+                if (File(path).parentFile?.absolutePath == lutDir().absolutePath) openedFile = File(path)
             }
         }
         intent.getStringExtra(EXTRA_PRESET)?.let { name ->
-            Looks.presets.indexOfFirst { it.name == name }.takeIf { it >= 0 }?.let {
-                presetIndex = it
-                params = Looks.presets[it].params
-                lookName = "${Looks.presets[it].name} (mine)"
+            Looks.presets.firstOrNull { it.name == name }?.let {
+                params = it.params
+                lookName = "${it.name} (mine)"
             }
         }
+        cleanParams = params
+        savedInstanceState?.let { s ->
+            s.getString("params")?.let { runCatching { params = LookParams.fromJson(JSONObject(it)) } }
+            s.getString("clean")?.let { runCatching { cleanParams = LookParams.fromJson(JSONObject(it)) } }
+            lookName = s.getString("name", lookName)
+            s.getString("profile")?.let { name -> runCatching { LogProfile.valueOf(name) }.onSuccess { profile = it } }
+            mixBand = s.getInt("band", mixBand)
+            tab = s.getInt("tab", 0)
+        }
+        window.apply {
+            setDecorFitsSystemWindows(false)
+            attributes = attributes.apply { layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS }
+        }
         buildUi()
-        window.insetsController?.hide(WindowInsets.Type.systemBars())
-        intent.getStringExtra(EXTRA_SAMPLE)?.let { path -> BitmapFactory.decodeFile(path)?.let { setSample(it) } }
-        if (source == null) hint.text = "No frame yet: tap \"Clip frame\", or open the editor from the camera to grab the live image."
+        // (After the content view: the window has no decor, and so no controller, before it.)
+        window.insetsController?.apply {
+            hide(WindowInsets.Type.systemBars())
+            systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+        arrange()
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) { leave() }
+        }
+        val turn = intent.getIntExtra(EXTRA_TURN, 0)
+        intent.getStringExtra(EXTRA_SAMPLE)?.let { path -> BitmapFactory.decodeFile(path)?.let { setSample(it, turn) } }
+        if (source == null) say("No frame yet: \"Frame…\" takes one from a clip", stay = true)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("params", params.toJson().toString())
+        outState.putString("clean", cleanParams.toJson().toString())
+        outState.putString("name", lookName)
+        outState.putString("profile", profile.name)
+        outState.putInt("band", mixBand)
+        outState.putInt("tab", tab)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (intent.getBooleanExtra(EXTRA_FOLLOW_POSE, false) && poseListener.canDetectOrientation()) poseListener.enable()
+    }
+
+    override fun onPause() {
+        poseListener.disable()
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -94,217 +209,604 @@ class LookEditorActivity : Activity() {
         super.onDestroy()
     }
 
-    // ---- UI ----
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() = leave()
 
-    private fun button(text: String, onClick: () -> Unit) = Button(this).apply {
-        this.text = text
-        isAllCaps = false
-        textSize = 12f
-        setOnClickListener { onClick() }
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        arrange()
     }
 
+    // ---- Pose: the screen turns with the phone, as the camera's does ----
+
+    private var heldDegrees = -1
+    private val applyPose = Runnable {
+        val want = when (heldDegrees) {
+            0 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            90 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+            180 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
+            270 -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            else -> return@Runnable
+        }
+        if (requestedOrientation != want) requestedOrientation = want
+    }
+    private val poseListener by lazy {
+        object : OrientationEventListener(this) {
+            override fun onOrientationChanged(degrees: Int) {
+                if (degrees == ORIENTATION_UNKNOWN) return // flat: as it is
+                val snapped = ((degrees + 45) / 90 % 4) * 90
+                // Near a diagonal the pose stays (the camera's rule), and it has to hold a moment.
+                val off = abs(((degrees - heldDegrees + 540) % 360) - 180)
+                if ((heldDegrees < 0 || off > 60) && snapped != heldDegrees) {
+                    heldDegrees = snapped
+                    main.removeCallbacks(applyPose)
+                    main.postDelayed(applyPose, 250)
+                }
+            }
+        }
+    }
+
+    // ---- Screen ----
+
+    private fun lutDir() = File(getExternalFilesDir(null), "luts").apply { mkdirs() }
+
     private fun buildUi() {
+        // Behind everything, the picture itself, blurred far and dark: something for the glass to
+        // sit on that follows the grade (the camera's panels have the live image there).
+        ambient = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setRenderEffect(RenderEffect.createBlurEffect(dp(60).toFloat(), dp(60).toFloat(), Shader.TileMode.MIRROR))
+            alpha = 0.45f
+            visibility = if (ambientOn) View.VISIBLE else View.GONE
+        }
         image = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
-            setBackgroundColor(Color.BLACK)
             setOnTouchListener { _, e ->
                 when (e.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> { showingBefore = true; render() }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { showingBefore = false; render() }
+                    MotionEvent.ACTION_DOWN -> { showingBefore = true; render(); showHint() }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { showingBefore = false; render(); showHint() }
                 }
                 true
             }
         }
-        hint = TextView(this).apply {
-            setTextColor(Color.LTGRAY)
-            textSize = 11f
-            setPadding(dp(14), dp(4), dp(14), dp(6))
-            text = "Hold the image to compare with plain Rec.709"
+        hint = kit.label("", 12f).apply {
+            background = GlassDrawable(dp(14).toFloat(), solid = true).apply { baseColor = 0x99101418.toInt() }
+            setPadding(dp(11), dp(5), dp(11), dp(6))
+            maxLines = 2
         }
-        profileButton = button("") { cycleProfile() }
-
-        sliderPanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        addSlider("Exposure", -2f, 2f, { "%+.1f EV".format(it) }, { params.exposure }) { params = params.copy(exposure = it) }
-        addSlider("Contrast", -1f, 1f, ::signedPct, { params.contrast }) { params = params.copy(contrast = it) }
-        addSlider("Highlights", -1f, 1f, ::signedPct, { params.highlights }) { params = params.copy(highlights = it) }
-        addSlider("Shadows", -1f, 1f, ::signedPct, { params.shadows }) { params = params.copy(shadows = it) }
-        addSlider("Fade", 0f, 1f, ::pct, { params.fade }) { params = params.copy(fade = it) }
-        addSlider("Temperature", -1f, 1f, ::signedPct, { params.temperature }) { params = params.copy(temperature = it) }
-        addSlider("Tint", -1f, 1f, ::signedPct, { params.tint }) { params = params.copy(tint = it) }
-        addSlider("Saturation", 0f, 2f, ::pct, { params.saturation }) { params = params.copy(saturation = it) }
-        addSlider("Vibrance", -1f, 1f, ::signedPct, { params.vibrance }) { params = params.copy(vibrance = it) }
-        addSlider("Shadow tint", 0f, 1f, ::pct, { params.shadowTint }) { params = params.copy(shadowTint = it) }
-        addSlider("Shadow hue", 0f, 360f, { "%.0f°".format(it) }, { params.shadowHue }) { params = params.copy(shadowHue = it) }
-        addSlider("Highlight tint", 0f, 1f, ::pct, { params.highlightTint }) { params = params.copy(highlightTint = it) }
-        addSlider("Highlight hue", 0f, 360f, { "%.0f°".format(it) }, { params.highlightHue }) { params = params.copy(highlightHue = it) }
-        addColourMixer()
-        val mono = Switch(this).apply {
-            text = "Black & white"
-            textSize = 12f
-            setTextColor(Color.WHITE)
-            isChecked = params.mono
-            setOnCheckedChangeListener { _: CompoundButton, on: Boolean -> params = params.copy(mono = on); render() }
-        }
-        sliders += { mono.isChecked = params.mono }
-        sliderPanel.addView(mono)
-
-        val buttons = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(button("Start from ▸") { nextPreset() })
-            addView(button("Reset") { setParams(LookParams()) })
-            addView(button("Clip frame") { pickClip() })
-            addView(button("Save") { askNameAndSave() })
-        }
-        val right = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(24, 24, 24, 24)
-            addView(profileButton)
-            // The list fades out at its ends: the button row cut a slider in half with no sign of more below.
-            addView(ScrollView(this@LookEditorActivity).apply {
-                isVerticalFadingEdgeEnabled = true
-                setFadingEdgeLength(dp(28))
-                addView(sliderPanel)
-            }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-            addView(buttons)
-        }
-        val left = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(image, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-            addView(hint)
-        }
-        setContentView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(0xFF111111.toInt())
-            addView(left, LinearLayout.LayoutParams(0, MATCH_PARENT, 1.6f))
-            addView(right, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
-        })
-        updateProfileButton()
-    }
-
-    private fun pct(v: Float) = "%.0f%%".format(v * 100)
-    private fun signedPct(v: Float) = "%+.0f".format(v * 100)
-
-    /** [labelPrefix]: for sliders whose target changes (the colour mixer's band). */
-    private fun addSlider(
-        label: String, min: Float, max: Float, format: (Float) -> String, get: () -> Float,
-        labelPrefix: (() -> String)? = null, set: (Float) -> Unit,
-    ) {
-        val steps = 1000
-        val text = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            textSize = 12f
-        }
-        fun caption() = (labelPrefix?.let { "${it()} " } ?: "") + "$label  ${format(get())}"
-        fun toProgress(v: Float) = ((v - min) / (max - min) * steps).toInt().coerceIn(0, steps)
-        val bar = SeekBar(this).apply {
-            this.max = steps
-            progress = toProgress(get())
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
-                    if (!fromUser) return
-                    set(min + (max - min) * p / steps)
-                    text.text = caption()
-                    render()
-                }
-                override fun onStartTrackingTouch(sb: SeekBar) = Unit
-                override fun onStopTrackingTouch(sb: SeekBar) = Unit
+        pictureBox = FrameLayout(this).apply {
+            addView(image, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(hint, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START).apply {
+                setMargins(dp(8), dp(8), dp(8), dp(8))
             })
         }
-        text.text = caption()
-        sliders += {
-            bar.progress = toProgress(get())
-            text.text = caption()
+        showHint()
+
+        // Header: leave, the look's name, a step back, save.
+        title = kit.label(lookName, 15f).apply {
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(10), dp(6), dp(6), dp(6))
+            setOnClickListener { askSave() }
         }
-        sliderPanel.addView(text)
-        sliderPanel.addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        undoButton = kit.button("Undo") { stepBack() }.apply { compact() }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(kit.button("✕") { leave() }.apply {
+                compact()
+                contentDescription = "Close"
+            })
+            addView(title, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(undoButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(8) })
+            addView(kit.button("Save") { askSave() }.apply {
+                compact()
+                kit.setOn(this, true)
+            })
+        }
+
+        pages = listOf(tonePage(), colourPage(), toningPage(), mixerPage())
+        val names = listOf("Tone", "Colour", "Toning", "Mixer")
+        val tabs: View?
+        if (asList) {
+            // Variant (adb editor=list): everything in one list under headings.
+            tabs = null
+            pager = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                pages.forEachIndexed { i, p ->
+                    addView(kit.label(names[i], 12f, dim = true).apply {
+                        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                        setPadding(dp(4), dp(if (i == 0) 2 else 12), 0, dp(2))
+                    })
+                    addView(p)
+                }
+            }
+        } else {
+            val (row, mark) = track(names, tabs = true) { showTab(it, animate = true) }
+            tabs = row
+            markTab = mark
+            // All pages stay laid out, so the panel is as tall as the tallest and nothing jumps
+            // (upright, the picture above would) when the tab changes.
+            pager = FrameLayout(this).apply { pages.forEach { addView(it, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)) } }
+        }
+        scroll = ScrollView(this).apply {
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(20))
+            isVerticalScrollBarEnabled = false
+            addView(pager, ViewGroup.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            fun add(text: String, onClick: () -> Unit) = addView(kit.button(text, onClick).apply { compact() },
+                LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(8) })
+            add("Start from…") { askStart() }
+            add("Reset") { change { params = LookParams() }; say("Everything back to neutral") }
+            add("Frame…") { askFrame() }
+        }
+
+        panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GlassDrawable(dp(24).toFloat(), solid = true).apply { baseColor = if (ambientOn) 0x8C101418.toInt() else 0xFF15181C.toInt() }
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            isClickable = true
+            addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            tabs?.let {
+                addView(FrameLayout(this@LookEditorActivity).apply { addView(it, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER_HORIZONTAL)) },
+                    LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+            }
+            addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = dp(8) })
+            addView(footer, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        }
+
+        frame = LinearLayout(this).apply {
+            addView(pictureBox)
+            addView(panel)
+        }
+        root = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(ambient, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            // A shade over the blur: the surround stays well under the picture's own brightness.
+            addView(View(this@LookEditorActivity).apply { setBackgroundColor(0x66000000) }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(frame, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            // Clear of the camera cut-out, whichever side it is on.
+            setOnApplyWindowInsetsListener { _, insets ->
+                val cut = insets.getInsets(WindowInsets.Type.displayCutout())
+                frame.setPadding(cut.left, cut.top, cut.right, cut.bottom)
+                insets
+            }
+        }
+        setContentView(root)
+        showTab(tab, animate = false)
+        refresh()
     }
 
-    /** Band the colour mixer sliders edit (index into [Looks.MIX_BANDS]). */
+    private fun TextView.compact() {
+        setPadding(dp(13), dp(8), dp(13), dp(8))
+    }
+
+    /** Picture beside the panel in landscape, above it upright. */
+    private fun arrange() {
+        val size = windowManager.currentWindowMetrics.bounds
+        val upright = size.height() > size.width()
+        val m = dp(10)
+        frame.orientation = if (upright) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        if (upright) {
+            pictureBox.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { setMargins(m, m, m, 0) }
+            // The panel is as tall as its rows; in one list (the variant) it takes the lower half and scrolls.
+            panel.layoutParams = (if (asList) LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f) else LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)).apply { setMargins(m, m, m, m) }
+            scroll.layoutParams = (scroll.layoutParams as LinearLayout.LayoutParams).apply {
+                height = if (asList) 0 else WRAP_CONTENT
+                weight = if (asList) 1f else 0f
+            }
+        } else {
+            val width = (size.width() * 0.4f).toInt().coerceIn(dp(320), dp(400))
+            pictureBox.layoutParams = LinearLayout.LayoutParams(0, MATCH_PARENT, 1f).apply { setMargins(m, m, 0, m) }
+            panel.layoutParams = LinearLayout.LayoutParams(width, MATCH_PARENT).apply { setMargins(m, m, m, m) }
+            scroll.layoutParams = (scroll.layoutParams as LinearLayout.LayoutParams).apply {
+                height = 0
+                weight = 1f
+            }
+        }
+        frame.requestLayout()
+    }
+
+    private fun showTab(i: Int, animate: Boolean) {
+        if (asList) return
+        tab = i
+        markTab(i)
+        pages.forEachIndexed { k, p ->
+            p.animate().cancel()
+            if (k == i) {
+                p.visibility = View.VISIBLE
+                if (animate) {
+                    p.alpha = 0f
+                    p.animate().alpha(1f).setDuration(180).start()
+                } else p.alpha = 1f
+            } else p.visibility = View.INVISIBLE
+        }
+        scroll.scrollTo(0, 0)
+    }
+
+    /** The line over the picture: what holding it does, or [message] for a few seconds. */
+    private var message: String? = null
+    private val clearMessage = Runnable { message = null; showHint() }
+
+    private fun say(text: String, stay: Boolean = false) {
+        message = text
+        main.removeCallbacks(clearMessage)
+        if (!stay) main.postDelayed(clearMessage, 4500)
+        showHint()
+    }
+
+    private fun showHint() {
+        hint.text = when {
+            showingBefore -> "Plain Rec.709, without the look"
+            message != null -> message
+            else -> "Hold to compare"
+        }
+    }
+
+    // ---- Controls ----
+
+    private fun pct(v: Float) = "%.0f%%".format(v * 100)
+    private fun signedPct(v: Float) = "%+.0f".format(v * 100).let { if (it == "+0" || it == "-0") "0" else it }
+    private fun degrees(v: Float) = "%.0f°".format(v)
+
+    private fun page(build: LinearLayout.() -> Unit) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        build()
+    }
+
+    private fun tonePage() = page {
+        addView(slider("Exposure", -2f, 2f, 0f, { "%+.1f EV".format(it).replace("+0.0", "0.0").replace("-0.0", "0.0") }, { params.exposure }) { params = params.copy(exposure = it) })
+        addView(slider("Contrast", -1f, 1f, 0f, ::signedPct, { params.contrast }) { params = params.copy(contrast = it) })
+        addView(slider("Highlights", -1f, 1f, 0f, ::signedPct, { params.highlights }) { params = params.copy(highlights = it) })
+        addView(slider("Shadows", -1f, 1f, 0f, ::signedPct, { params.shadows }) { params = params.copy(shadows = it) })
+        addView(slider("Fade", 0f, 1f, 0f, ::pct, { params.fade }) { params = params.copy(fade = it) })
+    }
+
+    private fun colourPage() = page {
+        addView(slider("Temperature", -1f, 1f, 0f, ::signedPct, { params.temperature }, tint = { if (params.temperature < 0) COOL else WARM }) { params = params.copy(temperature = it) })
+        addView(slider("Tint", -1f, 1f, 0f, ::signedPct, { params.tint }, tint = { if (params.tint < 0) GREEN else MAGENTA }) { params = params.copy(tint = it) })
+        // Black & white leaves these two (and the mixer) nothing to work on.
+        val sat = slider("Saturation", 0f, 2f, 1f, ::pct, { params.saturation }) { params = params.copy(saturation = it) }
+        val vib = slider("Vibrance", -1f, 1f, 0f, ::signedPct, { params.vibrance }) { params = params.copy(vibrance = it) }
+        addView(sat)
+        addView(vib)
+        val (mono, markMono) = track(listOf("Colour", "Black & white"), tabs = false) { i -> change { params = params.copy(mono = i == 1) } }
+        addView(LinearLayout(this@LookEditorActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(ROW)
+            addView(kit.label("Picture", 13f), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(4) })
+            addView(mono)
+        })
+        controls += {
+            markMono(if (params.mono) 1 else 0)
+            sat.alpha = if (params.mono) 0.4f else 1f
+            vib.alpha = sat.alpha
+        }
+    }
+
+    private fun toningPage() = page {
+        fun hueColour(h: Float) = Color.HSVToColor(floatArrayOf(h, 0.7f, 1f))
+        addView(slider("Shadow tint", 0f, 1f, 0f, ::pct, { params.shadowTint }, tint = { hueColour(params.shadowHue) }) { params = params.copy(shadowTint = it) })
+        addView(slider("Shadow hue", 0f, 360f, null, ::degrees, { params.shadowHue }, rainbow = true, tint = { hueColour(params.shadowHue) }) { params = params.copy(shadowHue = it) })
+        addView(slider("Highlight tint", 0f, 1f, 0f, ::pct, { params.highlightTint }, tint = { hueColour(params.highlightHue) }) { params = params.copy(highlightTint = it) })
+        addView(slider("Highlight hue", 0f, 360f, null, ::degrees, { params.highlightHue }, rainbow = true, tint = { hueColour(params.highlightHue) }) { params = params.copy(highlightHue = it) })
+    }
+
+    /** Band the colour mixer's sliders edit (index into [Looks.MIX_BANDS]). */
     private var mixBand = 3
 
     /** Colour mixer: pick a hue band with the swatches, then its hue / saturation / lightness. */
-    private fun addColourMixer() {
-        sliderPanel.addView(TextView(this).apply {
-            text = "Colour mixer"
-            setTextColor(Color.WHITE)
-            textSize = 12f
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-            setPadding(0, 24, 0, 12)
-        })
-        val swatches = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val chips = Looks.MIX_BANDS.mapIndexed { i, (name, hue) ->
-            TextView(this).apply {
+    private fun mixerPage() = page {
+        fun colourOf(i: Int) = Color.HSVToColor(floatArrayOf(Looks.MIX_BANDS[i].second, 0.75f, 0.95f))
+        val bandName = kit.label("", 13f)
+        val swatches = LinearLayout(this@LookEditorActivity).apply { orientation = LinearLayout.HORIZONTAL }
+        val chips = Looks.MIX_BANDS.mapIndexed { i, (name, _) ->
+            Swatch(this@LookEditorActivity, colourOf(i)).apply {
                 contentDescription = name
                 setOnClickListener {
                     mixBand = i
-                    sliders.forEach { it() }
+                    refresh()
                 }
-                swatches.addView(this, LinearLayout.LayoutParams(0, 64, 1f).apply { setMargins(4, 0, 4, 0) })
-                tag = Color.HSVToColor(floatArrayOf(hue, 0.75f, 0.9f))
+                swatches.addView(this, LinearLayout.LayoutParams(0, dp(30), 1f))
             }
         }
-        fun paintChips() = chips.forEachIndexed { i, chip ->
-            chip.background = android.graphics.drawable.GradientDrawable().apply {
-                cornerRadius = 12f
-                setColor(chip.tag as Int)
-                if (i == mixBand) setStroke(6, Color.WHITE)
+        addView(LinearLayout(this@LookEditorActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(bandName, LinearLayout.LayoutParams(dp(LABEL), WRAP_CONTENT).apply { marginStart = dp(4) })
+            addView(swatches, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4); bottomMargin = dp(4) })
+        controls += {
+            bandName.text = Looks.MIX_BANDS[mixBand].first
+            chips.forEachIndexed { i, chip ->
+                chip.chosen = i == mixBand
+                chip.changed = params.mixHue[i] != 0f || params.mixSat[i] != 0f || params.mixLum[i] != 0f
+                chip.invalidate()
             }
         }
-        sliders += { paintChips() }
-        paintChips()
-        sliderPanel.addView(swatches, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(10) })
         fun band(values: List<Float>) = values[mixBand]
         fun with(values: List<Float>, v: Float) = values.toMutableList().also { it[mixBand] = v }
-        addSlider("Hue", -30f, 30f, { "%+.0f°".format(it) }, { band(params.mixHue) }, labelPrefix = { Looks.MIX_BANDS[mixBand].first }) {
+        val tint = { colourOf(mixBand) }
+        addView(slider("Hue", -30f, 30f, 0f, { "%+.0f°".format(it).let { s -> if (s == "+0°" || s == "-0°") "0°" else s } }, { band(params.mixHue) }, tint = tint) {
             params = params.copy(mixHue = with(params.mixHue, it))
+        })
+        addView(slider("Saturation", -1f, 1f, 0f, ::signedPct, { band(params.mixSat) }, tint = tint) { params = params.copy(mixSat = with(params.mixSat, it)) })
+        addView(slider("Lightness", -1f, 1f, 0f, ::signedPct, { band(params.mixLum) }, tint = tint) { params = params.copy(mixLum = with(params.mixLum, it)) })
+    }
+
+    /**
+     * A row: name, the bar, the value. The bar is the Adjust panel's ([DialBar]): a drag moves the
+     * value from where it was, it catches at [neutral] and a double-tap puts it back there (null:
+     * no such place, a hue). Its fill runs from the neutral point, in [tint]; [rainbow]: the track
+     * is the hue circle.
+     */
+    private fun slider(
+        label: String, min: Float, max: Float, neutral: Float?, format: (Float) -> String, get: () -> Float,
+        rainbow: Boolean = false, tint: (() -> Int)? = null, set: (Float) -> Unit,
+    ): View {
+        val steps = 1000
+        fun toProgress(v: Float) = ((v - min) / (max - min) * steps + 0.5f).toInt().coerceIn(0, steps)
+        val neutralStep = neutral?.let { toProgress(it) } ?: -1
+        val value = kit.label("", 12f, dim = true).apply {
+            gravity = Gravity.END
+            fontFeatureSettings = "tnum"
         }
-        addSlider("Saturation", -1f, 1f, ::signedPct, { band(params.mixSat) }, labelPrefix = { Looks.MIX_BANDS[mixBand].first }) {
-            params = params.copy(mixSat = with(params.mixSat, it))
+        val bar = DialBar(this, neutralStep).apply {
+            this.max = steps
+            progress = toProgress(get())
+            splitTrack = false
+            thumbTintList = ColorStateList.valueOf(Color.WHITE)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
         }
-        addSlider("Lightness", -1f, 1f, ::signedPct, { band(params.mixLum) }, labelPrefix = { Looks.MIX_BANDS[mixBand].first }) {
-            params = params.copy(mixLum = with(params.mixLum, it))
+        val trackDrawable = SliderTrack(bar, if (neutralStep >= 0) neutralStep / steps.toFloat() else -1f, rainbow, resources.displayMetrics.density)
+        bar.progressDrawable = trackDrawable
+        bar.minHeight = dp(4)
+        bar.maxHeight = dp(4)
+        fun show() {
+            value.text = format(get())
+            value.setTextColor(if (neutral != null && toProgress(get()) == neutralStep) Glass.TEXT_DIM else Glass.TEXT)
+            trackDrawable.color = tint?.invoke() ?: Glass.ACCENT
+            if (rainbow) bar.thumbTintList = ColorStateList.valueOf(trackDrawable.color)
+            trackDrawable.invalidateSelf()
+        }
+        bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                set(if (p == neutralStep && neutral != null) neutral else min + (max - min) * p / steps)
+                // Others may show this one's colour (a tint's bar follows its hue).
+                refresh(render = false)
+                render()
+            }
+            override fun onStartTrackingTouch(sb: SeekBar) {
+                gestureStart = params
+                dragging = true
+            }
+            override fun onStopTrackingTouch(sb: SeekBar) {
+                dragging = false
+                gestureStart?.let { if (it != params) push(it) }
+                gestureStart = null
+                render()
+            }
+        })
+        controls += {
+            val p = toProgress(get())
+            if (bar.progress != p) bar.progress = p
+            show()
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(ROW)
+            addView(kit.label(label, 13f), LinearLayout.LayoutParams(dp(LABEL), WRAP_CONTENT).apply { marginStart = dp(4) })
+            addView(bar, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(value, LinearLayout.LayoutParams(dp(50), WRAP_CONTENT).apply { marginEnd = dp(4) })
         }
     }
 
-    private fun setParams(p: LookParams) {
-        params = p
-        sliders.forEach { it() }
-        render()
+    /**
+     * A choice as one shape: a dark track, the chosen cell on a pill that slides. The settings
+     * sheet's `UiKit.track` on the branch that has it (`claude/settings-tabs-e33286`); once that is
+     * on main this goes and the kit's is called. [tabs]: larger, the pill grey (it navigates).
+     */
+    private fun track(options: List<String>, tabs: Boolean, onPick: (Int) -> Unit): Pair<SelectionLayout, (Int) -> Unit> {
+        val row = SelectionLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            if (tabs) color = TAB_PILL
+            background = GradientDrawable().apply {
+                setColor(0x47000000)
+                cornerRadius = dp(40).toFloat()
+            }
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+        }
+        val cells = options.mapIndexed { i, o ->
+            TextView(this).apply {
+                text = o
+                textSize = if (tabs) 13f else 12f
+                setTextColor(Glass.TEXT_DIM)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                gravity = Gravity.CENTER
+                maxLines = 1 // not isSingleLine: a centred one scrolls itself away and the pill follows
+                setPadding(dp(if (tabs) 15 else 11), dp(if (tabs) 7 else 6), dp(if (tabs) 15 else 11), dp(if (tabs) 7 else 6))
+                setOnClickListener { onPick(i) }
+                UiKit.pressAnimation(this)
+            }.also { row.addView(it, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)) }
+        }
+        val mark: (Int) -> Unit = { chosen ->
+            row.select(cells.getOrNull(chosen))
+            cells.forEachIndexed { i, c -> c.setTextColor(if (i == chosen) Glass.TEXT else Glass.TEXT_DIM) }
+        }
+        return row to mark
     }
 
-    private fun nextPreset() {
-        presetIndex = (presetIndex + 1) % Looks.presets.size
-        val preset = Looks.presets[presetIndex]
-        lookName = "${preset.name} (mine)"
-        setParams(preset.params)
-        hint.text = "Starting from \"${preset.name}\""
+    /** Every control shows [params] again. */
+    private fun refresh(render: Boolean = true) {
+        controls.forEach { it() }
+        title.text = lookName
+        undoButton.isEnabled = undo.isNotEmpty()
+        undoButton.alpha = if (undo.isNotEmpty()) 1f else 0.4f
+        if (render) render()
     }
 
-    private fun cycleProfile() {
-        profile = LogProfile.entries[(profile.ordinal + 1) % LogProfile.entries.size]
-        updateProfileButton()
-        render()
+    /** A change made in one go (a tap): one step for Undo. */
+    private fun change(action: () -> Unit) {
+        val before = params
+        action()
+        if (params != before) push(before)
+        refresh()
     }
 
-    private fun updateProfileButton() {
-        profileButton.text = "Frame is: ${profile.label}"
+    private fun push(before: LookParams) {
+        undo.addLast(before)
+        if (undo.size > 60) undo.removeFirst()
+        undoButton.isEnabled = true
+        undoButton.alpha = 1f
+    }
+
+    private fun stepBack() {
+        params = undo.removeLastOrNull() ?: return
+        refresh()
+    }
+
+    // ---- Start from, frame, leaving ----
+
+    private fun dialogTitle(text: String) = kit.label(text, 18f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) }
+
+    private fun listRow(text: String, onClick: () -> Unit) = kit.label(text, 14f).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = dp(40)
+        setPadding(dp(12), 0, dp(12), 0)
+        background = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), GradientDrawable().apply {
+                setColor(0x1FFFFFFF)
+                cornerRadius = dp(12).toFloat()
+            })
+            addState(intArrayOf(), ColorDrawable(Color.TRANSPARENT))
+        }
+        setOnClickListener { onClick() }
+    }
+
+    /** A built-in or one of the user's own looks as the starting point (the old button stepped through the built-ins only). */
+    private fun askStart() {
+        var dialog: Dialog? = null
+        fun start(look: Look, mine: Boolean) {
+            dialog?.dismiss()
+            change { params = look.params }
+            // An edit of a saved look keeps its name; a new one is named after where it started.
+            if (openedFile == null) lookName = if (mine) "${look.name} 2" else "${look.name} (mine)"
+            refresh(render = false)
+            say("Starting from \"${look.name}\"")
+        }
+        val own = lutDir().listFiles().orEmpty().filter { it.name.endsWith(Look.SUFFIX) }.sortedBy { it.name.lowercase() }
+            .mapNotNull { f -> runCatching { Look.load(f) }.getOrNull() }
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(18), dp(12), dp(4))
+            addView(dialogTitle("Start from").apply { setPadding(dp(12), 0, dp(12), dp(8)) })
+            fun heading(text: String) = addView(kit.label(text, 12f, dim = true).apply { setPadding(dp(12), dp(8), dp(12), dp(2)) })
+            // Two abreast: nine built-ins in one column are taller than a landscape screen.
+            fun rows(looks: List<Look>, mine: Boolean) = looks.chunked(2).forEach { pair ->
+                addView(LinearLayout(this@LookEditorActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    pair.forEach { look -> addView(listRow(look.name) { start(look, mine) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)) }
+                    if (pair.size == 1) addView(View(this@LookEditorActivity), LinearLayout.LayoutParams(0, 1, 1f))
+                })
+            }
+            heading("Built in")
+            rows(Looks.presets, mine = false)
+            if (own.isNotEmpty()) {
+                heading("Yours")
+                rows(own, mine = true)
+            }
+        }
+        dialog = GlassDialog.show(this, kit, ScrollView(this).apply { addView(list) }, listOf(GlassDialog.Action("Cancel")))
+    }
+
+    /** The picture the look is judged on: a frame of a clip instead of the camera's, and the log it is in. */
+    private fun askFrame() {
+        val (profiles, markProfile) = track(LogProfile.entries.map { it.label }, tabs = false) { i ->
+            profile = LogProfile.entries[i]
+            profileMark(i)
+            render()
+        }
+        profileMark = markProfile
+        markProfile(profile.ordinal)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(20), dp(24), dp(4))
+            addView(dialogTitle("Preview frame"))
+            addView(kit.label("The look is shown on the camera's last frame. A frame of a log clip works too (not of a clip with a look baked in).", 13f, dim = true).apply {
+                setLineSpacing(0f, 1.15f)
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+            addView(LinearLayout(this@LookEditorActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(kit.label("Frame's log", 13f), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(profiles)
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) })
+        }
+        GlassDialog.show(this, kit, content, listOf(
+            GlassDialog.Action("Frame from a clip…") { pickClip() },
+            GlassDialog.Action("Done", main = true),
+        ))
+    }
+    private var profileMark: (Int) -> Unit = {}
+
+    private fun leave() {
+        if (params == cleanParams) return finish()
+        GlassDialog.message(this, kit, "Leave without saving?", "The changes to \"$lookName\" would be lost.", listOf(
+            GlassDialog.Action("Discard", danger = true) { finish() },
+            GlassDialog.Action("Keep editing", main = true),
+        ))
     }
 
     // ---- Preview ----
 
-    private fun setSample(bmp: Bitmap) {
-        // ~1000 px wide keeps slider feedback quick on the CPU.
-        val scaled = if (bmp.width > 1000) Bitmap.createScaledBitmap(bmp, 1000, 1000 * bmp.height / bmp.width, true) else bmp
-        sourceW = scaled.width
-        sourceH = scaled.height
-        source = IntArray(sourceW * sourceH).also { scaled.getPixels(it, 0, sourceW, 0, 0, sourceW, sourceH) }
-        output = Bitmap.createBitmap(sourceW, sourceH, Bitmap.Config.ARGB_8888)
+    /** [turn]: clockwise quarter turns (in degrees) that put the frame upright. */
+    private fun setSample(bmp: Bitmap, turn: Int = 0) {
+        // ~1000 px on the long side keeps slider feedback quick on the CPU.
+        val long = maxOf(bmp.width, bmp.height)
+        val scaled = if (long > 1000) Bitmap.createScaledBitmap(bmp, bmp.width * 1000 / long, bmp.height * 1000 / long, true) else bmp
+        val upright = if (turn % 360 != 0) Bitmap.createBitmap(scaled, 0, 0, scaled.width, scaled.height, Matrix().apply { postRotate(turn.toFloat()) }, true) else scaled
+        sourceW = upright.width
+        sourceH = upright.height
+        source = IntArray(sourceW * sourceH).also { upright.getPixels(it, 0, sourceW, 0, 0, sourceW, sourceH) }
+        val half = Bitmap.createScaledBitmap(upright, (sourceW / 2).coerceAtLeast(1), (sourceH / 2).coerceAtLeast(1), true)
+        smallW = half.width
+        smallH = half.height
+        small = IntArray(smallW * smallH).also { half.getPixels(it, 0, smallW, 0, 0, smallW, smallH) }
+        // The picture's own shape with rounded corners, like every other pane here.
+        image.outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                val scale = minOf(view.width / sourceW.toFloat(), view.height / sourceH.toFloat())
+                val w = (sourceW * scale).toInt()
+                val h = (sourceH * scale).toInt()
+                val l = (view.width - w) / 2
+                val t = (view.height - h) / 2
+                outline.setRoundRect(l, t, l + w, t + h, dp(18).toFloat())
+            }
+        }
+        image.clipToOutline = true
         render()
     }
 
-    /** Re-renders off the main thread; only the newest request gets displayed. */
+    /**
+     * Re-renders off the main thread; only the newest request gets displayed. While a slider is
+     * dragged a quarter of the pixels (it follows the finger), the whole frame once it rests.
+     */
     private fun render() {
-        val src = source ?: return
+        val full = source ?: return
+        val quick = dragging && small != null
+        val src = if (quick) small!! else full
+        val w = if (quick) smallW else sourceW
+        val h = if (quick) smallH else sourceH
         val version = renderVersion.incrementAndGet()
         val p = if (showingBefore) Looks.REC709.params else params
         val prof = profile
@@ -313,12 +815,11 @@ class LookEditorActivity : Activity() {
             val lut = Looks.bake("preview", p, prof, size = 25)
             val dst = IntArray(src.size)
             lut.applyTo(src, dst)
+            val out = Bitmap.createBitmap(dst, w, h, Bitmap.Config.ARGB_8888)
             main.post {
-                if (version != renderVersion.get()) return@post
-                val out = output ?: return@post
-                out.setPixels(dst, 0, sourceW, 0, 0, sourceW, sourceH)
+                if (version != renderVersion.get() || isDestroyed) return@post
                 image.setImageBitmap(out)
-                image.invalidate()
+                if (ambientOn) ambient.setImageBitmap(out)
             }
         }
     }
@@ -339,49 +840,131 @@ class LookEditorActivity : Activity() {
     }
 
     private fun loadClipFrame(uri: Uri) {
-        val frame = runCatching {
+        val clip = runCatching {
             MediaMetadataRetriever().use { r ->
                 r.setDataSource(this, uri)
                 val durUs = (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: 0) * 1000
                 r.getScaledFrameAtTime(durUs / 3, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 1000, 1000)
             }
         }.getOrNull()
-        if (frame == null) {
-            Toast.makeText(this, "Couldn't read a frame from that clip", Toast.LENGTH_LONG).show()
+        if (clip == null) {
+            say("Couldn't read a frame from that clip")
             return
         }
-        setSample(frame)
-        hint.text = "Clip frame loaded. Set \"Frame is\" to the log profile it was shot in (log clips only, not baked ones)."
+        // (The retriever has turned it upright already.)
+        setSample(clip.copy(Bitmap.Config.ARGB_8888, false) ?: clip)
+        say("Clip frame loaded, read as ${profile.label}: \"Frame…\" has the others")
     }
 
     // ---- Save ----
 
-    private fun askNameAndSave() {
+    /** The name, and whether a .cube goes out with it and for which log (it used to be the frame's, always). */
+    private fun askSave() {
+        val prefs = getSharedPreferences("authrec", MODE_PRIVATE)
+        // Off, or a profile: the frame's unless another was chosen in this dialog before.
+        var export: LogProfile? = if (prefs.getBoolean(PREF_EXPORT, true)) profile else null
         val input = EditText(this).apply {
             setText(lookName)
             setSelectAllOnFocus(true)
+            isSingleLine = true
+            hint = "e.g. Dusk Teal"
+            filters = arrayOf(android.text.InputFilter.LengthFilter(40))
+            // (No full-screen keyboard editor: in landscape it would hide the dialog.)
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE or android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            setTextColor(Glass.TEXT)
+            setHintTextColor(Glass.TEXT_DIM)
+            backgroundTintList = ColorStateList.valueOf(Glass.TEXT_DIM)
         }
-        AlertDialog.Builder(this)
-            .setTitle("Save look")
-            .setView(input)
-            .setPositiveButton("Save") { _, _ -> save(input.text.toString().trim().ifEmpty { "My look" }) }
-            .setNegativeButton("Cancel", null)
-            .show()
+        val note = kit.label("", 13f, dim = true).apply { setLineSpacing(0f, 1.15f) }
+        fun describe() {
+            val e = export
+            val editing = openedFile?.let { Look.safeName(input.text.toString().trim()) + Look.SUFFIX == it.name } == true
+            note.text = (if (editing) "Updates the look in your list." else if (openedFile != null) "Saved as a new look; \"${openedFile!!.name.removeSuffix(Look.SUFFIX)}\" stays as it is." else "Goes into your looks.") +
+                (if (e != null) " A .cube for grading ${e.label} clips goes to Download/AuthRec." else "")
+        }
+        lateinit var markExport: (Int) -> Unit
+        val (exports, mark) = track(listOf("Off") + LogProfile.entries.map { it.label }, tabs = false) { i ->
+            export = LogProfile.entries.getOrNull(i - 1)
+            markExport(i)
+            describe()
+        }
+        markExport = mark
+        mark(export?.let { it.ordinal + 1 } ?: 0)
+        input.addTextChangedListener(object : android.text.TextWatcher {
+            override fun afterTextChanged(s: android.text.Editable?) = describe()
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+        })
+        describe()
+        val exportRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(kit.label(".cube", 13f), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(exports)
+        }
+        val buttonsWhileTyping = FrameLayout(this)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(20), dp(24), dp(4))
+            addView(dialogTitle("Save look"))
+            addView(LinearLayout(this@LookEditorActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(input, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(buttonsWhileTyping, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+            addView(exportRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+            addView(note, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        }
+        GlassDialog.show(this, kit, content, listOf(
+            GlassDialog.Action("Cancel"),
+            GlassDialog.Action("Save", main = true) {
+                prefs.edit().putBoolean(PREF_EXPORT, export != null).apply()
+                confirmAndSave(input.text.toString().trim().ifEmpty { "My look" }, export)
+            },
+        ), typing = GlassDialog.Typing(buttonsWhileTyping, listOf(exportRow, note)))
     }
 
-    private fun save(name: String) {
-        val dir = File(getExternalFilesDir(null), "luts").apply { mkdirs() }
+    /** Another look of that name is asked about first (it used to be replaced without a word). */
+    private fun confirmAndSave(name: String, export: LogProfile?) {
+        val target = File(lutDir(), Look.safeName(name) + Look.SUFFIX)
+        if (target.exists() && target != openedFile) {
+            GlassDialog.message(this, kit, "Replace \"$name\"?", "A look of that name is in your list already.", listOf(
+                GlassDialog.Action("Cancel") { askSave() },
+                GlassDialog.Action("Replace", main = true, danger = true) { save(name, export) },
+            ))
+        } else save(name, export)
+    }
+
+    private fun save(name: String, export: LogProfile?) {
         val look = Look(name, params)
-        val file = look.save(dir)
-        val exported = runCatching { exportCube(look) }.getOrNull()
-        Toast.makeText(this, "Saved \"$name\"" + (exported?.let { "; .cube exported to Download/AuthRec/$it" } ?: ""), Toast.LENGTH_LONG).show()
-        setResult(RESULT_OK, Intent().putExtra(EXTRA_LOOK, file.absolutePath))
+        val file = runCatching { look.save(lutDir()) }.getOrElse {
+            Toast.makeText(this, "Couldn't save: ${it.message}", Toast.LENGTH_LONG).show()
+            return
+        }
+        lookName = name
+        cleanParams = params
+        val exported = export?.let { runCatching { exportCube(look, it) } }
+        val text = "Saved \"$name\"" + when {
+            exported == null -> ""
+            exported.isSuccess -> "; .cube in Download/AuthRec/${exported.getOrNull()}"
+            else -> "; the .cube couldn't be written"
+        }
+        // The camera shows it in its own line; anyone else who opened the editor gets a toast.
+        if (callingActivity == null) Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+        setResult(RESULT_OK, Intent().putExtra(EXTRA_LOOK, file.absolutePath).putExtra(EXTRA_MESSAGE, text))
         finish()
     }
 
     /** Writes the look as a 33³ .cube for [profile] to Download/AuthRec; returns the file name. */
-    private fun exportCube(look: Look): String {
+    private fun exportCube(look: Look, profile: LogProfile): String {
         val fileName = "${Look.safeName(look.name)}_${profile.label.replace(" ", "")}.cube"
+        // An earlier export of the same name goes: MediaStore would call this one "… (1).cube".
+        runCatching {
+            contentResolver.delete(MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                "${MediaStore.Downloads.DISPLAY_NAME} = ? AND ${MediaStore.Downloads.RELATIVE_PATH} = ?",
+                arrayOf(fileName, Environment.DIRECTORY_DOWNLOADS + "/AuthRec/"))
+        }
         val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, fileName)
             put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
@@ -391,11 +974,110 @@ class LookEditorActivity : Activity() {
         return fileName
     }
 
+    /** A slider's track: a thin bar, filled from the neutral point to the value, or the hue circle. */
+    private class SliderTrack(private val bar: SeekBar, private val neutral: Float, private val rainbow: Boolean, private val density: Float) : Drawable() {
+        var color = Glass.ACCENT
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val r = RectF()
+        private var hues: LinearGradient? = null
+
+        override fun onBoundsChange(bounds: android.graphics.Rect) {
+            hues = null
+        }
+
+        override fun onLevelChange(level: Int): Boolean {
+            invalidateSelf()
+            return true
+        }
+
+        override fun draw(c: Canvas) {
+            val b = bounds
+            if (b.isEmpty) return
+            val rad = b.height() / 2f
+            r.set(b)
+            if (rainbow) {
+                paint.shader = hues ?: LinearGradient(b.left.toFloat(), 0f, b.right.toFloat(), 0f,
+                    IntArray(13) { Color.HSVToColor(0xD9, floatArrayOf(it * 30f % 360f, 0.75f, 1f)) }, null, Shader.TileMode.CLAMP).also { hues = it }
+                c.drawRoundRect(r, rad, rad, paint)
+                paint.shader = null
+                return
+            }
+            paint.color = 0x38FFFFFF
+            c.drawRoundRect(r, rad, rad, paint)
+            val at = b.left + b.width() * bar.progress / bar.max.coerceAtLeast(1).toFloat()
+            val from = b.left + b.width() * neutral.coerceAtLeast(0f)
+            if (abs(at - from) >= 1f) {
+                paint.color = color
+                r.set(minOf(at, from), b.top.toFloat(), maxOf(at, from), b.bottom.toFloat())
+                c.drawRoundRect(r, rad, rad, paint)
+            }
+            // The neutral point, where it isn't an end: a tick to aim for.
+            if (neutral > 0f && neutral < 1f) {
+                paint.color = 0x99FFFFFF.toInt()
+                c.drawRect(from - density * 0.5f, b.top - density * 2, from + density * 0.5f, b.bottom + density * 2, paint)
+            }
+        }
+
+        override fun setAlpha(alpha: Int) = Unit
+        override fun setColorFilter(colorFilter: ColorFilter?) = Unit
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity() = PixelFormat.TRANSLUCENT
+    }
+
+    /** A colour mixer band: its colour, a ring when it is the one being edited, a dot when it has been changed. */
+    private class Swatch(context: android.content.Context, private val colour: Int) : View(context) {
+        var chosen = false
+        var changed = false
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val r = RectF()
+
+        override fun onDraw(c: Canvas) {
+            val d = resources.displayMetrics.density
+            val inset = if (chosen) 2f * d else 4.5f * d
+            r.set(inset, inset, width - inset, height - inset)
+            val rad = r.height() / 2
+            paint.style = Paint.Style.FILL
+            paint.color = colour
+            paint.alpha = if (chosen) 255 else 200
+            c.drawRoundRect(r, rad, rad, paint)
+            if (chosen) {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = 1.6f * d
+                paint.color = Color.WHITE
+                r.inset(0.8f * d, 0.8f * d)
+                c.drawRoundRect(r, rad, rad, paint)
+            }
+            if (changed) {
+                paint.style = Paint.Style.FILL
+                paint.color = 0xE6101418.toInt()
+                c.drawCircle(width / 2f, height / 2f, 2.6f * d, paint)
+            }
+        }
+    }
+
     companion object {
         const val EXTRA_PROFILE = "profile"
         const val EXTRA_SAMPLE = "sample"
         const val EXTRA_LOOK = "look"
         const val EXTRA_PRESET = "preset"
+        /** Clockwise degrees that put the sample upright (it is the sensor's image); 0 without it. */
+        const val EXTRA_TURN = "turn"
+        /** The opener's `requestedOrientation`: the editor starts the same way up. */
+        const val EXTRA_ORIENTATION = "orientation"
+        /** The editor's screen turns with the phone (the Glass camera's does). */
+        const val EXTRA_FOLLOW_POSE = "followPose"
+        /** Debug (adb `--es editor`): `old`, or variants joined by `+`: `list` (no tabs), `black` (no blurred surround). */
+        const val EXTRA_STYLE = "style"
+        /** In the result: what was saved and exported, for the opener to show. */
+        const val EXTRA_MESSAGE = "message"
+        private const val PREF_EXPORT = "lookExportCube"
         private const val REQ_CLIP = 1
+        private const val ROW = 38
+        private const val LABEL = 96
+        private const val TAB_PILL = 0xFF4C5158.toInt()
+        private const val WARM = 0xFFFFB45C.toInt()
+        private const val COOL = 0xFF6FB6FF.toInt()
+        private const val GREEN = 0xFF7BE08A.toInt()
+        private const val MAGENTA = 0xFFF07BE0.toInt()
     }
 }

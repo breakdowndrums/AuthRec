@@ -648,6 +648,9 @@ class CameraActivity : Activity() {
      * 4:3 landscape frame (owner, 2026-10-15); it now carries a rotation for players instead.
      */
     @Volatile private var heldDegrees = -1
+    /** Debug (adb editframe / editor): the editor's frame from a file; which of its variants opens. */
+    private var debugEditFrame: File? = null
+    private var debugEditorStyle: String? = null
     /** Debug (adb turn): the pose is the one the hook gave, whatever the sensor says, until turn=-1. */
     private var debugPose = false
 
@@ -3115,21 +3118,37 @@ class CameraActivity : Activity() {
 
     /** Grabs the live log frame and opens the editor on the current look. */
     internal fun openLookEditor() {
-        val r = renderer ?: return
         val sample = File(cacheDir, "look-sample.png")
+        fun open() {
+            val intent = Intent(this, LookEditorActivity::class.java)
+                .putExtra(LookEditorActivity.EXTRA_PROFILE, profile.name)
+                .putExtra(LookEditorActivity.EXTRA_SAMPLE, sample.absolutePath)
+                // The frame is the sensor's image: upright only in one pose of the phone.
+                .putExtra(LookEditorActivity.EXTRA_TURN, if (camera == null) (heldDegrees.takeIf { it >= 0 } ?: 270).let { (it + 90) % 360 } else recordingRotation())
+                // The editor starts the way up this screen is, and turns with the phone where this one does.
+                .putExtra(LookEditorActivity.EXTRA_ORIENTATION, requestedOrientation)
+                .putExtra(LookEditorActivity.EXTRA_FOLLOW_POSE, ui.rotatesWithScreen && !debugPose)
+            when (val v = views.getOrNull(viewIndex)) {
+                is ViewEntry.UserLook -> intent.putExtra(LookEditorActivity.EXTRA_LOOK, v.look.file?.absolutePath)
+                is ViewEntry.BuiltIn -> intent.putExtra(LookEditorActivity.EXTRA_PRESET, v.look.name)
+                else -> Unit
+            }
+            debugEditorStyle?.let {
+                intent.putExtra(LookEditorActivity.EXTRA_STYLE, it)
+                // The editor before the Glass one, until the owner has compared them.
+                if (it == "old") intent.setClass(this, OldLookEditorActivity::class.java)
+            }
+            startActivityForResult(intent, REQ_EDIT_LOOK)
+        }
+        // Debug (adb editframe): a log frame from a file, so the editor opens where no camera runs (the emulator).
+        debugEditFrame?.let { f ->
+            runCatching { f.copyTo(sample, overwrite = true) }.onFailure { return note("editframe: ${it.message}") }
+            return open()
+        }
+        val r = renderer ?: return
         r.captureLogFrame(1000) { bmp ->
             sample.outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
-            runOnUiThread {
-                val intent = Intent(this, LookEditorActivity::class.java)
-                    .putExtra(LookEditorActivity.EXTRA_PROFILE, profile.name)
-                    .putExtra(LookEditorActivity.EXTRA_SAMPLE, sample.absolutePath)
-                when (val v = views.getOrNull(viewIndex)) {
-                    is ViewEntry.UserLook -> intent.putExtra(LookEditorActivity.EXTRA_LOOK, v.look.file?.absolutePath)
-                    is ViewEntry.BuiltIn -> intent.putExtra(LookEditorActivity.EXTRA_PRESET, v.look.name)
-                    else -> Unit
-                }
-                startActivityForResult(intent, REQ_EDIT_LOOK)
-            }
+            runOnUiThread { open() }
         }
     }
 
@@ -3143,6 +3162,7 @@ class CameraActivity : Activity() {
                 val saved = runCatching { Look.load(File(path)) }.getOrNull() ?: return
                 refreshViews(selectLabel = ViewEntry.UserLook(saved).label)
                 savePrefs()
+                data.getStringExtra(LookEditorActivity.EXTRA_MESSAGE)?.let { note(it) }
             }
         }
     }
@@ -3628,6 +3648,10 @@ class CameraActivity : Activity() {
                 applyPose()
             }
         }, 600)
+        extras.getString("editframe")?.let { name ->
+            debugEditFrame = if (name == "off") null else File(name).takeIf { it.isAbsolute } ?: File(getExternalFilesDir(null), name)
+        }
+        extras.getString("editor")?.let { debugEditorStyle = it.takeIf { s -> s != "off" } }
         if (extras.containsKey("layerturn")) info.postDelayed({ ui.setTurn(extras.getInt("layerturn")) }, 600)
         extras.getString("presetsave")?.let { saveProfile(it.trim()) }
         extras.getString("preset")?.let { name -> profiles.firstOrNull { it.name.equals(name, ignoreCase = true) }?.let { applyProfile(it) } ?: note("No profile \"$name\"") }

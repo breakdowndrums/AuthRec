@@ -46,6 +46,14 @@
             android:name=".LookEditorActivity"
             android:exported="false"
             android:label="AuthRec Look Editor"
+            android:screenOrientation="landscape"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|uiMode|fontScale|density"
+            android:windowSoftInputMode="adjustNothing" />
+        <!-- The editor before the Glass one; adb only (editor=old), until the owner has compared. -->
+        <activity
+            android:name=".OldLookEditorActivity"
+            android:exported="false"
+            android:label="AuthRec Look Editor"
             android:screenOrientation="landscape" />
         <activity
             android:name=".RecordingsActivity"

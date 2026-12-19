@@ -44,12 +44,17 @@ class CubeLut(val name: String, val size: Int, val rgb: FloatArray) {
             val fr = r - r0
             val fg = g - g0
             val fb = b - b0
+            // Indices worked out once a pixel (a local function per corner made a slider's preview
+            // take a second or more in a debug build).
+            val i000 = ((b0 * n + g0) * n + r0) * 3
+            val i010 = i000 + n * 3
+            val i001 = i000 + n * n * 3
+            val i011 = i001 + n * 3
             for (c in 0..2) {
-                fun at(ri: Int, gi: Int, bi: Int) = rgb[((bi * n + gi) * n + ri) * 3 + c]
-                val c00 = at(r0, g0, b0) + (at(r0 + 1, g0, b0) - at(r0, g0, b0)) * fr
-                val c10 = at(r0, g0 + 1, b0) + (at(r0 + 1, g0 + 1, b0) - at(r0, g0 + 1, b0)) * fr
-                val c01 = at(r0, g0, b0 + 1) + (at(r0 + 1, g0, b0 + 1) - at(r0, g0, b0 + 1)) * fr
-                val c11 = at(r0, g0 + 1, b0 + 1) + (at(r0 + 1, g0 + 1, b0 + 1) - at(r0, g0 + 1, b0 + 1)) * fr
+                val c00 = rgb[i000 + c] + (rgb[i000 + 3 + c] - rgb[i000 + c]) * fr
+                val c10 = rgb[i010 + c] + (rgb[i010 + 3 + c] - rgb[i010 + c]) * fr
+                val c01 = rgb[i001 + c] + (rgb[i001 + 3 + c] - rgb[i001 + c]) * fr
+                val c11 = rgb[i011 + c] + (rgb[i011 + 3 + c] - rgb[i011 + c]) * fr
                 val c0 = c00 + (c10 - c00) * fg
                 val c1 = c01 + (c11 - c01) * fg
                 out[c] = c0 + (c1 - c0) * fb
