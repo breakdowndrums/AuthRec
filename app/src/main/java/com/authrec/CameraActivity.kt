@@ -3588,8 +3588,36 @@ class CameraActivity : Activity() {
                 // onResume follows and re-applies; point the selection at the saved look first.
                 val saved = runCatching { Look.load(File(path)) }.getOrNull() ?: return
                 refreshViews(selectLabel = ViewEntry.UserLook(saved).label)
+                // Make a look's Texture / Clarity / Dehaze: camera settings, not part of the look, so
+                // they're set and kept with it as a profile of the look's name (a name in use is
+                // updated, as Save as profile does), and that profile is what's chosen.
+                val dials = data.getIntArrayExtra(com.authrec.lookgen.LookGenActivity.EXTRA_DIALS)?.takeIf { it.size == 3 }
+                dials?.let { d ->
+                    photoTexture = d[0].coerceIn(-100, 100)
+                    photoClarity = d[1].coerceIn(-100, 100)
+                    photoDehaze = d[2].coerceIn(-100, 100)
+                    // The colour on top of the look as Make a look showed it: full strength, no
+                    // saturation/vibrance or WB trim (else the profile kept whatever the last look
+                    // had, e.g. a −63 warmth trim, and came out unlike the preview; X14, 2026-12-21).
+                    lutStrength = 100
+                    saturationPct = 100
+                    vibrancePct = 0
+                    wbWarmth = 0
+                    wbTint = 0
+                    applyLookAdjust()
+                    applyWbShift()
+                    applyPhotoFinish()
+                    val p = snapshotProfile(saved.name.take(Profile.MAX_NAME))
+                    val i = profiles.indexOfFirst { it.name.equals(p.name, ignoreCase = true) }
+                    profiles = if (i >= 0) profiles.toMutableList().also { it[i] = p } else profiles + p
+                    Profile.save(prefs, profiles)
+                    EventLog.log("Make a look: profile \"${p.name}\" with Texture ${d[0]}, Clarity ${d[1]}, Dehaze ${d[2]}")
+                }
                 savePrefs()
-                data.getStringExtra(LookEditorActivity.EXTRA_MESSAGE)?.let { note(it) }
+                // Through the editor the message is the editor's, which doesn't know of the profile.
+                data.getStringExtra(LookEditorActivity.EXTRA_MESSAGE)?.let { m ->
+                    note(if (dials != null && "profile" !in m) "$m, with a profile of that name for its Texture, Clarity and Dehaze" else m)
+                }
             }
         }
     }

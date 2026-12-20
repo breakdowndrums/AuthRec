@@ -908,7 +908,7 @@ class LookGenActivity : Activity() {
             m.dials?.let { d ->
                 val dials = listOf("Texture" to d.texture, "Clarity" to d.clarity, "Dehaze" to d.dehaze).filter { it.second != 0 }
                 if (dials.isNotEmpty()) append("\nIt also suggests " + dials.joinToString(", ") { "${it.first} %+d".format(it.second) } +
-                    " (Adjust, in Pro)")
+                    " (not in the preview; Use keeps them in a profile with the look)")
                 if (d.grain > 0) append(if (dials.isEmpty()) "\nIt also suggests grain ${d.grain} (not in the app yet)" else "; grain ${d.grain} isn't in the app yet")
                 append(".")
             }
@@ -979,7 +979,10 @@ class LookGenActivity : Activity() {
             hint = "Name"
             backgroundTintList = ColorStateList.valueOf(Glass.TEXT_DIM)
         }
-        val note = kit.label("It goes into your looks and is chosen at once. Hold it in the list to delete it.", 13f, dim = true)
+        val note = kit.label(if (dialsOf(m) != null)
+            "It goes into your looks, and a profile of the same name keeps it with its Texture, Clarity and Dehaze; " +
+                "the profile is chosen at once. Hold either in the list to delete it."
+            else "It goes into your looks and is chosen at once. Hold it in the list to delete it.", 13f, dim = true)
             .apply { setLineSpacing(0f, 1.15f) }
         val buttonsWhileTyping = FrameLayout(this)
         val content = LinearLayout(this).apply {
@@ -1017,10 +1020,20 @@ class LookGenActivity : Activity() {
             return
         }
         made = null
+        val dials = dialsOf(m)
+        val message = if (dials != null) "\"$name\" is in your looks, with a profile of that name for its Texture, Clarity and Dehaze"
+            else "\"$name\" is in your looks"
         setResult(RESULT_OK, Intent().putExtra(LookEditorActivity.EXTRA_LOOK, file.absolutePath)
-            .putExtra(LookEditorActivity.EXTRA_MESSAGE, "\"$name\" is in your looks"))
-        if (callingActivity == null) android.widget.Toast.makeText(this, "\"$name\" is in your looks", android.widget.Toast.LENGTH_LONG).show()
+            .putExtra(LookEditorActivity.EXTRA_MESSAGE, message)
+            .apply { dials?.let { putExtra(EXTRA_DIALS, it) } })
+        if (callingActivity == null) android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show()
         finish()
+    }
+
+    /** The suggested Texture, Clarity, Dehaze for [EXTRA_DIALS]; null when all are 0 (or none came with the look). */
+    private fun dialsOf(m: Made?): IntArray? {
+        val d = m?.dials ?: return null
+        return intArrayOf(d.texture, d.clarity, d.dehaze).takeIf { a -> a.any { it != 0 } }
     }
 
     /** The made look into the editor; what is saved there comes back to the camera through here. */
@@ -1060,6 +1073,8 @@ class LookGenActivity : Activity() {
             REQ_PICTURE -> data.data?.let { fromPicture(it) }
             // Saved in the editor: that look goes back to the camera.
             REQ_EDIT -> {
+                // The suggested dials go with what the editor saved (it edits the colour only).
+                dialsOf(made)?.let { data.putExtra(EXTRA_DIALS, it) }
                 made = null
                 setResult(RESULT_OK, data)
                 finish()
@@ -1117,6 +1132,12 @@ class LookGenActivity : Activity() {
         private const val REQ_MODEL = 1
         private const val REQ_PICTURE = 2
         private const val REQ_EDIT = 3
+        /**
+         * Result extra: the Texture, Clarity and Dehaze the model suggested (an IntArray of three),
+         * when any isn't 0. A look is colour only and these are camera settings, so the camera
+         * saves them with the look as a profile of the same name and picks that (owner, 2026-12-21).
+         */
+        const val EXTRA_DIALS = "dials"
 
         /** 64×64 sRGB 0..1 by area averaging (learn_ref resizes with antialiased bilinear: close, not identical). */
         fun thumbnail(src: Bitmap): FloatArray {
