@@ -206,17 +206,62 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     private var recPulse: ValueAnimator? = null
     private val hintText = kit.label(size = 13f).apply { maxWidth = a.dp(420) }
     private val hintAction = kit.button("") { }
-    private val hint = LinearLayout(a).apply {
+    /**
+     * The hint's ✕: the round button as it was, inside a 48 dp square that takes the touch
+     * (owner, 2026-12-21: "very difficult to close (x) when vertical mode"; the button alone is
+     * 40 × 36 dp, and upright there was no room left for it at all, see [arrangeHint]).
+     */
+    private val hintCloseBox = FrameLayout(a).apply {
+        contentDescription = "Close"
+        setOnClickListener { closeHint() }
+        addView(kit.button("✕") { }.apply {
+            isClickable = false
+            isFocusable = false
+            isDuplicateParentStateEnabled = true
+        }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
+    }
+    private val hintRow = LinearLayout(a).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
+    }
+    private val hint = LinearLayout(a).apply {
+        orientation = LinearLayout.VERTICAL
         background = GlassDrawable(a.dp(20).toFloat(), solid = true)
-        setPadding(a.dp(16), a.dp(10), a.dp(10), a.dp(10))
-        addView(hintText)
-        addView(hintAction, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = a.dp(12) })
-        addView(kit.button("✕") { closeHint() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = a.dp(6) })
+        setPadding(a.dp(16), a.dp(4), a.dp(4), a.dp(4))
+        addView(hintRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         visibility = View.GONE
     }
     private var hintClose: (() -> Unit)? = null
+
+    /**
+     * The hint banner for the pose, [top] from the layout's top. Landscape: one row, text, action,
+     * ✕, centred. Upright that row is wider than the screen (the ✕, last in it, was left no
+     * width), so the text and the ✕ share the row, the action goes under them, and the banner
+     * ends before the EV slider's capsule.
+     */
+    private fun arrangeHint(top: Int, uprightWidth: Int = 0) {
+        val stacked = uprightWidth > 0
+        (hintAction.parent as? android.view.ViewGroup)?.removeView(hintAction)
+        hintRow.removeAllViews()
+        val box = a.dp(48)
+        if (stacked) {
+            hintText.maxWidth = Int.MAX_VALUE
+            hintRow.addView(hintText, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            hintRow.addView(hintCloseBox, LinearLayout.LayoutParams(box, box))
+            hint.addView(hintAction, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                gravity = Gravity.END
+                marginEnd = a.dp(10)
+                bottomMargin = a.dp(6)
+            })
+            place(hint, uprightWidth, WRAP_CONTENT, Gravity.TOP or Gravity.START, left = a.dp(12), top = top)
+        } else {
+            hintText.maxWidth = a.dp(420)
+            hintRow.addView(hintText, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            hintRow.addView(hintAction, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = a.dp(12) })
+            hintRow.addView(hintCloseBox, LinearLayout.LayoutParams(box, box))
+            place(hint, WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = top)
+        }
+    }
 
     // ---- Bottom (Pro): exposure bar and its panels ----
     private val aeChip = captionChip("EXPOSURE") { toggle(aePanel) }
@@ -557,7 +602,9 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         addView(controls, FrameLayout.LayoutParams(screenW, screenH, Gravity.CENTER))
         // Back to front. The REC pill sits in the mode switch's place (locked while recording):
         // over the image it covered Pro's statistics (owner, 2026-10-21).
-        listOf(a.info, recPill, hint, modeBox, leftColumn, settingsChip, a.exposureSlider, zoomRuler, recordButton, lensColumn,
+        // The hint after the EV slider: the slider's view reaches 130 px left of its capsule (room
+        // for its number) and takes touches from 40 px left of it, which is where the hint's ✕ is.
+        listOf(a.info, recPill, modeBox, leftColumn, settingsChip, a.exposureSlider, hint, zoomRuler, recordButton, lensColumn,
             flipButton, pauseButton, snapButton, mirrorButton, torchButton, proBarScroll,
             aePanel, isoPanel, shutterPanel, wbPanel, fpsPanel, a.focusBar, a.priorityPanel, adjustPanel, settingsSheet, lookSheet,
         ).forEach { controls.addView(it) }
@@ -637,8 +684,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         a.info.maxWidth = Int.MAX_VALUE
         place(a.info, WRAP_CONTENT, WRAP_CONTENT, top or start, left = side + a.dp(14), top = a.dp(10))
         place(recPill, WRAP_CONTENT, WRAP_CONTENT, top or start, left = a.dp(20), top = a.dp(16))
-        hintText.maxWidth = a.dp(420)
-        place(hint, WRAP_CONTENT, WRAP_CONTENT, top or centreH, top = a.dp(52))
+        arrangeHint(top = a.dp(52))
 
         // Left margin.
         place(modeBox, WRAP_CONTENT, WRAP_CONTENT, top or start, left = a.dp(20), top = a.dp(16))
@@ -708,8 +754,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         // use" dot, is this layout's top left: the mode switch starts beside the dot, not under it.
         val cornerLeft = a.dp(if (turn == 270) 42 else 16)
         place(recPill, WRAP_CONTENT, WRAP_CONTENT, top or start, left = cornerLeft, top = a.dp(14))
-        hintText.maxWidth = w - a.dp(140)
-        place(hint, WRAP_CONTENT, WRAP_CONTENT, top or centreH, top = imgTop + a.dp(52))
+        arrangeHint(top = imgTop + a.dp(52), uprightWidth = w - a.dp(12) - sliderW - a.dp(4))
 
         place(modeBox, WRAP_CONTENT, WRAP_CONTENT, top or start, left = cornerLeft, top = a.dp(14))
         place(settingsChip, WRAP_CONTENT, WRAP_CONTENT, top or end, right = a.dp(16), top = a.dp(14))
