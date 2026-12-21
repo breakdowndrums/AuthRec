@@ -1303,6 +1303,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         // Zooming past the next lens's field of view switches to it (in a clip too), or stays on this lens.
         choice("Zoom changes lens", false, listOf("On" to true, "Off" to false), { a.zoomLens }) { a.setZoomLens(it) }
         choice("Haptics", false, listOf("On" to true, "Off" to false), { a.haptics }) { a.setHaptics(it) }
+        // The text over the image (Simple has none, only warnings and messages).
+        choice("Info on screen", true, CameraActivity.InfoLevel.entries.map { it.label to it }, { a.infoLevel }) { a.setInfoLevel(it) }
         choice("Layout", false, listOf("Glass" to false, "Classic" to true), { a.classicUi }) { a.setClassicUi(it) }
         divider(false)
         action(false, "Gallery") { a.openGallery() }
@@ -1480,6 +1482,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         choice("Hard looks", false, listOf("As made" to false, "Softened" to true), { a.lutSoften }) { a.setLutSoften(it) }
         choice("Zoom changes lens", false, listOf("On" to true, "Off" to false), { a.zoomLens }) { a.setZoomLens(it) }
         choice("Haptics", false, listOf("On" to true, "Off" to false), { a.haptics }) { a.setHaptics(it) }
+        // The text over the image (Simple has none, only warnings and messages).
+        choice("Info on screen", true, CameraActivity.InfoLevel.entries.map { it.label to it }, { a.infoLevel }) { a.setInfoLevel(it) }
         choice("Layout", false, listOf("Glass" to false, "Classic" to true), { a.classicUi }) { a.setClassicUi(it) }
         fun buttons(pro: Boolean, vararg items: Pair<String, () -> Unit>) {
             val r = LinearLayout(a).apply {
