@@ -56,6 +56,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
     private val bitrateButton = kit.button("") { a.cycleBitrate() }
     private val resButton = kit.button("") { a.setSuperpixel(!a.superpixel) }
     private val sourceButton = kit.button("") { a.cycleSource() }
+    private val ispLookButton = kit.button("") { a.cycleIspLook() }
     private val aspectButton = kit.button("") { a.cycleAspect() }
     private val audioButton = kit.button("") { a.toggleAudio() }
     private val bakeButton = kit.button("") { a.setBake(!a.bakeLut) }
@@ -106,9 +107,9 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
         addView(resetButton)
     }
     private val proOnly = listOf(profileButton, importButton, codecButton, bitrateButton, audioButton, bakeButton, cleanButton, nrButton, exposureBar,
-        aspectButton, sourceButton)
-    private val videoOnly = listOf(codecButton, bitrateButton, audioButton, bakeButton, cleanButton, nrButton, fpsButton, sourceButton)
-    private val lockedWhileRecording = listOf(profileButton, fpsButton, codecButton, bitrateButton, resButton, sourceButton, audioButton, bakeButton,
+        aspectButton, sourceButton, ispLookButton)
+    private val videoOnly = listOf(codecButton, bitrateButton, audioButton, bakeButton, cleanButton, nrButton, fpsButton, sourceButton, ispLookButton)
+    private val lockedWhileRecording = listOf(profileButton, fpsButton, codecButton, bitrateButton, resButton, sourceButton, ispLookButton, audioButton, bakeButton,
         importButton, modeSwitch, lensButton, settingsButton, aspectButton, mirrorButton)
 
     override val lensAnchor: View get() = lensButton
@@ -126,7 +127,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
             views.forEach { addView(it, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)) }
         }
         val left = column(profileButton, viewButton, importButton, adjustButton, edrButton, evoButton, torchButton)
-        val right = column(recButton, pauseButton, snapButton, rawButton, photoNrButton, codecButton, bitrateButton, resButton, sourceButton, aspectButton, audioButton, bakeButton, cleanButton, nrButton)
+        val right = column(recButton, pauseButton, snapButton, rawButton, photoNrButton, codecButton, bitrateButton, resButton, sourceButton, ispLookButton, aspectButton, audioButton, bakeButton, cleanButton, nrButton)
         right.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
             val lp = a.exposureSlider.layoutParams as FrameLayout.LayoutParams
             val margin = v.width + 48 + 12
@@ -288,6 +289,10 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
         // Where 4K wouldn't record more than 2K (CameraActivity.fourKOffered) there's nothing to switch.
         resButton.isEnabled = resButton.isEnabled && (a.fourKOffered() || a.superpixel)
         sourceButton.text = "Source: ${a.source.label}"
+        // The ISP source's own setting: nothing to choose while the picture is developed from RAW.
+        ispLookButton.text = "ISP: ${a.ispLook.label}"
+        // Only with the ISP source: it says nothing about RAW, and this column is long as it is.
+        if (!a.simple && !a.photo) ispLookButton.visibility = if (a.source == CameraActivity.Source.ISP) View.VISIBLE else View.GONE
         audioButton.text = if (a.audioOn) "Audio: on" else "Audio: off"
         aspectButton.text = "Frame: ${a.aspect.label}"
         edrButton.text = when {

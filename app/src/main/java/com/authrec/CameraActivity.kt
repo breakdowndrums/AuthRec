@@ -477,6 +477,7 @@ class CameraActivity : Activity() {
         profile = runCatching { LogProfile.valueOf(prefs.getString("profile", null)!!) }.getOrDefault(LogProfile.APPLE_LOG)
         codec = runCatching { VideoCodec.valueOf(prefs.getString("codec", null)!!) }.getOrDefault(VideoCodec.HEVC_10)
         source = runCatching { Source.valueOf(prefs.getString("source", null)!!) }.getOrDefault(Source.RAW)
+        ispLook = runCatching { IspLook.valueOf(prefs.getString("ispLook", null)!!) }.getOrDefault(IspLook.NATURAL)
         bitrateMbps = prefs.getInt("bitrate", 150)
         bakeLut = prefs.getBoolean("recordLook", true)
         cleanup = prefs.getInt("cleanup", 2)
@@ -532,6 +533,7 @@ class CameraActivity : Activity() {
             .putString("profile", profile.name)
             .putString("codec", codec.name)
             .putString("source", source.name)
+            .putString("ispLook", ispLook.name)
             .putInt("bitrate", bitrateMbps)
             .putBoolean("recordLook", bakeLut)
             .putInt("cleanup", cleanup)
@@ -3420,7 +3422,31 @@ class CameraActivity : Activity() {
         if (!scanning && (camera != null || ispCamera != null)) restartPipeline()
     }
 
-    private fun ispModes() = IspModes(fps = capture.fps, evSteps = ispEvSteps, aeLock = capture.ae == AeMode.LOCKED, awbLock = capture.awbLock)
+    /**
+     * How much of the phone's own video look the ISP source keeps (owner, 1.0.0: "super saturated
+     * and sharpened"): Natural turns its sharpening off, its noise reduction to the least and its
+     * colour boost down ([IspCamera.naturalModes]); Clean is Natural with the phone's full
+     * noise reduction; Phone's own leaves the camera's defaults.
+     */
+    internal enum class IspLook(val label: String) { NATURAL("Natural"), CLEAN("Clean"), PHONE("Phone's own") }
+    internal var ispLook = IspLook.NATURAL
+        private set
+
+    internal fun cycleIspLook() = setIspLook(IspLook.entries[(ispLook.ordinal + 1) % IspLook.entries.size])
+
+    internal fun setIspLook(l: IspLook) {
+        if (l == ispLook || recorder != null || stopping) return
+        ispLook = l
+        EventLog.log("ISP picture: ${l.name}")
+        settingsChanged()
+        // Request keys only: the running session takes them, nothing reopens.
+        ispCamera?.update(ispModes())
+    }
+
+    private fun ispModes(cam: IspCamera? = ispCamera): IspModes {
+        val base = IspModes(fps = capture.fps, evSteps = ispEvSteps, aeLock = capture.ae == AeMode.LOCKED, awbLock = capture.awbLock)
+        return if (ispLook == IspLook.PHONE || cam == null) base else cam.naturalModes(base, fullNr = ispLook == IspLook.CLEAN)
+    }
 
     /** False where the lens can't be set up this way: the RAW pipeline is built instead. */
     private fun setupIspPipeline(): Boolean {
@@ -3471,7 +3497,7 @@ class CameraActivity : Activity() {
         val cam = ispCamera ?: return
         val r = ispRenderer ?: return
         val target = runCatching { r.cameraSurface }.getOrElse { return onIspFailure(cam, "GL setup failed") }
-        cam.open(target, ispModes())
+        cam.open(target, ispModes(cam))
     }
 
     /** Recorded frame of the ISP source: width, height, and the share of the stream's height it keeps (as [frameSize]). */
@@ -3545,7 +3571,7 @@ class CameraActivity : Activity() {
         recordStartMs = SystemClock.elapsedRealtime()
         lastResult = null
         EventLog.log("Recording ${w}x$h (${aspect.label}) ${recCodec.name} $bitrateMbps Mbps ${capture.fps} fps on ${lenses.getOrNull(lensIndex)?.key}, " +
-            "ISP source (${cam.size.width}x${cam.size.height} HLG), ${profile.name}, ${if (bakeLut || simple) "look baked" else "log"}, " +
+            "ISP source (${cam.size.width}x${cam.size.height} HLG, ${ispLook.name} = ${cam.describeModes()}), ${profile.name}, ${if (bakeLut || simple) "look baked" else "log"}, " +
             "eDR ${if (edrOn) "$edrHighlights/$edrShadows" else "off"}, AE ${capture.ae.name.lowercase()} EV %+.1f, ".format(exposureEv) +
             (if (mirrored()) "mirrored, " else "") + (if (turn != 0) "turned $turn°, " else "") + "battery %.1f °C".format(batteryTempC))
         r.startRecording(rec, capture.fps, bakeLut || simple, keep) { err ->
@@ -3574,7 +3600,7 @@ class CameraActivity : Activity() {
             heatNote()?.let { append(it) }
             if (!simple) {
                 if (isNotEmpty()) append("\n")
-                append("$fw×$fh" + (if (aspect != FrameAspect.OPEN_GATE) " ${aspect.label}" else "") + " · ISP source · ${profile.label} · records " +
+                append("$fw×$fh" + (if (aspect != FrameAspect.OPEN_GATE) " ${aspect.label}" else "") + " · ISP source, ${ispLook.label.lowercase()} · ${profile.label} · records " +
                     (if (bakeLut) "the look" else "Log") + "\n")
                 append("ISO ${iso ?: "-"} · $shutter · %.1f fps · frame %.1f ms".format(stats.fps, stats.glMs))
                 if (stats.viewFps < stats.fps - 2) append(" · view %.0f fps".format(stats.viewFps))
@@ -4123,6 +4149,7 @@ class CameraActivity : Activity() {
             if (extras.containsKey("photoraw")) setPhotoRaw(extras.getBoolean("photoraw"))
             extras.getString("codec")?.let { setCodec(VideoCodec.valueOf(it)) }
             extras.getString("source")?.let { v -> Source.entries.firstOrNull { it.name == v }?.let { setSource(it) } }
+            extras.getString("isplook")?.let { v -> IspLook.entries.firstOrNull { it.name == v }?.let { setIspLook(it) } }
             if (extras.containsKey("bitrate")) bitrateMbps = extras.getInt("bitrate")
             if (extras.containsKey("bake")) bakeLut = extras.getBoolean("bake")
             if (extras.containsKey("superpixel")) setSuperpixel(extras.getBoolean("superpixel"))

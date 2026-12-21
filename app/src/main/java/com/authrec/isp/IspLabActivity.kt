@@ -58,7 +58,10 @@ import java.nio.ByteOrder
  *   view = a look's label as the app lists it, or "Log"; look = false (`--ez`: viewfinder shows the log),
  *   y2y = false (`--ez`: the driver's Y'CbCr → RGB instead of ours), range = full | limited,
  *   cmd = rec (with secs = clip length, `--ei`, default 10; bake = true `--ez` records the look;
- *     bitrate = Mbps `--ei`; codec = HEVC_10 | HEVC_8 | AVC_8; curve = gamma `--ef` with tonemap 0; audio = false `--ez`) | probe (with set = sizes | modes | one).
+ *     bitrate = Mbps `--ei`; codec = HEVC_10 | HEVC_8 | AVC_8; curve = gamma `--ef` with tonemap 0; audio = false `--ez`) |
+ *     probe (with set = sizes | modes | natural | one; cx, cy = where the saved crop sits, 0..1 `--ef`; crop = its side,
+ *     count = frames, thumb = the whole frame's width, all `--ei`),
+ *   vendor = "tag.name=i:4;other.tag=b:0" (vendor tags, IspModes.vendor), aberration (`--ei`), aelock / awblock (`--ez`).
  * Every `am start` pauses and resumes the activity (the camera reopens), so a recording is timed
  * by `secs`, not stopped by a second command. Results: logcat tag AuthRec, lines "ISPLAB …".
  */
@@ -93,6 +96,11 @@ class IspLabActivity : Activity() {
     private var recCodec = VideoCodec.HEVC_10
     private var recAudio: Boolean? = null
     private var probeSet = "one"
+    private var cropX = 0.5f
+    private var cropY = 0.5f
+    private var cropSize = 512
+    private var grabCount = 8
+    private var thumbWidth = 960
 
     private var recorder: Recorder? = null
     private var recStartMs = 0L
@@ -144,7 +152,14 @@ class IspLabActivity : Activity() {
         sizeAsked = x.getString("size")?.split("x")?.takeIf { it.size == 2 }?.let { Size(it[0].toInt(), it[1].toInt()) }
         fun mode(key: String) = if (x.containsKey(key)) x.getInt(key) else null
         modes = IspModes(fps = x.getInt("fps", prefs.getInt("fps", 30)), noiseReduction = mode("nr"), edge = mode("edge"),
-            tonemap = mode("tonemap"), stabilization = mode("stab"), evSteps = x.getInt("ev", 0), hlg = x.getBoolean("hlg", true), curveGamma = x.getFloat("curve", 1f))
+            tonemap = mode("tonemap"), stabilization = mode("stab"), evSteps = x.getInt("ev", 0), hlg = x.getBoolean("hlg", true), curveGamma = x.getFloat("curve", 1f),
+            aberration = mode("aberration"), aeLock = x.getBoolean("aelock", false), awbLock = x.getBoolean("awblock", false),
+            vendor = x.getString("vendor")?.split(';')?.filter { '=' in it }?.associate { it.substringBefore('=').trim() to it.substringAfter('=').trim() } ?: emptyMap())
+        cropX = x.getFloat("cx", 0.5f)
+        cropY = x.getFloat("cy", 0.5f)
+        cropSize = x.getInt("crop", 512)
+        grabCount = x.getInt("count", 8)
+        thumbWidth = x.getInt("thumb", 960)
         gainEv = x.getFloat("gain", 0f)
         profile = runCatching { LogProfile.valueOf(x.getString("profile") ?: prefs.getString("profile", null) ?: "SLOG3") }.getOrDefault(LogProfile.SLOG3)
         viewLabel = x.getString("view") ?: prefs.getString("view", null)
@@ -452,6 +467,46 @@ class IspLabActivity : Activity() {
                 v("sdr-8bit", base.copy(hlg = false))
                 v("base-again", base)
             }
+            // How far the ISP's own look can be turned down (owner: "super saturated and sharpened"): sharpening and
+            // noise reduction by the standard keys, then the Qualcomm and Xiaomi tags the HAL knows (dumpsys media.camera).
+            "natural" -> {
+                fun v(name: String, m: IspModes) { probeQueue += Variant(name, lensSpec, size, m) }
+                fun tag(name: String, tagName: String, spec: String) = v(name, base.copy(vendor = base.vendor + (tagName to spec)))
+                val q = "org.codeaurora.qcamera3"
+                v("base", base)
+                v("edge-off", base.copy(edge = CaptureRequest.EDGE_MODE_OFF))
+                v("edge-fast", base.copy(edge = CaptureRequest.EDGE_MODE_FAST))
+                v("edge-hq", base.copy(edge = CaptureRequest.EDGE_MODE_HIGH_QUALITY))
+                v("nr-off", base.copy(noiseReduction = CaptureRequest.NOISE_REDUCTION_MODE_OFF))
+                v("nr-minimal", base.copy(noiseReduction = CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL))
+                v("nr-fast", base.copy(noiseReduction = CaptureRequest.NOISE_REDUCTION_MODE_FAST))
+                v("nr-hq", base.copy(noiseReduction = CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY))
+                for ((n, nr) in listOf("off" to CaptureRequest.NOISE_REDUCTION_MODE_OFF, "minimal" to CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL,
+                    "fast" to CaptureRequest.NOISE_REDUCTION_MODE_FAST, "hq" to CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)) {
+                    v("edge-off+nr-$n", base.copy(edge = CaptureRequest.EDGE_MODE_OFF, noiseReduction = nr))
+                }
+                for (s in listOf(0, 1, 2, 4, 6)) tag("sharp-$s", "$q.sharpness.strength", "i:$s")
+                tag("misharp-0", "com.xiaomi.sharpness.strength", "i:0")
+                for (s in listOf(0, 3, 4, 5, 7, 10)) tag("sat-$s", "$q.saturation.use_saturation", "i:$s")
+                for (s in listOf(1, 3, 5, 8)) tag("contrast-$s", "$q.contrast.level", "i:$s")
+                tag("colorenh-0", "xiaomi.colorenhancement.enabled", "b:0")
+                tag("colorenh-1", "xiaomi.colorenhancement.enabled", "b:1")
+                tag("tdn-off", "$q.temporal_denoise.enable", "b:0")
+                tag("adrc-off", "$q.adrc.disable", "b:1")
+                tag("ltmdc-off", "org.quic.camera.ispcontrol.DisableBLTMDC", "b:1")
+                tag("aiie-off", "xiaomi.aiie.videoEnable", "i:0")
+                tag("asd-off", "xiaomi.ai.asd.enabled", "b:0")
+                tag("depurple-off", "xiaomi.depurple.enabled", "b:0")
+                tag("videofilter-off", "xiaomi.videofilter.enabled", "b:0")
+                tag("milog", "xiaomi.pro.video.log.enabled", "b:1")
+                tag("mimovie", "xiaomi.pro.video.movie.enabled", "b:1")
+                tag("cinelook", "xiaomi.video.cinelook.enabled", "b:1")
+                v("aberration-off", base.copy(aberration = CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_OFF))
+                v("tonemap-linear", base.copy(tonemap = CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE))
+                v("tonemap-fast", base.copy(tonemap = CaptureRequest.TONEMAP_MODE_FAST))
+                v("sdr-8bit", base.copy(hlg = false))
+                v("base-again", base)
+            }
             else -> probeQueue += Variant("one", lensSpec, size, base)
         }
         probeDir = File(getExternalFilesDir(null), "isp/${probeSet}-${lensSpec.replace("/", "_")}").apply {
@@ -510,7 +565,7 @@ class IspLabActivity : Activity() {
 
     private fun grab(v: Variant, r: IspRenderer, cam: IspCamera) {
         val before = lastStats
-        r.capture(IspRenderer.Capture(count = 8, crop = 512, thumbWidth = 960) { c ->
+        r.capture(IspRenderer.Capture(count = grabCount, crop = cropSize, thumbWidth = thumbWidth, centreX = cropX, centreY = cropY) { c ->
             val dir = probeDir ?: return@Capture
             val ts = c.timestamps
             // Sensor frame rate over the captured run (read-backs don't change when frames were taken).
@@ -528,7 +583,8 @@ class IspLabActivity : Activity() {
             main.post {
                 line("${v.name} | $streamLabel | ${c.frames.size} frames at %.2f fps (shown %.1f) | %s | %s range, %s | %s%s".format(
                     fps, before?.fps ?: 0.0, IspRenderer.dataSpaceName(c.dataSpace), if (c.fullRange) "full" else "limited",
-                    if (c.y2y) "codes" else "driver RGB", cam.describeResult(), c.error?.let { " | capture error: $it" } ?: ""))
+                    if (c.y2y) "codes" else "driver RGB", cam.describeResult(), c.error?.let { " | capture error: $it" } ?: "") +
+                    cam.vendorRefused.entries.joinToString("") { " | REFUSED ${it.key}: ${it.value}" })
                 main.postDelayed({ nextVariant() }, 300)
             }
         })

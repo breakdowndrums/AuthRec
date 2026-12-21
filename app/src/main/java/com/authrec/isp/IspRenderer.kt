@@ -538,11 +538,11 @@ internal class IspRenderer(
     // ---- Probe captures (what the ISP delivers, pixel for pixel) ----
 
     /**
-     * [count] frames' centre [crop]×[crop] pixels as the sampler returns them (Y'CbCr codes with
+     * [count] frames' [crop]×[crop] pixels around ([centreX], [centreY]) of the frame as the sampler returns them (Y'CbCr codes with
      * GL_EXT_YUV_target, else the driver's R'G'B'), each as 16-bit triples (value × 65535), their
      * sensor timestamps, and the first frame whole as the HLG signal at [thumbWidth] px (8-bit).
      */
-    class Capture(val count: Int, val crop: Int, val thumbWidth: Int, val onDone: (Capture) -> Unit) {
+    class Capture(val count: Int, val crop: Int, val thumbWidth: Int, val centreX: Float = 0.5f, val centreY: Float = 0.5f, val onDone: (Capture) -> Unit) {
         val frames = ArrayList<ShortArray>()
         val timestamps = ArrayList<Long>()
         var thumb: Bitmap? = null
@@ -568,7 +568,10 @@ internal class IspRenderer(
                 c.thumb = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888).apply { copyPixelsFromBuffer(bytes) }
             }
             val n = c.crop
-            val cropBox = floatArrayOf((width - n) / 2f / width, (height - n) / 2f / height, n.toFloat() / width, n.toFloat() / height)
+            // The crop's centre as asked, kept inside the frame; whole pixels so nothing is resampled.
+            val x0 = (c.centreX * width - n / 2f).roundToInt().coerceIn(0, width - n)
+            val y0 = (c.centreY * height - n / 2f).roundToInt().coerceIn(0, height - n)
+            val cropBox = floatArrayOf(x0.toFloat() / width, y0.toFloat() / height, n.toFloat() / width, n.toFloat() / height)
             val floats = readTarget(GLES30.GL_RGBA32F, n, n, 3, cropBox, GLES30.GL_FLOAT, 16 * n * n).asFloatBuffer()
             val out = ShortArray(n * n * 3)
             for (i in 0 until n * n) for (k in 0 until 3) out[i * 3 + k] = (floats.get(i * 4 + k).coerceIn(0f, 1f) * 65535f).roundToInt().toShort()

@@ -42,6 +42,15 @@ data class IspModes(
     val awbLock: Boolean = false,
     /** With [tonemap] = CONTRAST_CURVE: out = in^(1/gamma) instead of the straight line (lab: what the curve acts on). */
     val curveGamma: Float = 1f,
+    /** COLOR_CORRECTION_ABERRATION_MODE_*. */
+    val aberration: Int? = null,
+    /**
+     * Vendor tags by name → "type:value" (b byte, i int, f float, l long; ba / ia / fa arrays,
+     * comma separated), e.g. "org.codeaurora.qcamera3.saturation.use_saturation" → "i:3". A tag
+     * the camera doesn't know is skipped (see [IspCamera.vendorRefused]): other phones never
+     * fail on them.
+     */
+    val vendor: Map<String, String> = emptyMap(),
 )
 
 /**
@@ -220,6 +229,87 @@ class IspCamera(
             }
         }
         m.stabilization?.let { set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, it) }
+        m.aberration?.let { set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, it) }
+        for ((name, spec) in m.vendor) setVendor(this, name, spec)
+    }
+
+    /** Vendor tags of the current modes this camera refused (unknown tag or wrong type), with why. */
+    val vendorRefused = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    private fun setVendor(b: CaptureRequest.Builder, name: String, spec: String) {
+        if (vendorRefused.containsKey(name)) return
+        try {
+            val type = spec.substringBefore(':')
+            val v = spec.substringAfter(':')
+            when (type) {
+                "b" -> b.set(CaptureRequest.Key(name, Byte::class.javaObjectType), v.toInt().toByte())
+                "i" -> b.set(CaptureRequest.Key(name, Int::class.javaObjectType), v.toInt())
+                "f" -> b.set(CaptureRequest.Key(name, Float::class.javaObjectType), v.toFloat())
+                "l" -> b.set(CaptureRequest.Key(name, Long::class.javaObjectType), v.toLong())
+                "ba" -> b.set(CaptureRequest.Key(name, ByteArray::class.java), v.split(',').map { it.trim().toInt().toByte() }.toByteArray())
+                "ia" -> b.set(CaptureRequest.Key(name, IntArray::class.java), v.split(',').map { it.trim().toInt() }.toIntArray())
+                "fa" -> b.set(CaptureRequest.Key(name, FloatArray::class.java), v.split(',').map { it.trim().toFloat() }.toFloatArray())
+                else -> throw IllegalArgumentException("type $type")
+            }
+        } catch (e: Exception) {
+            // IllegalArgumentException: the camera has no such tag. Never a reason to fail the stream.
+            vendorRefused[name] = e.message ?: e.javaClass.simpleName
+            Log.i(TAG, "ISP camera $openId: vendor tag $name not set (${e.message})")
+        }
+    }
+
+    /** What the last capture result says of vendor tag [name] (read as [spec]'s type), or null. */
+    private fun vendorResult(r: TotalCaptureResult, name: String, spec: String): String? = runCatching {
+        when (spec.substringBefore(':')) {
+            "b" -> r.get(CaptureResult.Key(name, Byte::class.javaObjectType))?.toString()
+            "i" -> r.get(CaptureResult.Key(name, Int::class.javaObjectType))?.toString()
+            "f" -> r.get(CaptureResult.Key(name, Float::class.javaObjectType))?.toString()
+            "l" -> r.get(CaptureResult.Key(name, Long::class.javaObjectType))?.toString()
+            "ba" -> r.get(CaptureResult.Key(name, ByteArray::class.java))?.joinToString(",")
+            "ia" -> r.get(CaptureResult.Key(name, IntArray::class.java))?.joinToString(",")
+            "fa" -> r.get(CaptureResult.Key(name, FloatArray::class.java))?.joinToString(",")
+            else -> null
+        }
+    }.getOrNull()
+
+    /**
+     * [base] with the phone's own look turned down as far as this camera lets it (owner, 1.0.0:
+     * "super saturated and sharpened"), by what the X14's HAL honoured in the HLG10 stream
+     * (feedback item 136):
+     *  - sharpening off (EDGE_MODE_OFF: the halos and the crunch go, and a third of the noise with them),
+     *  - noise reduction at MINIMAL unless [fullNr] (grain instead of smeared shadows; OFF is five times the noise),
+     *  - the colour boost down where the camera has Qualcomm's saturation dial and is a Xiaomi: two steps under
+     *    its default (X14: 5 → 3, chroma × 0.6), which is where ordinary colours match the RAW path's (the default
+     *    shows them 1.6× as saturated, one step down still 1.3–1.4×; the most saturated colours end about 0.75×).
+     *    Other makers' defaults aren't known, so theirs stay.
+     * Only modes the camera lists are asked for, so elsewhere this changes less or nothing.
+     */
+    fun naturalModes(base: IspModes, fullNr: Boolean): IspModes {
+        val edges = characteristics.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+        val nrs = characteristics.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+        return base.copy(
+            edge = if (edges?.contains(CameraMetadata.EDGE_MODE_OFF) == true) CameraMetadata.EDGE_MODE_OFF else base.edge,
+            noiseReduction = if (!fullNr && nrs?.contains(CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL) == true) CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL else base.noiseReduction,
+            vendor = base.vendor + listOfNotNull(saturationDown()),
+        )
+    }
+
+    /** Qualcomm's saturation dial two steps under its default, as a vendor tag for [IspModes.vendor]; null without the dial. */
+    private fun saturationDown(): Pair<String, String>? {
+        if (!android.os.Build.MANUFACTURER.equals("Xiaomi", ignoreCase = true)) return null
+        // [min, max, default, step] (X14: 0 10 5 1).
+        val range = runCatching { characteristics.get(CameraCharacteristics.Key(QTI_SATURATION_RANGE, IntArray::class.java)) }.getOrNull() ?: return null
+        if (range.size < 4 || range[3] <= 0) return null
+        val level = (range[2] - 2 * range[3]).coerceAtLeast(range[0])
+        return if (level == range[2]) null else QTI_SATURATION to "i:$level"
+    }
+
+    /** The processing asked for now, in a few words for the event log ("edge 0 NR 3 use_saturation i:3"; "defaults"). */
+    fun describeModes(): String {
+        val m = modes
+        return listOfNotNull(m.edge?.let { "edge $it" }, m.noiseReduction?.let { "NR $it" },
+            m.vendor.entries.filter { !vendorRefused.containsKey(it.key) }.joinToString(" ") { "${it.key.substringAfterLast('.')} ${it.value}" }.ifEmpty { null })
+            .joinToString(" ").ifEmpty { "defaults" }
     }
 
     /** What the HAL's last capture result says it did, for the probe's report. */
@@ -240,7 +330,14 @@ class IspCamera(
             "ISO ${g(CaptureResult.SENSOR_SENSITIVITY)} boost ${g(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)} " +
             "1/${g(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { (1e9 / it).toInt() }} frame ${g(CaptureResult.SENSOR_FRAME_DURATION)?.let { "%.1f ms".format(it / 1e6) }} " +
             "fps ${g(CaptureResult.CONTROL_AE_TARGET_FPS_RANGE)} zoom ${g(CaptureResult.CONTROL_ZOOM_RATIO)} crop ${g(CaptureResult.SCALER_CROP_REGION)?.flattenToString()} " +
-            "active ${g(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)} AE ${g(CaptureResult.CONTROL_AE_STATE)}"
+            "active ${g(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)} AE ${g(CaptureResult.CONTROL_AE_STATE)} " +
+            "AWB ${g(CaptureResult.CONTROL_AWB_STATE)} gains ${g(CaptureResult.COLOR_CORRECTION_GAINS)} effect ${g(CaptureResult.CONTROL_EFFECT_MODE)} scene ${g(CaptureResult.CONTROL_SCENE_MODE)}" +
+            // The vendor tags asked for, and the ones worth knowing either way, as the result echoes them (— = not in the result).
+            (modes.vendor + WATCHED_VENDOR.filterKeys { it !in modes.vendor }).entries.joinToString("") { (name, spec) ->
+                val asked = if (name in modes.vendor) (if (vendorRefused.containsKey(name)) "refused" else spec.substringAfter(':')) else null
+                val got = vendorResult(r, name, spec)
+                if (asked == null && got == null) "" else " | ${name.substringAfter("qcamera3.").substringAfter("xiaomi.")}${asked?.let { " asked $it" } ?: ""} → ${got ?: "—"}"
+            }
     }
 
     fun close() = handler.post { closeNow() }
@@ -257,6 +354,18 @@ class IspCamera(
 
     companion object {
         private const val TAG = "AuthRec"
+
+        private const val QTI_SATURATION = "org.codeaurora.qcamera3.saturation.use_saturation"
+        private const val QTI_SATURATION_RANGE = "org.codeaurora.qcamera3.saturation.range"
+
+        /** Vendor tags read back from every result in [describeResult] (name → type). */
+        private val WATCHED_VENDOR = mapOf(
+            "org.codeaurora.qcamera3.saturation.use_saturation" to "i:",
+            "org.codeaurora.qcamera3.sharpness.strength" to "i:",
+            "org.codeaurora.qcamera3.contrast.level" to "i:",
+            "xiaomi.colorenhancement.enabled" to "b:",
+            "xiaomi.pro.video.log.enabled" to "b:",
+        )
 
         /**
          * The stream a lens gives for 4K or 2K ([twoK]): the widest listed size of the sensor's
