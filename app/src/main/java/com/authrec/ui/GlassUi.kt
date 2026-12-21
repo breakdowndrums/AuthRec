@@ -656,6 +656,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     /** Rows only video uses (hidden in Photo mode), and Photo's own. */
     private val videoRows = mutableListOf<View>()
     private val photoRows = mutableListOf<View>()
+    /** The ISP source's own rows: only there while it is the source. */
+    private val ispRows = mutableListOf<View>()
     private lateinit var settingsScroll: ScrollView
     /** The sheet is about to open. */
     private var settingsOpened: () -> Unit = { settingsScroll.scrollTo(0, 0) }
@@ -1196,8 +1198,10 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
                         seg.getChildAt(i).alpha = if (can(o.second)) 1f else 0.4f
                     }
                 }
-                // Nothing lit where no option can be used (Colour NR with the colour clean-up off).
-                mark(if (usable != null && options.none { usable(it.second) }) -1 else options.indexOfFirst { it.second == current() })
+                // Nothing lit where no option can be used (Colour NR with the colour clean-up off);
+                // [current] runs either way: it also shows or hides the row's note.
+                val now = current()
+                mark(if (usable != null && options.none { usable(it.second) }) -1 else options.indexOfFirst { it.second == now })
             }
             return r
         }
@@ -1245,7 +1249,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         }, usable = { it == CameraActivity.Source.RAW || a.ispOffered() }, note = sourceNote) { a.setSource(it) }
         // How much of the phone's own look the ISP source keeps: as in the flat list.
         val ispLookNote = kit.label("", 11f, dim = true)
-        choice("ISP picture", true, CameraActivity.IspLook.entries.map { it.label to it }, {
+        ispRows += choice("ISP picture", true, CameraActivity.IspLook.entries.map { it.label to it }, {
             ispLookNote.text = if (a.source == CameraActivity.Source.ISP) "Natural: the phone's sharpening off, its noise reduction at the least, its colour boost down. " +
                     "Clean keeps the full noise reduction. Phone's own is the camera's look as it comes." else ""
             ispLookNote.visibility = if (ispLookNote.text.isEmpty() || a.simple) View.GONE else View.VISIBLE
@@ -1389,8 +1393,10 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
                         seg.getChildAt(i).alpha = if (can(o.second)) 1f else 0.4f
                     }
                 }
-                // Nothing lit where no option can be used (Colour NR with the colour clean-up off).
-                mark(if (usable != null && options.none { usable(it.second) }) -1 else options.indexOfFirst { it.second == current() })
+                // Nothing lit where no option can be used (Colour NR with the colour clean-up off);
+                // [current] runs either way: it also shows or hides the row's note.
+                val now = current()
+                mark(if (usable != null && options.none { usable(it.second) }) -1 else options.indexOfFirst { it.second == now })
             }
             return r
         }
@@ -1431,7 +1437,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         }, usable = { it == CameraActivity.Source.RAW || a.ispOffered() }, note = sourceNote) { a.setSource(it) }
         val ispLookNote = kit.label("", 11f, dim = true)
         videoRows += ispLookNote
-        videoRows += choice("ISP picture", true, CameraActivity.IspLook.entries.map { it.label to it }, {
+        ispRows += choice("ISP picture", true, CameraActivity.IspLook.entries.map { it.label to it }, {
             ispLookNote.text = if (a.source == CameraActivity.Source.ISP) "Natural: the phone's sharpening off, its noise reduction at the least, its colour boost down. " +
                     "Clean keeps the full noise reduction. Phone's own is the camera's look as it comes." else ""
             ispLookNote.visibility = if (ispLookNote.text.isEmpty() || a.simple) View.GONE else View.VISIBLE
@@ -1912,6 +1918,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         if (a.photo) videoRows.forEach { it.visibility = View.GONE }
         else videoRows.forEach { if (it is LinearLayout && it !in proSettings) it.visibility = View.VISIBLE }
         photoRows.forEach { it.visibility = if (a.photo) View.VISIBLE else View.GONE }
+        ispRows.forEach { it.visibility = if (pro && !a.photo && a.source == CameraActivity.Source.ISP) View.VISIBLE else View.GONE }
     }
 
     /** ISO / shutter chips and dials: the camera's own values while auto exposure runs. */
