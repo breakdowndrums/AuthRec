@@ -6,7 +6,6 @@ import android.graphics.Color
 import android.graphics.RectF
 import android.graphics.drawable.ColorDrawable
 import android.view.MotionEvent
-import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewTreeObserver
 import android.view.animation.DecelerateInterpolator
@@ -14,6 +13,7 @@ import android.widget.AbsListView
 import android.widget.FrameLayout
 import android.widget.GridView
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.roundToInt
 
@@ -50,6 +50,8 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
     private var want = 0f
     private var anchor = 0
     private var pinching = false
+    /** The fingers' distance at the last move (0: measure anew). */
+    private var span = 0f
     private var settle: ValueAnimator? = null
     private var pendingMove: ViewTreeObserver.OnPreDrawListener? = null
 
@@ -88,46 +90,66 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
 
+    /**
+     * Two fingers down are a pinch until all are up. Read straight from the fingers' distance:
+     * Android's ScaleGestureDetector stops once they are 27 mm apart, and closing them is how one
+     * zooms out here (a single pinch went one or two sizes and no further).
+     */
     override fun dispatchTouchEvent(e: MotionEvent): Boolean {
-        if (e.actionMasked == MotionEvent.ACTION_DOWN) pinching = false
-        if (!pinching && e.pointerCount >= 2 && grid.childCount > 0) {
-            pinching = true
-            // The grid's own scroll or press ends here; it hears nothing more of this touch.
-            val cancel = MotionEvent.obtain(e).apply { action = MotionEvent.ACTION_CANCEL }
-            super.dispatchTouchEvent(cancel)
-            cancel.recycle()
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> pinching = false
+            MotionEvent.ACTION_POINTER_DOWN -> if (grid.childCount > 0) {
+                if (!pinching) {
+                    // The grid's own scroll or press ends here; it hears nothing more of this touch.
+                    val cancel = MotionEvent.obtain(e).apply { action = MotionEvent.ACTION_CANCEL }
+                    super.dispatchTouchEvent(cancel)
+                    cancel.recycle()
+                    pinching = true
+                    begin((e.getX(0) + e.getX(1)) / 2, (e.getY(0) + e.getY(1)) / 2)
+                }
+                span = spanOf(e)
+            }
+            MotionEvent.ACTION_MOVE -> if (pinching && e.pointerCount >= 2) {
+                val now = spanOf(e)
+                if (span > 0f) pinch(now / span)
+                span = now
+            }
+            // Which finger left decides which two are measured: start again from the next move.
+            MotionEvent.ACTION_POINTER_UP -> if (pinching) {
+                span = 0f
+                if (e.pointerCount == 2) end()
+            }
+            MotionEvent.ACTION_CANCEL -> if (pinching) end()
         }
-        scaler.onTouchEvent(e)
         return if (pinching) true else super.dispatchTouchEvent(e)
     }
 
-    private val scaler = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-        override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
-            if (grid.childCount == 0) return false
-            settle?.cancel()
-            want = cellPx * grid.scaleX
-            anchor = itemAt(d.focusX, d.focusY)
-            grid.pivotX = d.focusX
-            grid.pivotY = d.focusY
-            return true
-        }
+    /** The distance of the first two fingers, never so small that a tremble doubles it. */
+    private fun spanOf(e: MotionEvent) = hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1)).coerceAtLeast(dp(32).toFloat())
 
-        override fun onScale(d: ScaleGestureDetector): Boolean {
-            want = (want * d.scaleFactor).coerceIn(cell(STEPS.lastIndex) * 0.9f, cell(0) * 1.1f)
-            val z = STEPS.indices.minBy { abs(ln(want / cell(it))) }
-            if (columns(z) != columns(zoom)) change(z) else setGridScale(want / cellPx)
-            return true
-        }
+    private fun begin(x: Float, y: Float) {
+        settle?.cancel()
+        want = cellPx * grid.scaleX
+        anchor = itemAt(x, y)
+        grid.pivotX = x
+        grid.pivotY = y
+    }
 
-        override fun onScaleEnd(d: ScaleGestureDetector) {
-            settle = ValueAnimator.ofFloat(grid.scaleX, 1f).apply {
-                duration = 200
-                interpolator = DecelerateInterpolator(1.6f)
-                addUpdateListener { setGridScale(it.animatedValue as Float) }
-                start()
-            }
+    private fun pinch(factor: Float) {
+        want = (want * factor).coerceIn(cell(STEPS.lastIndex) * 0.9f, cell(0) * 1.1f)
+        val z = STEPS.indices.minBy { abs(ln(want / cell(it))) }
+        if (columns(z) != columns(zoom)) change(z) else setGridScale(want / cellPx)
+    }
+
+    private fun end() {
+        settle?.cancel()
+        settle = ValueAnimator.ofFloat(grid.scaleX, 1f).apply {
+            duration = 200
+            interpolator = DecelerateInterpolator(1.6f)
+            addUpdateListener { setGridScale(it.animatedValue as Float) }
+            start()
         }
-    }).apply { isQuickScaleEnabled = false }
+    }
 
     private fun setGridScale(s: Float) {
         grid.scaleX = s
@@ -161,32 +183,45 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
         applyColumns()
         val s1 = want / cellPx
         setGridScale(s1)
-        // (In this order: a data change on its own would keep the first row in place, not the anchor's.)
-        (grid.adapter as? android.widget.BaseAdapter)?.notifyDataSetChanged()
-        grid.setSelectionFromTop(anchor, (py - cellPx / 2f).toInt())
         onZoom(z)
+        placeAt(anchor, (py - cellPx / 2f).toInt()) {
+            for (i in 0 until grid.childCount) {
+                val c = grid.getChildAt(i)
+                val from = before[grid.firstVisiblePosition + i]
+                c.pivotX = 0f
+                c.pivotY = 0f
+                if (from != null && c.width > 0) {
+                    c.translationX = px + (from.left - px) / s1 - c.left
+                    c.translationY = py + (from.top - py) / s1 - c.top
+                    c.scaleX = from.width() / s1 / c.width
+                    c.scaleY = c.scaleX
+                } else {
+                    c.alpha = 0f
+                }
+                c.animate().translationX(0f).translationY(0f).scaleX(1f).scaleY(1f).alpha(1f)
+                    .setDuration(MOVE_MS).setInterpolator(DecelerateInterpolator(1.6f)).start()
+            }
+        }
+    }
 
+    /**
+     * Lays the grid out with picture [i]'s row at [top], as near as the list's ends allow, then
+     * runs [then], all before the next frame is drawn. In two steps: setSelection brings the row
+     * into view and the list is scrolled the rest once laid out. (setSelectionFromTop is ignored
+     * by a GridView in touch mode, and new columns make it drop its rows and its position.)
+     */
+    private fun placeAt(i: Int, top: Int, then: () -> Unit = {}) {
+        grid.setSelection(i)
         pendingMove?.let { grid.viewTreeObserver.removeOnPreDrawListener(it) }
         pendingMove = object : ViewTreeObserver.OnPreDrawListener {
             override fun onPreDraw(): Boolean {
                 grid.viewTreeObserver.removeOnPreDrawListener(this)
                 pendingMove = null
-                for (i in 0 until grid.childCount) {
-                    val c = grid.getChildAt(i)
-                    val from = before[grid.firstVisiblePosition + i]
-                    c.pivotX = 0f
-                    c.pivotY = 0f
-                    if (from != null && c.width > 0) {
-                        c.translationX = px + (from.left - px) / s1 - c.left
-                        c.translationY = py + (from.top - py) / s1 - c.top
-                        c.scaleX = from.width() / s1 / c.width
-                        c.scaleY = c.scaleX
-                    } else {
-                        c.alpha = 0f
-                    }
-                    c.animate().translationX(0f).translationY(0f).scaleX(1f).scaleY(1f).alpha(1f)
-                        .setDuration(MOVE_MS).setInterpolator(DecelerateInterpolator(1.6f)).start()
-                }
+                val first = grid.getChildAt(0) ?: return true
+                val n = grid.numColumns.coerceAtLeast(1)
+                val now = first.top + (i / n - grid.firstVisiblePosition / n) * (first.height + grid.verticalSpacing)
+                if (now != top) grid.scrollListBy(now - top)
+                then()
                 return true
             }
         }
@@ -195,7 +230,7 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
 
     /** Scrolls to picture [i] if it isn't in view (back from the viewer, which was swiped on). */
     fun reveal(i: Int) {
-        if (i < grid.firstVisiblePosition || i > grid.lastVisiblePosition) grid.setSelectionFromTop(i, dp(24))
+        if (i < grid.firstVisiblePosition || i > grid.lastVisiblePosition) placeAt(i, (height - cellPx) / 2)
     }
 
     companion object {

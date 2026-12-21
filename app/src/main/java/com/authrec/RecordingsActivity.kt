@@ -573,14 +573,14 @@ class RecordingsActivity : Activity() {
         rowUpdaters[clip.uri]!!()
         val texts = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), 0, dp(6), 0)
+            setPadding(dp(if (upright) 10 else 14), 0, dp(if (upright) 0 else 6), 0)
             addView(kit.label(clip.name, 14f).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.MIDDLE })
             addView(details, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(2) })
         }
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(thumbBox, LinearLayout.LayoutParams(dp(128), dp(72)))
+            addView(thumbBox, if (upright) LinearLayout.LayoutParams(dp(112), dp(63)) else LinearLayout.LayoutParams(dp(128), dp(72)))
             addView(texts, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             if (!upright) addView(actions)
         }
@@ -596,7 +596,8 @@ class RecordingsActivity : Activity() {
     private fun detailsOf(c: Clip): String {
         val secs = c.durationMs / 1000
         val date = SimpleDateFormat("d MMM HH:mm", Locale.getDefault()).format(Date(c.addedS * 1000))
-        return "${c.width}×${c.height} · ${secs / 60}:%02d · ${mb(c.bytes)} · ${averageBitrate(c) / 1_000_000} Mbps · $date".format(secs % 60)
+        return listOf("${c.width}×${c.height}", "${secs / 60}:%02d".format(secs % 60), mb(c.bytes), "${averageBitrate(c) / 1_000_000} Mbps", date)
+            .joinToString(" · ") { it.replace(' ', '\u00A0') } // where it wraps (upright), between the parts
     }
 
     private fun mb(bytes: Long) = if (bytes >= 1_000_000_000) "%.1f GB".format(bytes / 1e9) else "${bytes / 1_000_000} MB"
