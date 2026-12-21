@@ -332,6 +332,12 @@ resumes after a force-stop (from 137 MB, not from zero); Stop deletes the part a
 Not run: "On Wi-Fi" to the end; the upright layout on the
 phone; Edit… from the made look into the editor on the phone.
 
+**Typing in landscape** (owner, 2026-12-21: "you cant see the text window etc (cant see what you are
+typing)"): the keyboard leaves about 140 dp, which the title row and the tabs filled. While it's up
+only the field (up to three lines) and "Make the look" beside it show, in a wide panel right above
+the keyboard (`setTyping`); it moves with the keyboard's slide, about 0.25 s each way. A tap beside
+the field, or Back, closes the keyboard only. Upright has room for everything and is unchanged.
+
 ## 6. "Bloomy" gave Dehaze +50 (owner, 2026-12-21)
 
 "Dreamy, bloomy, film-like, 16mm, ektachrome" → Texture −20, Clarity −15, **Dehaze +50**: "out of 3
