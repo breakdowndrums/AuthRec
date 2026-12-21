@@ -29,8 +29,8 @@ balance, colour matrix, lens shading).
 **Looks**
 - Live 3D LUTs and looks; LUT import; profiles (the look with its adjustments and the video
   format) sharable as a file with the LUT inside; a shelf for the ones you don't use every day
-- Look editor (tone with a custom curve, colour, toning, mixer) on the camera's frame or bundled
-  reference scenes; exports `.cube`
+- Look editor (tone with a custom curve, colour, toning, mixer, and Texture / Clarity / Dehaze kept
+  with the look as a profile) on the camera's frame or bundled reference scenes; exports `.cube`
 - Look AI: describe a look in words, or pick a picture whose colours become a look. Runs on the
   phone; the language model (2.8 GB) is downloaded once, when you ask for it
 - eDR (extended dynamic range): customizable highlight and shadow recovery
@@ -49,7 +49,7 @@ balance, colour matrix, lens shading).
 
 **App**
 - Glass interface (or the Classic layout); Simple and Pro mode; the screen turns upright with the
-  phone
+  phone; as much or as little information over the image as you like
 - Gallery, a tap from the viewfinder: videos with Compress (HEVC / H.264 / AV1 on the CPU,
   size-capped for grain), photos in a grid you pinch (grouped by date from a step out), RAW
   beside its JPEG as one; swipe from one to the other, dates up the left side
