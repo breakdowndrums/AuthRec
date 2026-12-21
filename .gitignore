@@ -18,3 +18,4 @@ feedback/
 # notes for Claude sessions stay local too
 CLAUDE.md
 docs/HANDOFF.md
+__pycache__/
