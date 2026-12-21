@@ -84,8 +84,31 @@ internal class IspRenderer(
         val c = crop ?: FULL
         return floatArrayOf(c[0] + c[2] * (1f - 1f / z) / 2f, c[1] + c[3] * (1f - 1f / z) / 2f, c[2] / z, c[3] / z)
     }
-    /** Glass controls over the viewfinder, drawn with the image behind them (as Renderer.glassRects). */
+    /**
+     * Glass controls over the viewfinder, drawn with the image behind them (as Renderer.glassRects).
+     * New shapes are drawn at once over the frame on screen ([redrawGlass]).
+     */
     @Volatile var glassRects: List<GlassRect> = emptyList()
+        set(value) {
+            field = value
+            if (glassQueued.compareAndSet(false, true)) handler.post { glassQueued.set(false); if (!released) redrawGlass() }
+        }
+    private val glassQueued = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** The shapes the screen shows now; null: nothing drawn on this surface yet. */
+    private var drawnRects: List<GlassRect>? = null
+
+    /**
+     * The screen again with the camera's frame as it stands and the shapes as they are now (see
+     * Renderer.redrawGlass). Not while recording: frames reach this thread one by one, so
+     * whether one is waiting for the encoder can't be seen from here, and the viewfinder is drawn
+     * with every frame there anyway.
+     */
+    private fun redrawGlass() {
+        if (windowSurface == EGL14.EGL_NO_SURFACE || drawnRects == null || glassRects === drawnRects || recording != null) return
+        egl.makeCurrent(windowSurface)
+        drawView(again = true)
+        EGL14.eglSwapBuffers(egl.display, windowSurface)
+    }
     /** Elapsed-realtime ms of the last frame, for the activity's watchdog and the probe. */
     @Volatile var lastFrameMs = 0L
         private set
@@ -158,6 +181,7 @@ internal class IspRenderer(
 
     fun attachSurface(surface: Surface, w: Int, h: Int, rotationQuarterTurns: Int) = post {
         releaseWindowSurface()
+        drawnRects = null
         windowSurface = egl.createWindowSurface(surface)
         egl.makeCurrent(windowSurface)
         EGL14.eglSwapInterval(egl.display, 0)
@@ -169,6 +193,7 @@ internal class IspRenderer(
     fun detachSurface() = post { releaseWindowSurface() }
 
     private fun releaseWindowSurface() {
+        drawnRects = null
         if (windowSurface == EGL14.EGL_NO_SURFACE) return
         egl.makeCurrent(EGL14.EGL_NO_SURFACE)
         egl.destroySurface(windowSurface)
@@ -402,7 +427,8 @@ internal class IspRenderer(
     private var maskProgram = 0
     private val density = android.content.res.Resources.getSystem().displayMetrics.density
 
-    private fun drawView() {
+    /** [again]: the same frame once more, for new glass shapes ([redrawGlass]); the blurred copy is kept. */
+    private fun drawView(again: Boolean = false) {
         val quarter = rotation % 2 == 1
         val imgAspect = if (quarter) height.toFloat() / width else width.toFloat() / height
         val place = Renderer.place(imgAspect, frameCrop, bandAcross = !quarter, viewW, viewH, viewFill)
@@ -413,6 +439,7 @@ internal class IspRenderer(
         val crop = place.crop(quarter, zoom)
         val out = if (showLook) 1 else 0
         val rects = glassRects
+        drawnRects = rects
         if (rects.isNotEmpty()) {
             // The Glass controls show the image behind them (GlassBackdrop), which wants it as a
             // texture: the view is made once at the size it has on screen, of the part on screen
@@ -427,7 +454,7 @@ internal class IspRenderer(
             GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
             val glass = backdrop ?: GlassBackdrop().also { backdrop = it }
             val now = SystemClock.elapsedRealtimeNanos()
-            val refresh = now - lastGlassNs >= if (recording == null) 50_000_000L else 500_000_000L
+            val refresh = !again && now - lastGlassNs >= if (recording == null) 50_000_000L else 500_000_000L
             if (refresh) lastGlassNs = now
             glass.prepare(viewTex, tw, th, rotation, mirror, letterbox, viewW, viewH, place.keep, refresh = refresh)
             clearScreen()

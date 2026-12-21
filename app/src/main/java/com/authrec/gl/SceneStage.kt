@@ -38,6 +38,20 @@ internal class SceneStage(private val path: String) {
     private val density = android.content.res.Resources.getSystem().displayMetrics.density
 
     @Volatile var glassRects: List<GlassRect> = emptyList()
+        set(value) {
+            field = value
+            // New shapes at once, as the renderers do (Renderer.redrawGlass), not at the next tick.
+            if (glassQueued.compareAndSet(false, true)) handler.post {
+                glassQueued.set(false)
+                if (!released && window != EGL14.EGL_NO_SURFACE && drawn && glassRects !== drawnRects) {
+                    draw(again = true)
+                    EGL14.eglSwapBuffers(egl!!.display, window)
+                }
+            }
+        }
+    private val glassQueued = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var drawnRects: List<GlassRect>? = null
+    private var drawn = false
     /** The recorded frame's share of the picture's height (Renderer.frameCrop) and Fit / Fill, as the renderer shows them. */
     @Volatile var frameKeep = 1f
     @Volatile var viewFill = false
@@ -95,6 +109,7 @@ internal class SceneStage(private val path: String) {
 
     private fun dropWindow() {
         handler.removeCallbacks(tick)
+        drawn = false
         val e = egl ?: return
         if (window == EGL14.EGL_NO_SURFACE) return
         e.makeCurrent(EGL14.EGL_NO_SURFACE)
@@ -123,7 +138,7 @@ internal class SceneStage(private val path: String) {
         whole.recycle()
     }
 
-    private fun draw() {
+    private fun draw(again: Boolean = false) {
         // The picture placed in the view as the renderer places the camera's image. It is cut
         // already turned, so the frame's band runs across a landscape screen and down an upright one.
         val bandAcross = viewW > viewH
@@ -131,8 +146,10 @@ internal class SceneStage(private val path: String) {
         val crop = place.crop(quarter = false, zoom = 1f)
         val letterbox = place.rect
         val rects = glassRects
+        drawnRects = rects
+        drawn = true
         val glass = if (rects.isNotEmpty()) (backdrop ?: GlassBackdrop().also { backdrop = it }) else null
-        glass?.prepare(tex, texW, texH, 0, false, letterbox, viewW, viewH, place.keep, refresh = true, crop = crop, bandAcross = bandAcross)
+        glass?.prepare(tex, texW, texH, 0, false, letterbox, viewW, viewH, place.keep, refresh = !again, crop = crop, bandAcross = bandAcross)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glViewport(0, 0, viewW, viewH)
         GLES30.glClearColor(0f, 0f, 0f, 1f)

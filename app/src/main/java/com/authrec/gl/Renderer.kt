@@ -606,8 +606,57 @@ class Renderer(
         val c = crop ?: FULL_FRAME
         return floatArrayOf(c[0] + c[2] * (1f - 1f / z) / 2f, c[1] + c[3] * (1f - 1f / z) / 2f, c[2] / z, c[3] / z)
     }
-    /** Glass controls over the preview: drawn with a blurred copy of it behind them (see [GlassBackdrop]). */
+    /**
+     * Glass controls over the preview: drawn with a blurred copy of it behind them (see
+     * [GlassBackdrop]). New shapes are drawn at once, over the frame the screen shows
+     * ([redrawGlass]), not with the next camera frame.
+     */
     @Volatile var glassRects: List<GlassRect> = emptyList()
+        set(value) {
+            field = value
+            if (glassQueued.compareAndSet(false, true)) post { glassQueued.set(false); redrawGlass() }
+        }
+    private val glassQueued = AtomicBoolean(false)
+    /** The shapes the screen shows now; null: nothing drawn on this surface yet. */
+    private var drawnRects: List<GlassRect>? = null
+    private var redrawNs = 0L
+    private var redraws = 0
+    private var redrawAsked = 0
+
+    /**
+     * The screen again with the frame it shows and the shapes as they are now. The views (a
+     * panel's text, tint and rim) change at the screen's rate, the image at the camera's (30 a
+     * second, 12 in the dark): drawn only with the image, a panel's frost arrived a camera frame
+     * after its rows, and a control just hidden left its glass behind as long (owner, 2026-12-21:
+     * "only when opening, it fixes it quickly by 'itself'"). Nothing is developed again: the
+     * frame's textures and the blurred copy are the ones the last draw made. The shapes are
+     * handed over at most once a screen frame, and only when they changed, so this runs while a
+     * panel opens or closes or a control moves, and not at rest. While recording the encoder
+     * comes first: only with no frame waiting, and not more often than the camera's frames.
+     */
+    private fun redrawGlass() {
+        val timed = glassTiming
+        if (timed && ++redrawAsked == 20) {
+            // Debug (adb glasstiming): of the last 20 times the shapes changed, how many were drawn at once and what one cost.
+            android.util.Log.i("AuthRec", "glass redraw between frames: %d of 20 drawn, %.2f ms each".format(redraws, if (redraws > 0) redrawNs / redraws / 1e6 else 0.0))
+            redrawAsked = 0
+            redraws = 0
+            redrawNs = 0
+        }
+        if (windowSurface == EGL14.EGL_NO_SURFACE || drawnRects == null || glassRects === drawnRects) return
+        if (knockNow and 16 != 0 || EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW) != windowSurface) return
+        if (recording != null && (pending.isNotEmpty() || frameQueued.get() ||
+                SystemClock.elapsedRealtimeNanos() - lastViewNs < PREVIEW_FRAME_NS)) return
+        val t0 = if (timed) { GLES30.glFinish(); SystemClock.elapsedRealtimeNanos() } else 0L
+        drawToScreen(again = true)
+        egl.swapWindow()
+        if (recording != null) lastViewNs = SystemClock.elapsedRealtimeNanos()
+        if (timed) {
+            GLES30.glFinish()
+            redrawNs += SystemClock.elapsedRealtimeNanos() - t0
+            redraws++
+        }
+    }
     /**
      * Debug (adb pipetiming=true): glFinish after every stage of [processFrame] and log the
      * average time of each, so the GPU's share of each pass shows. Slows everything down a little.
@@ -950,6 +999,7 @@ class Renderer(
 
     fun attachSurface(surface: Surface, width: Int, height: Int, rotationQuarterTurns: Int) = post {
         releaseWindowSurface()
+        drawnRects = null
         windowSurface = egl.createWindowSurface(surface)
         // A viewfinder swap needn't wait for the display: with a full queue the newest frame
         // replaces the waiting one instead of blocking the thread that also feeds the encoder.
@@ -2181,7 +2231,8 @@ class Renderer(
         GLES30.glUniform1f(Gl.uniform(prog, "uVibrance"), vibrance)
     }
 
-    private fun drawToScreen() {
+    /** [again]: the frame the screen shows, drawn once more for new glass shapes ([redrawGlass]): nothing of it is made anew. */
+    private fun drawToScreen(again: Boolean = false) {
         // The (possibly rotated) image letterboxed into the view, or its recorded frame filling it.
         val quarter = rotation % 2 == 1
         val imgAspect = if (quarter) h.toFloat() / w else w.toFloat() / h
@@ -2189,13 +2240,13 @@ class Renderer(
         val crop = place.crop(quarter, zoom)
         val target = developTarget()
         val fromLog = viewFromLog()
-        if (fromLog && knockNow and 64 == 0) makeViewFromLog(target)
+        if (fromLog && knockNow and 64 == 0 && !again) makeViewFromLog(target)
         val texW = if (fromLog) w / 2 else target.width
         val texH = if (fromLog) h / 2 else target.height
         // The dials on the viewfinder (the photo just taken: its own finished image, once; a
         // recording with the look baked in: the frame it records; recording log: none, its GPU
         // time goes to the clip).
-        val finished = photoFinish?.takeIf { photo?.done == true } ?: recFinish ?: if (finishOn() && recording == null && !fromLog) {
+        val finished = photoFinish?.takeIf { photo?.done == true } ?: recFinish ?: if (again) viewFinish else if (finishOn() && recording == null && !fromLog) {
             viewFinish?.takeIf { it.width != texW || it.height != texH }?.let { it.release(); viewFinish = null }
             val octave = kotlin.math.log2(w.toFloat() / texW).roundToInt().coerceIn(0, 2)
             (viewFinish ?: FinishTarget(texW, texH).also { viewFinish = it }).also { applyFinish(target.view, it, viewOctave = octave) }
@@ -2208,11 +2259,12 @@ class Renderer(
         val tex = if (scene != 0) scene else finished?.out ?: if (fromLog) spViewTex else target.view
         val letterbox = place.rect
         val rects = glassRects
+        drawnRects = rects
         val glass = if (rects.isNotEmpty()) (backdrop ?: GlassBackdrop().also { backdrop = it }) else null
-        val timingStart = if (glassTiming && glass == null) { GLES30.glFinish(); SystemClock.elapsedRealtimeNanos() } else 0L
+        val timingStart = if (glassTiming && glass == null && !again) { GLES30.glFinish(); SystemClock.elapsedRealtimeNanos() } else 0L
         // The glass's offscreen passes go first so the window's render pass stays in one piece.
         glass?.let {
-            it.timing = glassTiming
+            it.timing = glassTiming && !again
             // Clear glass (the buttons) shows the image itself; the blur serves the darkening over
             // bright scenes and the rim's light, which needn't be fresh every frame: every other
             // frame between recordings (half of its ~1 ms), twice a second while recording, where
@@ -2221,8 +2273,8 @@ class Renderer(
             // beside the image (owner, 2026-12-21): every frame while one is open, recording too
             // (panels are open for moments there).
             val now = SystemClock.elapsedRealtimeNanos()
-            val refresh = rects.any { r -> GlassBackdrop.frosted(r, viewH) } ||
-                now - lastGlassNs >= if (recording == null) GLASS_REFRESH_IDLE_NS else GLASS_REFRESH_RECORDING_NS
+            val refresh = !again && (rects.any { r -> GlassBackdrop.frosted(r, viewH) } ||
+                now - lastGlassNs >= if (recording == null) GLASS_REFRESH_IDLE_NS else GLASS_REFRESH_RECORDING_NS)
             if (refresh) lastGlassNs = now
             it.prepare(tex, texW, texH, rotation, mirror, letterbox, viewW, viewH, place.keep, refresh = refresh, crop = crop)
         }
@@ -3284,6 +3336,7 @@ class Renderer(
     }
 
     private fun releaseWindowSurface() {
+        drawnRects = null
         if (windowSurface != EGL14.EGL_NO_SURFACE) {
             egl.makeCurrent(EGL14.EGL_NO_SURFACE)
             egl.destroySurface(windowSurface)
