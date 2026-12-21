@@ -57,10 +57,12 @@ import com.authrec.color.LogProfile
 import com.authrec.color.Look
 import com.authrec.color.LookParams
 import com.authrec.color.Looks
+import com.authrec.color.ToneCurve
 import com.authrec.ui.DialBar
 import com.authrec.ui.Glass
 import com.authrec.ui.GlassDialog
 import com.authrec.ui.GlassDrawable
+import com.authrec.ui.LookCurveView
 import com.authrec.ui.UiKit
 import com.authrec.ui.dp
 import org.json.JSONObject
@@ -71,7 +73,8 @@ import kotlin.math.abs
 /**
  * The look editor: a log frame (grabbed from the camera, or from a clip) shown through the look
  * being made, and the look's parameters on a glass panel beside it (under it with the phone
- * upright), a tab per kind: Tone, Colour, Toning (split toning), Mixer. Save stores an editable
+ * upright), a tab per kind: Tone (sliders, or a custom curve), Colour, Toning (split toning),
+ * Mixer. The frame can be swapped for a reference scene ([ReferenceFrames]) or a clip's. Save stores an editable
  * look for the app and, unless switched off there, a .cube for a log profile in Download/AuthRec
  * (for Resolve and friends). Press and hold the picture to compare with the plain Rec.709 view.
  *
@@ -118,6 +121,10 @@ class LookEditorActivity : Activity() {
     private var pages = listOf<View>()
     private var markTab: (Int) -> Unit = {}
     private var tab = 0
+    /** The Tone tab shows the curve instead of the sliders. */
+    private var curveShown = false
+    /** The reference scene standing in for the camera's frame, if one was picked. */
+    private var reference: ReferenceFrames.Frame? = null
     /** Refreshers of every control, for when the parameters change wholesale. */
     private val controls = mutableListOf<() -> Unit>()
 
@@ -158,6 +165,7 @@ class LookEditorActivity : Activity() {
             }
         }
         cleanParams = params
+        reference = ReferenceFrames.find(this, intent.getStringExtra(EXTRA_REFERENCE))
         savedInstanceState?.let { s ->
             s.getString("params")?.let { runCatching { params = LookParams.fromJson(JSONObject(it)) } }
             s.getString("clean")?.let { runCatching { cleanParams = LookParams.fromJson(JSONObject(it)) } }
@@ -165,6 +173,8 @@ class LookEditorActivity : Activity() {
             s.getString("profile")?.let { name -> runCatching { LogProfile.valueOf(name) }.onSuccess { profile = it } }
             mixBand = s.getInt("band", mixBand)
             tab = s.getInt("tab", 0)
+            curveShown = s.getBoolean("curve", false)
+            reference = ReferenceFrames.find(this, s.getString("reference"))
         }
         window.apply {
             setDecorFitsSystemWindows(false)
@@ -181,8 +191,9 @@ class LookEditorActivity : Activity() {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) { leave() }
         }
         val turn = intent.getIntExtra(EXTRA_TURN, 0)
-        intent.getStringExtra(EXTRA_SAMPLE)?.let { path -> BitmapFactory.decodeFile(path)?.let { setSample(it, turn) } }
-        if (source == null) say("No frame yet: \"Frame…\" takes one from a clip", stay = true)
+        reference?.let { useReference(it, quiet = true) }
+            ?: intent.getStringExtra(EXTRA_SAMPLE)?.let { path -> BitmapFactory.decodeFile(path)?.let { setSample(it, turn) } }
+        if (source == null) say("No frame yet: \"Frame…\" has scenes to work on", stay = true)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -193,6 +204,8 @@ class LookEditorActivity : Activity() {
         outState.putString("profile", profile.name)
         outState.putInt("band", mixBand)
         outState.putInt("tab", tab)
+        outState.putBoolean("curve", curveShown)
+        outState.putString("reference", reference?.asset)
     }
 
     override fun onResume() {
@@ -471,11 +484,61 @@ class LookEditorActivity : Activity() {
     }
 
     private fun tonePage() = page {
-        addView(slider("Exposure", -2f, 2f, 0f, { "%+.1f EV".format(it).replace("+0.0", "0.0").replace("-0.0", "0.0") }, { params.exposure }) { params = params.copy(exposure = it) })
-        addView(slider("Contrast", -1f, 1f, 0f, ::signedPct, { params.contrast }) { params = params.copy(contrast = it) })
-        addView(slider("Highlights", -1f, 1f, 0f, ::signedPct, { params.highlights }) { params = params.copy(highlights = it) })
-        addView(slider("Shadows", -1f, 1f, 0f, ::signedPct, { params.shadows }) { params = params.copy(shadows = it) })
-        addView(slider("Fade", 0f, 1f, 0f, ::pct, { params.fade }) { params = params.copy(fade = it) })
+        val sliders = page {
+            addView(slider("Exposure", -2f, 2f, 0f, { "%+.1f EV".format(it).replace("+0.0", "0.0").replace("-0.0", "0.0") }, { params.exposure }, row = TONE_ROW) { params = params.copy(exposure = it) })
+            addView(slider("Contrast", -1f, 1f, 0f, ::signedPct, { params.contrast }, row = TONE_ROW) { params = params.copy(contrast = it) })
+            addView(slider("Highlights", -1f, 1f, 0f, ::signedPct, { params.highlights }, row = TONE_ROW) { params = params.copy(highlights = it) })
+            // Moved here, Shadows is the lift that keeps black black (LookParams.tone 2); a look made
+            // before that keeps its first kind until this slider is touched.
+            addView(slider("Shadows", -1f, 1f, 0f, ::signedPct, { params.shadows }, row = TONE_ROW) { params = params.copy(shadows = it, tone = if (it > 0) 2 else 1) })
+            addView(slider("Fade", 0f, 1f, 0f, ::pct, { params.fade }, row = TONE_ROW) { params = params.copy(fade = it) })
+        }
+        // The custom curve, as tall as the sliders it takes the place of.
+        val curve = LookCurveView(this@LookEditorActivity,
+            onStart = {
+                gestureStart = params
+                dragging = true
+            },
+            onChange = {
+                params = params.copy(curve = it)
+                render()
+            },
+            onEnd = {
+                dragging = false
+                gestureStart?.let { if (it != params) push(it) }
+                gestureStart = null
+                render()
+            })
+        controls += { curve.set(params.curve) }
+        val shapes = LinearLayout(this@LookEditorActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(kit.button("S-curve") { change { params = params.copy(curve = ToneCurve.S) } }.apply { compact() },
+                LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(8) })
+            addView(kit.button("Straight") { change { params = params.copy(curve = emptyList()) } }.apply { compact() })
+        }
+        lateinit var mark: (Int) -> Unit
+        fun show(curveOn: Boolean, tell: Boolean) {
+            curveShown = curveOn
+            mark(if (curveOn) 1 else 0)
+            sliders.visibility = if (curveOn) View.INVISIBLE else View.VISIBLE
+            curve.visibility = if (curveOn) View.VISIBLE else View.INVISIBLE
+            shapes.visibility = curve.visibility
+            if (curveOn && tell) say("Drag the line to bend it; double-tap a point to take it out")
+        }
+        val (switch, markSwitch) = track(listOf("Sliders", "Curve"), tabs = false) { show(it == 1, tell = true) }
+        mark = markSwitch
+        addView(LinearLayout(this@LookEditorActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(switch)
+            addView(View(this@LookEditorActivity), LinearLayout.LayoutParams(0, 1, 1f))
+            addView(shapes)
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(2) })
+        addView(FrameLayout(this@LookEditorActivity).apply {
+            addView(sliders, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(curve, FrameLayout.LayoutParams(MATCH_PARENT, dp(TONE_ROW * 5)))
+        })
+        show(curveShown, tell = false)
     }
 
     private fun colourPage() = page {
@@ -559,7 +622,7 @@ class LookEditorActivity : Activity() {
      */
     private fun slider(
         label: String, min: Float, max: Float, neutral: Float?, format: (Float) -> String, get: () -> Float,
-        rainbow: Boolean = false, tint: (() -> Int)? = null, set: (Float) -> Unit,
+        rainbow: Boolean = false, tint: (() -> Int)? = null, row: Int = ROW, set: (Float) -> Unit,
     ): View {
         val steps = 1000
         fun toProgress(v: Float) = ((v - min) / (max - min) * steps + 0.5f).toInt().coerceIn(0, steps)
@@ -573,7 +636,9 @@ class LookEditorActivity : Activity() {
             progress = toProgress(get())
             splitTrack = false
             thumbTintList = ColorStateList.valueOf(Color.WHITE)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            // (The bar's own height is the row's: a lower row takes it from the padding.)
+            val v = dp(10) - dp(ROW - row) / 2
+            setPadding(dp(12), v, dp(12), v)
         }
         val trackDrawable = SliderTrack(bar, if (neutralStep >= 0) neutralStep / steps.toFloat() else -1f, rainbow, resources.displayMetrics.density)
         bar.progressDrawable = trackDrawable
@@ -613,7 +678,7 @@ class LookEditorActivity : Activity() {
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(ROW)
+            minimumHeight = dp(row)
             addView(kit.label(label, 13f), LinearLayout.LayoutParams(dp(LABEL), WRAP_CONTENT).apply { marginStart = dp(4) })
             addView(bar, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(value, LinearLayout.LayoutParams(dp(50), WRAP_CONTENT).apply { marginEnd = dp(4) })
@@ -712,7 +777,8 @@ class LookEditorActivity : Activity() {
         val (profiles, markProfile) = track(LogProfile.entries.map { it.label }, tabs = false) { i ->
             profile = LogProfile.entries[i]
             profileMark(i)
-            render()
+            // (A scene is made into whichever log is chosen; a camera or clip frame is read as it.)
+            reference?.let { useReference(it, quiet = true) } ?: render()
         }
         profileMark = markProfile
         markProfile(profile.ordinal)
@@ -720,9 +786,13 @@ class LookEditorActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(20), dp(24), dp(4))
             addView(dialogTitle("Preview frame"))
-            addView(kit.label("The look is shown on the camera's last frame. A frame of a log clip works too (not of a clip with a look baked in).", 13f, dim = true).apply {
+            addView(kit.label("What the look is shown on: the camera's last frame, one of these scenes (a dark room is no place to judge a look), or a frame of a log clip (not of a clip with a look baked in).", 13f, dim = true).apply {
                 setLineSpacing(0f, 1.15f)
             }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+            addView(ReferenceFrames.strip(this@LookEditorActivity, kit, camera = intent.getStringExtra(EXTRA_SAMPLE) != null, chosen = reference) { picked ->
+                dialog?.dismiss()
+                if (picked != null) useReference(picked) else useCamera()
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(12) })
             addView(LinearLayout(this@LookEditorActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -739,9 +809,23 @@ class LookEditorActivity : Activity() {
                 marginEnd = -dp(10)
             })
         }
-        dialog = GlassDialog.show(this, kit, content, listOf(GlassDialog.Action("Done", main = true)))
+        dialog = GlassDialog.show(this, kit, ScrollView(this).apply { addView(content) }, listOf(GlassDialog.Action("Done", main = true)))
     }
     private var profileMark: (Int) -> Unit = {}
+
+    private fun useReference(frame: ReferenceFrames.Frame, quiet: Boolean = false) {
+        val bmp = runCatching { ReferenceFrames.load(this, frame, profile) }.getOrNull() ?: return say("Couldn't read that scene")
+        reference = frame
+        setSample(bmp)
+        if (!quiet) say("${frame.label}: a reference scene")
+    }
+
+    private fun useCamera() {
+        val bmp = intent.getStringExtra(EXTRA_SAMPLE)?.let { BitmapFactory.decodeFile(it) } ?: return
+        reference = null
+        setSample(bmp, intent.getIntExtra(EXTRA_TURN, 0))
+        say("The camera's frame")
+    }
 
     private fun leave() {
         if (params == cleanParams) return finish()
@@ -837,6 +921,7 @@ class LookEditorActivity : Activity() {
             say("Couldn't read a frame from that clip")
             return
         }
+        reference = null
         // (The retriever has turned it upright already.)
         setSample(clip.copy(Bitmap.Config.ARGB_8888, false) ?: clip)
         say("Clip frame loaded, read as ${profile.label}: \"Frame…\" has the others")
@@ -1054,11 +1139,15 @@ class LookEditorActivity : Activity() {
         const val EXTRA_FOLLOW_POSE = "followPose"
         /** Debug (adb `--es editor`): `old`, or variants joined by `+`: `list` (no tabs), `black` (no blurred surround). */
         const val EXTRA_STYLE = "style"
+        /** A reference scene's asset path ([ReferenceFrames]) to show instead of the sample. */
+        const val EXTRA_REFERENCE = "reference"
         /** In the result: what was saved and exported, for the opener to show. */
         const val EXTRA_MESSAGE = "message"
         private const val PREF_EXPORT = "lookExportCube"
         private const val REQ_CLIP = 1
         private const val ROW = 38
+        /** The Tone tab's rows: lower, so its five and the Sliders / Curve switch fit a 384 dp screen on its side. */
+        private const val TONE_ROW = 34
         private const val LABEL = 96
         private const val WARM = 0xFFFFB45C.toInt()
         private const val COOL = 0xFF6FB6FF.toInt()

@@ -288,6 +288,10 @@ class LookGenActivity : Activity() {
             addView(hint, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START).apply {
                 setMargins(dp(8), dp(8), dp(8), dp(8))
             })
+            // Another picture to see the look on than what the camera happened to face.
+            addView(kit.button("Frame…") { askFrame() }.apply { compact() }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
+                setMargins(dp(8), dp(8), dp(8), dp(8))
+            })
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> placeHint() }
         }
         showHint()
@@ -1033,6 +1037,7 @@ class LookGenActivity : Activity() {
         val intent = Intent(this, LookEditorActivity::class.java)
             .putExtra(LookEditorActivity.EXTRA_LOOK, f.absolutePath)
             .putExtra(LookEditorActivity.EXTRA_PROFILE, profile.name)
+            .putExtra(LookEditorActivity.EXTRA_REFERENCE, reference?.asset)
             .putExtra(LookEditorActivity.EXTRA_TURN, intent.getIntExtra(LookEditorActivity.EXTRA_TURN, 0))
             .putExtra(LookEditorActivity.EXTRA_ORIENTATION, requestedOrientation)
             .putExtra(LookEditorActivity.EXTRA_FOLLOW_POSE, intent.getBooleanExtra(LookEditorActivity.EXTRA_FOLLOW_POSE, false))
@@ -1068,6 +1073,37 @@ class LookGenActivity : Activity() {
     }
 
     // ---- Preview ----
+
+    /** The reference scene standing in for the camera's frame, if one was picked (the editor's own choice). */
+    private var reference: com.authrec.ReferenceFrames.Frame? = null
+
+    private fun askFrame() {
+        var dialog: android.app.Dialog? = null
+        val cameraPath = intent.getStringExtra(LookEditorActivity.EXTRA_SAMPLE)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(20), dp(24), dp(4))
+            addView(kit.label("Preview frame", 18f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
+            addView(kit.label("What the look is shown on: the camera's last frame, or one of these scenes (a dark room is no place to judge a look).", 13f, dim = true).apply {
+                setLineSpacing(0f, 1.15f)
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+            addView(com.authrec.ReferenceFrames.strip(this@LookGenActivity, kit, camera = cameraPath != null, chosen = reference) { picked ->
+                dialog?.dismiss()
+                if (picked == null) {
+                    BitmapFactory.decodeFile(cameraPath)?.let {
+                        reference = null
+                        setSample(it, intent.getIntExtra(LookEditorActivity.EXTRA_TURN, 0))
+                        say("The camera's frame")
+                    }
+                } else runCatching { com.authrec.ReferenceFrames.load(this@LookGenActivity, picked, profile) }.onSuccess {
+                    reference = picked
+                    setSample(it, 0)
+                    say("${picked.label}: a reference scene")
+                }.onFailure { say("Couldn't read that scene") }
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(12) })
+        }
+        dialog = com.authrec.ui.GlassDialog.show(this, kit, content, listOf(com.authrec.ui.GlassDialog.Action("Done", main = true)))
+    }
 
     private fun setSample(bmp: Bitmap, turn: Int) {
         val long = maxOf(bmp.width, bmp.height)
