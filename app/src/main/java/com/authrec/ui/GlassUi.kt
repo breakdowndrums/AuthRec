@@ -354,6 +354,33 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         setFadingEdgeLength(a.dp(28))
         addView(lookRows)
     }
+    // Two tabs (owner, 2026-12-21: "it is a lot of scrolling … another tab where one's luts are +
+    // presets/profiles (bookshelf) where they can 'store them', in-and-out"): Looks, the everyday
+    // list, and Shelf, what was stored away from it. Stored away rather than favourites: a look
+    // just made or imported shows up without having to be starred first, and the list gets
+    // shorter by putting away what isn't used.
+    private val shelfRows = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
+    private val shelfScroll = ScrollView(a).apply {
+        isVerticalScrollBarEnabled = false
+        isVerticalFadingEdgeEnabled = true
+        setFadingEdgeLength(a.dp(28))
+        visibility = View.GONE
+        addView(shelfRows)
+    }
+    private val lookPager = SheetPager(a).apply {
+        addView(lookScroll, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        addView(shelfScroll, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+    }
+    private var lookTab = 0
+    private val lookTabs = kit.track(listOf("Looks", "Shelf"), tabs = true) { showLookTab(it, animate = true) }
+
+    private fun showLookTab(tab: Int, animate: Boolean) {
+        val from = lookTab
+        lookTab = tab
+        lookTabs.second(tab)
+        lookPager.show(if (tab == 0) lookScroll else shelfScroll, Integer.signum(tab - from), animate)
+    }
+
     /** Each pill and whether it's the current choice (re-marked on [update]). */
     private val lookMarks = mutableListOf<Pair<Button, () -> Boolean>>()
     /** What the list was built from: rebuilt when it changes (a LUT imported, a profile saved). */
@@ -366,32 +393,41 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         addView(LinearLayout(a).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(title("Looks"), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(lookTabs.first)
+            addView(View(a), LinearLayout.LayoutParams(0, 1, 1f))
             addView(kit.button("✕") { toggle(lookSheet) })
         })
-        addView(lookScroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        addView(lookPager, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = a.dp(4) })
+        showLookTab(0, animate = false)
     }
 
     private fun toggleLooks() {
-        if (lookSheet.visibility != View.VISIBLE) rebuildLooks(showCurrent = true)
+        if (lookSheet.visibility != View.VISIBLE) {
+            // The everyday list each time; the Shelf is a visit.
+            showLookTab(0, animate = false)
+            rebuildLooks(showCurrent = true)
+        }
         toggle(lookSheet)
     }
 
     private fun currentLookKey(): List<Any?> = listOf(System.identityHashCode(a.views), System.identityHashCode(a.profiles), a.simple,
-        a.profilesUsable(), (a.currentView() as? CameraActivity.ViewEntry.CubeFile)?.let { it.file.path + a.lutInputOf(it.file) })
+        a.shelved, a.profilesUsable(), (a.currentView() as? CameraActivity.ViewEntry.CubeFile)?.let { it.file.path + a.lutInputOf(it.file) })
 
     /** [showCurrent]: scroll to the look in use (on opening); otherwise keep the scroll where it was. */
     private fun rebuildLooks(showCurrent: Boolean = false) {
         lookKey = currentLookKey()
         val scrollY = lookScroll.scrollY
         lookRows.removeAllViews()
+        shelfRows.removeAllViews()
         lookMarks.clear()
-        fun section(name: String) = lookRows.addView(kit.label(name.uppercase(), 11f, dim = true).apply {
+        fun section(into: LinearLayout, name: String) = into.addView(kit.label(name.uppercase(), 11f, dim = true).apply {
             letterSpacing = 0.08f
             setPadding(a.dp(4), a.dp(12), 0, a.dp(6))
         })
-        fun note(text: String) = lookRows.addView(kit.label(text, 11f, dim = true).apply { setPadding(a.dp(4), 0, a.dp(4), a.dp(6)) })
-        fun pill(text: String, enabled: Boolean = true, current: () -> Boolean, onLong: (() -> Unit)? = null, onClick: () -> Unit) {
+        fun note(into: LinearLayout, text: String) = into.addView(kit.label(text, 11f, dim = true).apply { setPadding(a.dp(4), 0, a.dp(4), a.dp(6)) })
+        /** [takeOut]: a Shelf row, with a button that puts it back in the list. */
+        fun pill(into: LinearLayout, text: String, enabled: Boolean = true, current: () -> Boolean, onLong: (() -> Unit)? = null,
+                 takeOut: (() -> Unit)? = null, onClick: () -> Unit) {
             val b = kit.button(text) { onClick() }.apply {
                 gravity = Gravity.CENTER_VERTICAL or Gravity.START
                 isSingleLine = true
@@ -401,8 +437,17 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
                 onLong?.let { f -> setOnLongClickListener { f(); true } }
             }
             kit.setOn(b, current())
-            lookRows.addView(b, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = a.dp(6) })
             lookMarks += b to current
+            if (takeOut == null) return into.addView(b, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = a.dp(6) })
+            into.addView(LinearLayout(a).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(b, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = a.dp(6) })
+                addView(kit.button("Take out") { takeOut() }.apply {
+                    textSize = 12f
+                    setPadding(a.dp(11), a.dp(9), a.dp(11), a.dp(9))
+                })
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = a.dp(6) })
         }
 
         // A new look from words or a picture: first, a row of its own (an action row, like the
@@ -410,13 +455,22 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         lookRows.addView(kit.action("Make a look from words or a picture") { a.openLookMaker() },
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = a.dp(4) })
 
-        section("Profiles")
         val usable = a.profilesUsable()
-        a.profiles.forEach { p -> pill(p.name, usable, { a.profileActive(p) }, onLong = { a.promptEditProfile(p) }) { a.applyProfile(p) } }
-        note(when {
+        val stored = a.profiles.count { a.isShelved(it) } + a.views.count { a.isShelved(it) && !(a.simple && it is CameraActivity.ViewEntry.LogView) }
+        note(shelfRows, if (stored == 0) "Nothing is stored away. Hold a look, LUT or profile in Looks and choose Store away: it leaves the " +
+            "list, stays on the phone, and comes back from here."
+            else "Out of the list, still on the phone. Tap one to use it as it is; Take out puts it back in Looks.")
+
+        section(lookRows, "Profiles")
+        if (a.profiles.any { a.isShelved(it) }) section(shelfRows, "Profiles")
+        a.profiles.forEach { p ->
+            if (a.isShelved(p)) pill(shelfRows, p.name, usable, { a.profileActive(p) }, onLong = { a.promptEditProfile(p) }, takeOut = { a.setShelved(p, false) }) { a.applyProfile(p) }
+            else pill(lookRows, p.name, usable, { a.profileActive(p) }, onLong = { a.promptEditProfile(p) }) { a.applyProfile(p) }
+        }
+        note(lookRows, when {
             a.profiles.isEmpty() -> "The look with its adjustments and dials and the video format, under a name."
             !usable -> "Profiles change the format: after the clip."
-            else -> "Hold one to rename, share or delete it."
+            else -> "Hold one to rename, share, store away or delete it."
         })
         lookRows.addView(LinearLayout(a).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -432,18 +486,22 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         )
         for ((name, inGroup) in groups) {
             val items = a.views.withIndex().filter { (_, v) -> inGroup(v) && !(a.simple && v is CameraActivity.ViewEntry.LogView) }
-            if (items.isEmpty()) continue
-            section(name)
             // The section says what they are: no "★ " / "LUT " in front, nor ".cube.txt" behind.
-            items.forEach { (i, v) ->
-                pill(a.plainName(v), current = { a.viewIndex == i }, onLong = if (a.deletable(v)) ({ a.promptDeleteView(v) }) else null) { a.selectView(i) }
+            for ((into, away) in listOf(lookRows to false, shelfRows to true)) {
+                val shown = items.filter { (_, v) -> a.isShelved(v) == away }
+                if (shown.isEmpty()) continue
+                section(into, name)
+                shown.forEach { (i, v) ->
+                    pill(into, a.plainName(v), current = { a.viewIndex == i }, onLong = { a.promptView(v) },
+                        takeOut = if (away) ({ a.setShelved(v, false) }) else null) { a.selectView(i) }
+                }
             }
-            if (items.any { (_, v) -> a.deletable(v) }) note("Hold one to delete it.")
         }
+        note(lookRows, "Hold one to store it away" + if (a.views.any { a.deletable(it) && !a.isShelved(it) }) "; your own can be deleted too." else ".")
 
         // An imported LUT is built for one log format; ours is converted to it before the lookup.
         (a.currentView() as? CameraActivity.ViewEntry.CubeFile)?.takeIf { !a.simple }?.let { cube ->
-            section("This LUT expects")
+            section(lookRows, "This LUT expects")
             val options = listOf<Pair<String, LogProfile?>>("Our log" to null) + LogProfile.entries.map { it.label to it }
             options.chunked(2).forEach { pair ->
                 val (seg, mark) = kit.segmented(pair.map { it.first }) { k -> a.setLutInput(cube.file, pair[k].second) }
@@ -463,7 +521,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             override fun onGlobalLayout() {
                 if (lookScroll.height == 0) return
                 lookScroll.viewTreeObserver.removeOnGlobalLayoutListener(this)
-                val current = lookMarks.lastOrNull { (_, isCurrent) -> isCurrent() }?.first
+                val current = lookMarks.lastOrNull { (b, isCurrent) -> b.parent === lookRows && isCurrent() }?.first
                 if (showCurrent && current != null) {
                     // The look in use a third of the way down; but all the way to an end where that's
                     // nearly there (it stopped with the last row, "Edit look…", cut in half).
