@@ -50,6 +50,18 @@ data class LookParams(
     val mixHue: List<Float> = NO_MIX,
     val mixSat: List<Float> = NO_MIX,
     val mixLum: List<Float> = NO_MIX,
+    /**
+     * Which tonal maths: 1 = as first shipped (a positive [shadows] adds to the dark end, black
+     * included, which greys the blacks), 2 = a positive [shadows] is a gain on the darks that
+     * leaves black black. Looks saved before 2 existed, the built-ins and the look AI's are 1 and
+     * render as they always did; the editor's Shadows slider writes 2.
+     */
+    val tone: Int = 1,
+    /**
+     * Custom tone curve after the tonal sliders: points as x, y pairs (display brightness in and
+     * out, 0..1, x rising), joined smoothly ([ToneCurve]). Empty: none.
+     */
+    val curve: List<Float> = emptyList(),
 ) {
     val hasMix get() = mixHue.any { it != 0f } || mixSat.any { it != 0f } || mixLum.any { it != 0f }
 
@@ -66,6 +78,9 @@ data class LookParams(
             put("mixSat", JSONArray(mixSat.map { it.toDouble() }))
             put("mixLum", JSONArray(mixLum.map { it.toDouble() }))
         }
+        // Only when used: a look without them is the same file as before they existed.
+        if (tone != 1) put("tone", tone)
+        if (curve.isNotEmpty()) put("curve", JSONArray(curve.map { it.toDouble() }))
     }
 
     companion object {
@@ -94,7 +109,71 @@ data class LookParams(
             mixHue = bands(j, "mixHue"),
             mixSat = bands(j, "mixSat"),
             mixLum = bands(j, "mixLum"),
+            tone = j.optInt("tone", 1),
+            curve = ToneCurve.clean(j.optJSONArray("curve")?.let { a -> List(a.length()) { a.optDouble(it, 0.0).toFloat() } } ?: emptyList()),
         )
+    }
+}
+
+/**
+ * A tone curve through points (x, y pairs, 0..1, x rising): a monotone cubic between them
+ * (Fritsch–Carlson), so it passes through every point and never swings past one. Flat before
+ * the first point and after the last.
+ */
+class ToneCurve(points: List<Float>) {
+    private val n = points.size / 2
+    private val xs = DoubleArray(n) { points[2 * it].toDouble() }
+    private val ys = DoubleArray(n) { points[2 * it + 1].toDouble() }
+    private val m = DoubleArray(n)
+
+    init {
+        val d = DoubleArray(n - 1) { (ys[it + 1] - ys[it]) / (xs[it + 1] - xs[it]) }
+        m[0] = d[0]
+        m[n - 1] = d[n - 2]
+        for (k in 1 until n - 1) m[k] = if (d[k - 1] * d[k] <= 0) 0.0 else (d[k - 1] + d[k]) / 2
+        for (k in 0 until n - 1) {
+            if (d[k] == 0.0) { m[k] = 0.0; m[k + 1] = 0.0; continue }
+            val a = m[k] / d[k]
+            val b = m[k + 1] / d[k]
+            val s = a * a + b * b
+            if (s > 9) {
+                val t = 3 / sqrt(s)
+                m[k] = t * a * d[k]
+                m[k + 1] = t * b * d[k]
+            }
+        }
+    }
+
+    fun at(x: Double): Double {
+        if (x <= xs[0]) return ys[0]
+        if (x >= xs[n - 1]) return ys[n - 1]
+        var k = 0
+        while (x > xs[k + 1]) k++
+        val h = xs[k + 1] - xs[k]
+        val t = (x - xs[k]) / h
+        val t2 = t * t
+        val t3 = t2 * t
+        return ((2 * t3 - 3 * t2 + 1) * ys[k] + (t3 - 2 * t2 + t) * h * m[k] +
+            (-2 * t3 + 3 * t2) * ys[k + 1] + (t3 - t2) * h * m[k + 1]).coerceIn(0.0, 1.0)
+    }
+
+    companion object {
+        val STRAIGHT = listOf(0f, 0f, 1f, 1f)
+        /** A gentle S: darks a little down, brights a little up, the middle where it was. */
+        val S = listOf(0f, 0f, 0.25f, 0.18f, 0.75f, 0.82f, 1f, 1f)
+
+        /** The curve for [points], or null where they change nothing. */
+        fun of(points: List<Float>): ToneCurve? = if (points.size < 4 || points == STRAIGHT) null else ToneCurve(points)
+
+        /** Points as a curve can use them: in range, x rising; empty where that leaves no curve. */
+        fun clean(points: List<Float>): List<Float> {
+            val pairs = points.chunked(2).filter { it.size == 2 && it.all { v -> v.isFinite() } }
+                .map { it[0].coerceIn(0f, 1f) to it[1].coerceIn(0f, 1f) }.sortedBy { it.first }
+            val kept = mutableListOf<Pair<Float, Float>>()
+            for (p in pairs) if (kept.isEmpty() || p.first - kept.last().first > 1e-3f) kept += p
+            val flat = kept.flatMap { listOf(it.first, it.second) }
+            return if (kept.size < 2 || flat == STRAIGHT) emptyList() else flat
+        }
     }
 }
 
@@ -169,20 +248,21 @@ object Looks {
     fun bake(name: String, p: LookParams, profile: LogProfile, size: Int = 33): CubeLut {
         val toRec709 = ColorMath.convert(profile.primaries, Primaries.REC709)
         val out = FloatArray(size * size * size * 3)
+        val curve = ToneCurve.of(p.curve)
         var i = 0
         val lin = DoubleArray(3)
         for (b in 0 until size) for (g in 0 until size) for (r in 0 until size) {
             lin[0] = profile.decode(r.toDouble() / (size - 1))
             lin[1] = profile.decode(g.toDouble() / (size - 1))
             lin[2] = profile.decode(b.toDouble() / (size - 1))
-            val rgb = render(ColorMath.apply(toRec709, lin), p)
+            val rgb = render(ColorMath.apply(toRec709, lin), p, curve)
             for (c in 0..2) out[i++] = rgb[c].toFloat()
         }
         return CubeLut("$name (${profile.label})", size, out)
     }
 
     /** Scene-linear Rec.709 → display-referred sRGB 0..1. */
-    fun render(lin: DoubleArray, p: LookParams): DoubleArray {
+    fun render(lin: DoubleArray, p: LookParams, curve: ToneCurve? = ToneCurve.of(p.curve)): DoubleArray {
         val gain = 2.0.pow(p.exposure.toDouble())
         // White balance as simple channel gains in linear light.
         val r = lin[0] * gain * (1 + 0.3 * p.temperature)
@@ -195,9 +275,13 @@ object Looks {
             val c = p.contrast.toDouble()
             y = if (c >= 0) y + (smooth(y) - y) * c else 0.5 + (y - 0.5) * (1 + c)
             y += p.highlights * 0.3 * smoothstep(0.45, 1.0, y) * (if (p.highlights > 0) 1 - y else y)
-            y += p.shadows * 0.3 * (1 - smoothstep(0.0, 0.55, y)) * (if (p.shadows > 0) 1 - y else y)
+            // The first shadow lift: an amount added to the dark end, most of it at black itself
+            // (+100 puts black at 0.30 and squeezes 0..0.3 into 0.30..0.39: grey and flat).
+            if (p.tone < 2 || p.shadows < 0) y += p.shadows * 0.3 * (1 - smoothstep(0.0, 0.55, y)) * (if (p.shadows > 0) 1 - y else y)
             y.coerceIn(0.0, 1.0)
         }.toDoubleArray()
+        if (p.tone >= 2 && p.shadows > 0) liftShadows(rgb, p.shadows.toDouble())
+        if (curve != null) for (c in 0..2) rgb[c] = curve.at(rgb[c])
 
         // Colour.
         val toneLuma = luma(rgb)
@@ -224,6 +308,24 @@ object Looks {
         val f = p.fade.toDouble()
         for (c in 0..2) rgb[c] = (0.1 * f + rgb[c] * (1 - 0.15 * f)).coerceIn(0.0, 1.0)
         return rgb
+    }
+
+    /**
+     * Shadows up the way a raw developer does it, as far as a LUT can: a gain on the darks that
+     * is largest near black (×2.5 at +100, about three stops of light) and gone by 0.6, so black
+     * stays black, a dark tone moves further than its darker neighbour (the shadows keep their
+     * contrast: the curve's slope never falls under a half) and the midtones and up are left
+     * alone. One gain for all three channels, from the pixel's brightness, so colours keep their
+     * hue and saturation instead of washing towards grey. (What a LUT cannot do is tell a dark
+     * object from a shadow: a raw developer's lift looks at the neighbourhood too.)
+     */
+    private fun liftShadows(rgb: DoubleArray, amount: Double) {
+        // Brightness with the strongest channel weighed in: a dark but saturated colour (deep
+        // blue: luma 0.07, blue 1.0) must not be pushed past white.
+        val v = 0.5 * luma(rgb) + 0.5 * rgb.max()
+        val t = (1 - v / 0.6).coerceAtLeast(0.0)
+        val gain = 1 + 1.5 * amount * t * t
+        for (c in 0..2) rgb[c] = (rgb[c] * gain).coerceIn(0.0, 1.0)
     }
 
     /**
