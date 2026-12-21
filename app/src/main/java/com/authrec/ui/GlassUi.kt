@@ -843,7 +843,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             val p = out[i]
             val q = publishedGlass[i]
             p.left == q.left && p.top == q.top && p.right == q.right && p.bottom == q.bottom && p.alpha == q.alpha &&
-                p.clip == q.clip
+                p.clip == q.clip && (p.pane == null) == (q.pane == null)
         }
         if (same) return
         publishedGlass = out
@@ -857,7 +857,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
      * pane as tinted shapes instead of each opening its own clear window through the frost (owner:
      * the settings pills showed the scene sharper than the sheet around them).
      */
-    private fun collectGlass(v: View, parentAlpha: Float, clip: RectF, onGlass: Boolean, out: MutableList<GlassRect>) {
+    private fun collectGlass(v: View, parentAlpha: Float, clip: RectF, onGlass: Boolean, out: MutableList<GlassRect>, pane: GlassRect? = null) {
         if (v.visibility != View.VISIBLE) return
         val alpha = parentAlpha * v.alpha
         if (alpha < 0.02f) return
@@ -869,10 +869,15 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             v.background is GlassDrawable -> { box = android.graphics.RectF(0f, 0f, v.width.toFloat(), v.height.toFloat()); radius = (v.background as GlassDrawable).radius }
             else -> { box = null; radius = 0f }
         }
-        if (box != null && v.width > 0 && !onGlass) {
+        // On a pane: only as a lens in it, and only round controls (`GlassBackdrop.bendStyle`).
+        val lens = onGlass && pane != null && com.authrec.gl.GlassBackdrop.bendStyle >= 2 && box != null &&
+            minOf(box.width(), box.height()) <= a.dp(56)
+        var own: GlassRect? = null
+        if (box != null && v.width > 0 && (!onGlass || lens)) {
             val b = toSurface(v, box)
-            val r = GlassRect(b.left, b.top, b.right, b.bottom, toScreen.mapRadius(radius), alpha, clip)
+            val r = GlassRect(b.left, b.top, b.right, b.bottom, toScreen.mapRadius(radius), alpha, clip, if (lens) pane else null)
             if (r.right > clip.left && r.left < clip.right && r.bottom > clip.top && r.top < clip.bottom) out += r
+            if (!onGlass) own = r
         }
         if (v !is android.view.ViewGroup) return
         var inner = clip
@@ -882,7 +887,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
                 (v.width - if (pad) v.paddingRight else 0).toFloat(), (v.height - if (pad) v.paddingBottom else 0).toFloat()))
             if (!inner.intersect(clip)) return
         }
-        for (i in 0 until v.childCount) collectGlass(v.getChildAt(i), alpha, inner, onGlass || box != null, out)
+        for (i in 0 until v.childCount) collectGlass(v.getChildAt(i), alpha, inner, onGlass || box != null, out, own ?: pane)
     }
 
     // ---- Building blocks ----
