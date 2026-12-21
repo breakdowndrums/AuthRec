@@ -772,8 +772,9 @@ class RecordingsActivity : Activity() {
                 setPadding(dp(14), dp(6), dp(12), dp(7))
                 addView(LinearLayout(this@RecordingsActivity).apply {
                     orientation = LinearLayout.VERTICAL
-                    addView(viewerName)
-                    addView(viewerDetails)
+                    // (Their own width: matched to the bar's, a shorter text later kept the bar as wide.)
+                    addView(viewerName, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+                    addView(viewerDetails, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
                 }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 addView(viewerRaw, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(10) })
             }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) })
