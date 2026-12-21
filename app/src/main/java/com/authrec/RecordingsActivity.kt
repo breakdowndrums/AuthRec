@@ -73,6 +73,7 @@ import kotlin.math.abs
  * Pictures: a grid, pinched to see many small ones or a few large ([PhotoGrid]); a tap opens the
  * photo full screen (pinch or double-tap to zoom, swipe for the next, pinched small: back) with share, delete and "Open with…" (the phone's own viewer or editor). A DNG beside a
  * JPEG is one photo marked RAW: delete removes both, share asks which.
+ * Both have their dates up the left margin ([DateRail]).
  *
  * Lists the clips this install made; with READ_MEDIA_VIDEO (asked once) also older ones, e.g.
  * from before a debug ⇄ release reinstall. Photos: this install's only (no permission is asked).
