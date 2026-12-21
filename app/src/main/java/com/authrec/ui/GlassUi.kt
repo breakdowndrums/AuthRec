@@ -245,6 +245,29 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     }
     private var hintClose: (() -> Unit)? = null
 
+    /** The hint's top from the layout's top with nothing in its way, and where it is now. */
+    private var hintBase = 0
+    private var hintTop = 0
+    private var hintFollowsInfo = false
+
+    /**
+     * The hint goes under the info text, whatever its length: upright on the X14 that text is
+     * four lines, and the banner's first line was drawn over its last (in landscape it touched
+     * the third). While a hint shows it only moves down, so a line of the info text that comes
+     * and goes doesn't make the banner jump; [fresh] places it anew (a new hint, a new pose).
+     */
+    private fun settleHint(fresh: Boolean) {
+        val info = a.info
+        val under = if (info.visibility == View.VISIBLE && info.height > 0 && info.text.isNotEmpty()) info.bottom + a.dp(8) else 0
+        val top = maxOf(hintBase, under, if (fresh) 0 else hintTop)
+        hintTop = top
+        val lp = hint.layoutParams as? FrameLayout.LayoutParams ?: return
+        if (lp.topMargin != top) {
+            lp.topMargin = top
+            hint.layoutParams = lp
+        }
+    }
+
     /**
      * The hint banner for the pose, [top] from the layout's top. Landscape: one row, text, action,
      * ✕, centred. Upright that row is wider than the screen (the ✕, last in it, was left no
@@ -252,6 +275,10 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
      * ends before the EV slider's capsule.
      */
     private fun arrangeHint(top: Int, uprightWidth: Int = 0) {
+        hintBase = top
+        hintTop = top
+        // Under the info text again once the new pose is laid out.
+        hint.post { settleHint(fresh = true) }
         val stacked = uprightWidth > 0
         (hintAction.parent as? android.view.ViewGroup)?.removeView(hintAction)
         hintRow.removeAllViews()
@@ -1877,6 +1904,13 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             closeHint()
         }
         hintClose = onClose
+        if (!hintFollowsInfo) {
+            hintFollowsInfo = true
+            a.info.addOnLayoutChangeListener { _, _, _, _, bottom, _, _, _, oldBottom ->
+                if (bottom != oldBottom && hint.visibility == View.VISIBLE) hint.post { settleHint(fresh = false) }
+            }
+        }
+        settleHint(fresh = true)
         hint.alpha = 0f
         hint.visibility = View.VISIBLE
         hint.animate().alpha(1f).setDuration(250).start()
