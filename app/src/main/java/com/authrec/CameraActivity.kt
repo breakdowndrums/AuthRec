@@ -2318,6 +2318,7 @@ class CameraActivity : Activity() {
             sub.add(5, LUT_INPUT_BASE, 0, (if (current == null) "● " else "") + "Our log as is (no conversion)")
             LogProfile.entries.forEach { p -> sub.add(5, LUT_INPUT_BASE + 1 + p.ordinal, p.ordinal + 1, (if (current == p) "● " else "") + p.label) }
         }
+        if (!ispRunning) menu.menu.add(6, CREATE_LOOK_ITEM, first + views.size + 1, "Create a look…")
         menu.menu.add(6, MAKE_LOOK_ITEM, first + views.size + 1, "Make a look from words or a picture…")
         if (!simple) menu.menu.add(6, IMPORT_ITEM, first + views.size + 1, "Import a .cube LUT…")
         // The user's own looks and imported LUTs can go again (Glass: hold one in the list).
@@ -2354,6 +2355,7 @@ class CameraActivity : Activity() {
                 item.itemId in PROFILE_BASE until PROFILE_BASE + profiles.size -> applyProfile(profiles[item.itemId - PROFILE_BASE])
                 item.itemId == IMPORT_ITEM -> pickLut()
                 item.itemId == MAKE_LOOK_ITEM -> openLookMaker()
+                item.itemId == CREATE_LOOK_ITEM -> createLook()
                 item.itemId in VIEW_DELETE_BASE until VIEW_DELETE_BASE + own.size -> promptDeleteView(own[item.itemId - VIEW_DELETE_BASE])
                 item.itemId in LUT_INPUT_BASE..LUT_INPUT_BASE + LogProfile.entries.size -> cube?.let { setLutInput(it.file, LogProfile.entries.getOrNull(item.itemId - LUT_INPUT_BASE - 1)) }
                 else -> selectView(item.itemId)
@@ -3693,6 +3695,12 @@ class CameraActivity : Activity() {
     /** Grabs the live log frame and opens the editor on the current look. */
     internal fun openLookEditor() = openOnFrame(maker = false)
 
+    /**
+     * Create: the editor on a new look, which starts as the current one looks (a look in use is
+     * not written over: saving under its name asks first).
+     */
+    internal fun createLook() = openOnFrame(maker = false, new = true)
+
     /** Grabs the live log frame and opens Make a look (from words or a picture) on it. */
     internal fun openLookMaker() = openOnFrame(maker = true)
 
@@ -3700,7 +3708,7 @@ class CameraActivity : Activity() {
      * The look editor or Make a look, on the live log frame. Make a look also opens on the ISP
      * source, without a frame (it only shows the look there; the editor needs one to edit on).
      */
-    private fun openOnFrame(maker: Boolean) {
+    private fun openOnFrame(maker: Boolean, new: Boolean = false) {
         if (ispRunning && !maker) return note("The look editor needs the RAW source")
         val sample = File(cacheDir, "look-sample.png")
         fun open(withFrame: Boolean = true) {
@@ -3718,6 +3726,11 @@ class CameraActivity : Activity() {
                 is ViewEntry.BuiltIn -> intent.putExtra(LookEditorActivity.EXTRA_PRESET, v.look.name)
                 else -> Unit
             }
+            intent.putExtra(LookEditorActivity.EXTRA_NEW, new).putExtra(LookEditorActivity.EXTRA_AI, true)
+            // Texture, Clarity and Dehaze as they are now (Simple has none); and the profile in
+            // use, which an edit of its look updates instead of making another beside it.
+            if (!simple) intent.putExtra(LookEditorActivity.EXTRA_DIALS, intArrayOf(photoTexture, photoClarity, photoDehaze))
+            if (!new) profiles.firstOrNull { profileActive(it) }?.let { intent.putExtra(LookEditorActivity.EXTRA_PROFILE_NAME, it.name) }
             debugEditorStyle?.let {
                 intent.putExtra(LookEditorActivity.EXTRA_STYLE, it)
                 // The editor before the Glass one, until the owner has compared them.
@@ -3752,31 +3765,44 @@ class CameraActivity : Activity() {
                 // they're set and kept with it as a profile of the look's name (a name in use is
                 // updated, as Save as profile does), and that profile is what's chosen.
                 val dials = data.getIntArrayExtra(com.authrec.lookgen.LookGenActivity.EXTRA_DIALS)?.takeIf { it.size == 3 }
+                // From the editor: the look was saved over the one it opened (an edit), and the
+                // profile that keeps the dials (the one in use, for an edit of its look).
+                val edited = data.getBooleanExtra(LookEditorActivity.EXTRA_EDITED, false)
+                val profileName = data.getStringExtra(LookEditorActivity.EXTRA_PROFILE_NAME)
+                var kept: Profile? = null
                 dials?.let { d ->
                     photoTexture = d[0].coerceIn(-100, 100)
                     photoClarity = d[1].coerceIn(-100, 100)
                     photoDehaze = d[2].coerceIn(-100, 100)
-                    // The colour on top of the look as Make a look showed it: full strength, no
-                    // saturation/vibrance or WB trim (else the profile kept whatever the last look
-                    // had, e.g. a −63 warmth trim, and came out unlike the preview; X14, 2026-12-21).
-                    lutStrength = 100
-                    saturationPct = 100
-                    vibrancePct = 0
-                    wbWarmth = 0
-                    wbTint = 0
+                    // The colour on top of the look as Make a look and the editor showed it: full
+                    // strength, no saturation/vibrance or WB trim (else the profile kept whatever
+                    // the last look had, e.g. a −63 warmth trim, and came out unlike the preview;
+                    // X14, 2026-12-21). Not for an edit of a look in place: what its strength and
+                    // trims were set to is the person's, and the profile it is in keeps them.
+                    if (!edited) {
+                        lutStrength = 100
+                        saturationPct = 100
+                        vibrancePct = 0
+                        wbWarmth = 0
+                        wbTint = 0
+                    }
                     applyLookAdjust()
                     applyWbShift()
                     applyPhotoFinish()
-                    val p = snapshotProfile(saved.name.take(Profile.MAX_NAME))
-                    val i = profiles.indexOfFirst { it.name.equals(p.name, ignoreCase = true) }
-                    profiles = if (i >= 0) profiles.toMutableList().also { it[i] = p } else profiles + p
-                    Profile.save(prefs, profiles)
-                    EventLog.log("Make a look: profile \"${p.name}\" with Texture ${d[0]}, Clarity ${d[1]}, Dehaze ${d[2]}")
+                    // Dials back at 0 with no profile named: a look alone holds all of it.
+                    if (d.any { it != 0 } || profileName != null) {
+                        val p = snapshotProfile((profileName ?: saved.name).take(Profile.MAX_NAME))
+                        val i = profiles.indexOfFirst { it.name.equals(p.name, ignoreCase = true) }
+                        profiles = if (i >= 0) profiles.toMutableList().also { it[i] = p } else profiles + p
+                        Profile.save(prefs, profiles)
+                        kept = p
+                        EventLog.log("Look saved: profile \"${p.name}\" with Texture ${d[0]}, Clarity ${d[1]}, Dehaze ${d[2]}" + if (edited) " (an edit: strength and trims kept)" else "")
+                    }
                 }
                 savePrefs()
-                // Through the editor the message is the editor's, which doesn't know of the profile.
+                // Through the old editor the message doesn't know of the profile.
                 data.getStringExtra(LookEditorActivity.EXTRA_MESSAGE)?.let { m ->
-                    note(if (dials != null && "profile" !in m) "$m, with a profile of that name for its Texture, Clarity and Dehaze" else m)
+                    note(if (kept != null && "profile" !in m) "$m, with a profile of that name for its Texture, Clarity and Dehaze" else m)
                 }
             }
         }
@@ -4070,7 +4096,7 @@ class CameraActivity : Activity() {
     /**
      * adb control, for testing without touching the phone
      * (adb shell am start -n com.authrec/.CameraActivity --es cmd rec ...). Extras:
-     * cmd = rec | stop | edit (look editor) | makelook (Make a look) | dumpcams (log every camera id) | refshot (RAW+ISP JPEG
+     * cmd = rec | stop | edit (look editor) | create (the editor on a new look) | makelook (Make a look) | dumpcams (log every camera id) | refshot (RAW+ISP JPEG
      *   reference into files/ref/, see tools/refshot),
      * codec = HEVC_10 | HEVC_8 | AVC_8, bitrate = Mbps, fps = 24|25|30, source = RAW | ISP,
      * bake / superpixel / audio / wblock / simple = true|false, profile = APPLE_LOG | SLOG3 | LOGC3,
@@ -4352,6 +4378,7 @@ class CameraActivity : Activity() {
             "pause" -> togglePause()
             "snap" -> takeSnap()
             "edit" -> info.postDelayed({ openLookEditor() }, 1500)
+            "create" -> info.postDelayed({ createLook() }, 1500)
             "makelook" -> info.postDelayed({ openLookMaker() }, 1500)
             "dumpcams" -> Thread { dumpCameras() }.start()
             // Exercises the failure handling: the camera closes as if the HAL had reported an error
@@ -4455,6 +4482,7 @@ class CameraActivity : Activity() {
         private const val VIEW_DELETE_MENU = 11_005
         private const val VIEW_DELETE_BASE = 15_000
         private const val MAKE_LOOK_ITEM = 11_006
+        private const val CREATE_LOOK_ITEM = 11_007
         private const val SHELF_MENU = 11_010
         private const val SHELF_BASE = 16_000
     }

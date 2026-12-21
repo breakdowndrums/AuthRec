@@ -1056,6 +1056,8 @@ class LookGenActivity : Activity() {
             .putExtra(LookEditorActivity.EXTRA_LOOK, f.absolutePath)
             .putExtra(LookEditorActivity.EXTRA_PROFILE, profile.name)
             .putExtra(LookEditorActivity.EXTRA_REFERENCE, reference?.asset)
+            // The suggested Texture, Clarity and Dehaze: the editor shows them and can change them.
+            .putExtra(LookEditorActivity.EXTRA_DIALS, dialsOf(m) ?: intArrayOf(0, 0, 0))
             .putExtra(LookEditorActivity.EXTRA_TURN, intent.getIntExtra(LookEditorActivity.EXTRA_TURN, 0))
             .putExtra(LookEditorActivity.EXTRA_ORIENTATION, requestedOrientation)
             .putExtra(LookEditorActivity.EXTRA_FOLLOW_POSE, intent.getBooleanExtra(LookEditorActivity.EXTRA_FOLLOW_POSE, false))
@@ -1083,8 +1085,8 @@ class LookGenActivity : Activity() {
             REQ_PICTURE -> data.data?.let { fromPicture(it) }
             // Saved in the editor: that look goes back to the camera.
             REQ_EDIT -> {
-                // The suggested dials go with what the editor saved (it edits the colour only).
-                dialsOf(made)?.let { data.putExtra(EXTRA_DIALS, it) }
+                // The dials come back from the editor as it left them (the old editor: the suggested ones).
+                if (!data.hasExtra(EXTRA_DIALS)) dialsOf(made)?.let { data.putExtra(EXTRA_DIALS, it) }
                 made = null
                 setResult(RESULT_OK, data)
                 finish()

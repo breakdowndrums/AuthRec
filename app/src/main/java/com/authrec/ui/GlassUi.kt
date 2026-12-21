@@ -505,6 +505,15 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(lookTabs.first)
+            // Making a look, where it is seen at once (owner, 2026-12-21: "Finding your way around
+            // 'look' is a bit eh still, especially if one wants to create their own look"): Create,
+            // the editor on a new look; AI, Make a look from words or a picture.
+            fun small(text: String, says: String, onClick: () -> Unit) = addView(kit.button(text, onClick).apply {
+                setPadding(a.dp(12), a.dp(8), a.dp(12), a.dp(8))
+                contentDescription = says
+            }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = a.dp(6) })
+            small("Create", "Create a look") { a.createLook() }
+            small("AI", "Make a look from words or a picture") { a.openLookMaker() }
             addView(View(a), LinearLayout.LayoutParams(0, 1, 1f))
             addView(kit.button("✕") { toggle(lookSheet) })
         })

@@ -69,6 +69,7 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * The look editor: a log frame (grabbed from the camera, or from a clip) shown through the look
@@ -98,9 +99,26 @@ class LookEditorActivity : Activity() {
     private var openedFile: File? = null
     /** What Save would write nothing new over: the parameters as opened or as last saved. */
     private var cleanParams = params
-    private val undo = ArrayDeque<LookParams>()
-    /** The parameters when a gesture began: pushed to [undo] at its end if it changed anything. */
-    private var gestureStart: LookParams? = null
+    /**
+     * Texture, Clarity and Dehaze, −100..100: the camera's settings, not the look's (a LUT can't
+     * hold what depends on a pixel's surroundings), so a look saved with one of them set goes back
+     * with [EXTRA_DIALS] and the camera keeps both in a profile. Null: not offered (no opener gave them).
+     */
+    private var dials: List<Int>? = null
+    /** As the camera had them; and as opened or last saved. */
+    private var startDials: List<Int>? = null
+    private var cleanDials: List<Int>? = null
+    private val dialsOn get() = dials?.any { it != 0 } == true
+    /** The passes of the dials can't run here (an emulator without compute shaders): the picture is without them. */
+    @Volatile private var dialsUnseen = false
+    private val dialPasses = com.authrec.gl.FinishPreview()
+
+    /** What Undo steps through. */
+    private data class Step(val params: LookParams, val dials: List<Int>?)
+    private fun now() = Step(params, dials)
+    private val undo = ArrayDeque<Step>()
+    /** The state when a gesture began: pushed to [undo] at its end if it changed anything. */
+    private var gestureStart: Step? = null
 
     private val kit by lazy { UiKit(this, glass = true) }
     private val style by lazy { intent.getStringExtra(EXTRA_STYLE).orEmpty().split('+', ',') }
@@ -164,9 +182,19 @@ class LookEditorActivity : Activity() {
                 lookName = "${it.name} (mine)"
             }
         }
+        // Create: the look it starts from is only where it starts; what is saved is a new one.
+        if (intent.getBooleanExtra(EXTRA_NEW, false)) {
+            openedFile = null
+            lookName = freeName(lookName)
+        }
         cleanParams = params
+        dials = intent.getIntArrayExtra(EXTRA_DIALS)?.takeIf { it.size == 3 }?.map { it.coerceIn(-100, 100) }
+        startDials = dials
+        cleanDials = dials
         reference = ReferenceFrames.find(this, intent.getStringExtra(EXTRA_REFERENCE))
         savedInstanceState?.let { s ->
+            s.getIntArray("dials")?.let { dials = it.toList() }
+            s.getIntArray("cleanDials")?.let { cleanDials = it.toList() }
             s.getString("params")?.let { runCatching { params = LookParams.fromJson(JSONObject(it)) } }
             s.getString("clean")?.let { runCatching { cleanParams = LookParams.fromJson(JSONObject(it)) } }
             lookName = s.getString("name", lookName)
@@ -206,6 +234,16 @@ class LookEditorActivity : Activity() {
         outState.putInt("tab", tab)
         outState.putBoolean("curve", curveShown)
         outState.putString("reference", reference?.asset)
+        dials?.let { outState.putIntArray("dials", it.toIntArray()) }
+        cleanDials?.let { outState.putIntArray("cleanDials", it.toIntArray()) }
+    }
+
+    /** [base], or with the first number after it that no look of the user's has. */
+    private fun freeName(base: String): String {
+        fun taken(name: String) = File(lutDir(), Look.safeName(name) + Look.SUFFIX).exists()
+        if (!taken(base)) return base
+        val stem = base.replace(Regex(" \\d+$"), "")
+        return (2..999).map { "$stem $it" }.firstOrNull { !taken(it) } ?: base
     }
 
     override fun onResume() {
@@ -219,6 +257,7 @@ class LookEditorActivity : Activity() {
     }
 
     override fun onDestroy() {
+        workerHandler.post { dialPasses.release() }
         worker.quitSafely()
         super.onDestroy()
     }
@@ -314,6 +353,11 @@ class LookEditorActivity : Activity() {
                 contentDescription = "Close"
             })
             addView(title, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            // Make a look (from words or a picture) from here too; not when it is what opened this.
+            if (intent.getBooleanExtra(EXTRA_AI, false)) addView(kit.button("AI") { openMaker() }.apply {
+                compact()
+                contentDescription = "Make a look from words or a picture"
+            }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(8) })
             addView(undoButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(8) })
             addView(kit.button("Save") { askSave() }.apply {
                 compact()
@@ -321,8 +365,8 @@ class LookEditorActivity : Activity() {
             })
         }
 
-        pages = listOf(tonePage(), colourPage(), toningPage(), mixerPage())
-        val names = listOf("Tone", "Colour", "Toning", "Mixer")
+        pages = listOf(tonePage(), colourPage(), toningPage(), mixerPage()) + listOfNotNull(dials?.let { detailPage() })
+        val names = listOf("Tone", "Colour", "Toning", "Mixer") + listOfNotNull(dials?.let { "Detail" })
         val tabs: View?
         if (asList) {
             // Variant (adb editor=list): everything in one list under headings.
@@ -339,6 +383,8 @@ class LookEditorActivity : Activity() {
             }
         } else {
             val (row, mark) = track(names, tabs = true) { showTab(it, animate = true) }
+            // Five names in the width four had.
+            if (names.size > 4) (0 until row.childCount).forEach { row.getChildAt(it).apply { setPadding(dp(10), paddingTop, dp(10), paddingBottom) } }
             tabs = row
             markTab = mark
             // All pages stay laid out, so the panel is as tall as the tallest and nothing jumps
@@ -358,7 +404,7 @@ class LookEditorActivity : Activity() {
             fun add(text: String, onClick: () -> Unit) = addView(kit.button(text, onClick).apply { compact() },
                 LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(8) })
             add("Start from…") { askStart() }
-            add("Reset") { change { params = LookParams() }; say("Everything back to neutral") }
+            add("Reset") { change { params = LookParams(); dials = dials?.map { 0 } }; say("Everything back to neutral") }
             add("Frame…") { askFrame() }
         }
 
@@ -496,7 +542,7 @@ class LookEditorActivity : Activity() {
         // The custom curve, as tall as the sliders it takes the place of.
         val curve = LookCurveView(this@LookEditorActivity,
             onStart = {
-                gestureStart = params
+                gestureStart = now()
                 dragging = true
             },
             onChange = {
@@ -505,7 +551,7 @@ class LookEditorActivity : Activity() {
             },
             onEnd = {
                 dragging = false
-                gestureStart?.let { if (it != params) push(it) }
+                gestureStart?.let { if (it != now()) push(it) }
                 gestureStart = null
                 render()
             })
@@ -539,6 +585,33 @@ class LookEditorActivity : Activity() {
             addView(curve, FrameLayout.LayoutParams(MATCH_PARENT, dp(TONE_ROW * 5)))
         })
         show(curveShown, tell = false)
+    }
+
+    /** Texture, Clarity and Dehaze: the camera's, shown here because a look is judged with them. */
+    private fun detailPage() = page {
+        fun dial(i: Int, name: String) = addView(slider(name, -1f, 1f, 0f, ::signedPct, { (dials?.get(i) ?: 0) / 100f }) { v ->
+            dials = dials?.toMutableList()?.also { it[i] = (v * 100).roundToInt() }
+        })
+        dial(0, "Texture")
+        dial(1, "Clarity")
+        dial(2, "Dehaze")
+        val about = kit.label("", 11.5f, dim = true).apply {
+            setLineSpacing(0f, 1.12f)
+            setPadding(dp(4), dp(4), dp(4), 0)
+        }
+        val notice = kit.label("These aren't colour, so a LUT can't hold them: Save makes a profile that keeps them with the look.", 11.5f).apply {
+            setLineSpacing(0f, 1.12f)
+            setTextColor(WARM)
+            setPadding(dp(4), dp(6), dp(4), 0)
+        }
+        addView(about)
+        addView(notice)
+        controls += {
+            about.text = if (dialsUnseen) "This device can't show them here: the picture is without them. The camera's viewfinder shows them."
+                else "Shown by the camera's own passes. Texture works on detail finer than this small picture, so here it looks coarser than in the camera."
+            // (Kept in the layout: the panel is as tall as its tallest page.)
+            notice.visibility = if (dialsOn) View.VISIBLE else View.INVISIBLE
+        }
     }
 
     private fun colourPage() = page {
@@ -660,12 +733,12 @@ class LookEditorActivity : Activity() {
                 render()
             }
             override fun onStartTrackingTouch(sb: SeekBar) {
-                gestureStart = params
+                gestureStart = now()
                 dragging = true
             }
             override fun onStopTrackingTouch(sb: SeekBar) {
                 dragging = false
-                gestureStart?.let { if (it != params) push(it) }
+                gestureStart?.let { if (it != now()) push(it) }
                 gestureStart = null
                 render()
             }
@@ -699,13 +772,13 @@ class LookEditorActivity : Activity() {
 
     /** A change made in one go (a tap): one step for Undo. */
     private fun change(action: () -> Unit) {
-        val before = params
+        val before = now()
         action()
-        if (params != before) push(before)
+        if (now() != before) push(before)
         refresh()
     }
 
-    private fun push(before: LookParams) {
+    private fun push(before: Step) {
         undo.addLast(before)
         if (undo.size > 60) undo.removeFirst()
         undoButton.isEnabled = true
@@ -713,7 +786,9 @@ class LookEditorActivity : Activity() {
     }
 
     private fun stepBack() {
-        params = undo.removeLastOrNull() ?: return
+        val step = undo.removeLastOrNull() ?: return
+        params = step.params
+        dials = step.dials
         refresh()
     }
 
@@ -827,12 +902,27 @@ class LookEditorActivity : Activity() {
         say("The camera's frame")
     }
 
-    private fun leave() {
-        if (params == cleanParams) return finish()
+    private fun leave() = leaveThen { finish() }
+
+    /** [go] at once, or after asking when there is something unsaved. */
+    private fun leaveThen(go: () -> Unit) {
+        if (params == cleanParams && dials == cleanDials) return go()
         GlassDialog.message(this, kit, "Leave without saving?", "The changes to \"$lookName\" would be lost.", listOf(
-            GlassDialog.Action("Discard", danger = true) { finish() },
+            GlassDialog.Action("Discard", danger = true) { go() },
             GlassDialog.Action("Keep editing", main = true),
         ))
+    }
+
+    /** Make a look in the editor's place: what it makes goes to whoever opened the editor. */
+    private fun openMaker() = leaveThen {
+        startActivity(Intent(this, com.authrec.lookgen.LookGenActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_FORWARD_RESULT)
+            .putExtra(EXTRA_PROFILE, intent.getStringExtra(EXTRA_PROFILE))
+            .putExtra(EXTRA_SAMPLE, intent.getStringExtra(EXTRA_SAMPLE))
+            .putExtra(EXTRA_TURN, intent.getIntExtra(EXTRA_TURN, 0))
+            .putExtra(EXTRA_ORIENTATION, requestedOrientation)
+            .putExtra(EXTRA_FOLLOW_POSE, intent.getBooleanExtra(EXTRA_FOLLOW_POSE, false)))
+        finish()
     }
 
     // ---- Preview ----
@@ -880,13 +970,22 @@ class LookEditorActivity : Activity() {
         val version = renderVersion.incrementAndGet()
         val p = if (showingBefore) Looks.REC709.params else params
         val prof = profile
+        val d = dials?.takeIf { dialsOn && !showingBefore }
         workerHandler.post {
             if (version != renderVersion.get()) return@post
             val lut = Looks.bake("preview", p, prof, size = 25)
             val dst = IntArray(src.size)
             lut.applyTo(src, dst)
-            val out = Bitmap.createBitmap(dst, w, h, Bitmap.Config.ARGB_8888)
+            val plain = Bitmap.createBitmap(dst, w, h, Bitmap.Config.ARGB_8888)
+            // The dials on the finished picture, as in the camera (the quick picture is half the size: an octave on).
+            val finished = d?.let { dialPasses.apply(plain, it[0] / 100f, it[1] / 100f, it[2] / 100f, octave = if (quick) 3 else 2) }
+            val out = finished ?: plain
+            val unseen = d != null && finished == null
             main.post {
+                if (unseen != dialsUnseen) {
+                    dialsUnseen = unseen
+                    if (!isDestroyed) refresh(render = false)
+                }
                 if (version != renderVersion.get() || isDestroyed) return@post
                 image.setImageBitmap(out)
                 if (ambientOn) ambient.setImageBitmap(out)
@@ -950,8 +1049,10 @@ class LookEditorActivity : Activity() {
         fun describe() {
             val e = export
             val editing = openedFile?.let { Look.safeName(input.text.toString().trim()) + Look.SUFFIX == it.name } == true
+            val name = input.text.toString().trim().ifEmpty { "My look" }
             note.text = (if (editing) "Updates the look in your list." else if (openedFile != null) "Saved as a new look; \"${openedFile!!.name.removeSuffix(Look.SUFFIX)}\" stays as it is." else "Goes into your looks.") +
-                (if (e != null) " A .cube for grading ${e.label} clips goes to Download/AuthRec." else "")
+                (if (dialsOn) " ${dialsText()} can't go into a LUT, so the profile \"${profileFor(name)}\" keeps ${if (dials!!.count { it != 0 } == 1) "it" else "them"} with the look." else "") +
+                (if (e != null) " A .cube for grading ${e.label} clips goes to Download/AuthRec" + (if (dialsOn) ", with the colour only." else ".") else "")
         }
         lateinit var markExport: (Int) -> Unit
         val (exports, mark) = track(listOf("Off") + LogProfile.entries.map { it.label }, tabs = false) { i ->
@@ -977,7 +1078,7 @@ class LookEditorActivity : Activity() {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(20), dp(24), dp(4))
-            addView(dialogTitle("Save look"))
+            addView(dialogTitle(if (dialsOn) "Save look and profile" else "Save look"))
             addView(LinearLayout(this@LookEditorActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -1007,23 +1108,46 @@ class LookEditorActivity : Activity() {
         } else save(name, export)
     }
 
+    /** "Texture +20 and Dehaze −10": the dials that are set. */
+    private fun dialsText() = listOf("Texture", "Clarity", "Dehaze").zip(dials.orEmpty()).filter { it.second != 0 }
+        .map { "${it.first} ${"%+d".format(it.second).replace('-', '−')}" }
+        .let { if (it.size > 1) it.dropLast(1).joinToString(", ") + " and " + it.last() else it.joinToString() }
+
+    /**
+     * The profile that keeps the dials with a look saved as [name]: the one in use, when this is an
+     * edit of its look (its other settings stay); else one of the look's name.
+     */
+    private fun profileFor(name: String): String {
+        val inPlace = openedFile?.name == Look.safeName(name) + Look.SUFFIX
+        return intent.getStringExtra(EXTRA_PROFILE_NAME)?.takeIf { inPlace } ?: name
+    }
+
     private fun save(name: String, export: LogProfile?) {
         val look = Look(name, params)
+        val profileName = profileFor(name)
+        val inPlace = openedFile?.name == Look.safeName(name) + Look.SUFFIX
         val file = runCatching { look.save(lutDir()) }.getOrElse {
             Toast.makeText(this, "Couldn't save: ${it.message}", Toast.LENGTH_LONG).show()
             return
         }
         lookName = name
         cleanParams = params
+        cleanDials = dials
         val exported = export?.let { runCatching { exportCube(look, it) } }
-        val text = "Saved \"$name\"" + when {
+        val text = "Saved \"$name\"" + (if (dialsOn) " and the profile \"$profileName\" with ${dialsText()}" else "") + when {
             exported == null -> ""
-            exported.isSuccess -> "; .cube in Download/AuthRec/${exported.getOrNull()}"
+            exported.isSuccess -> "; .cube in Download/AuthRec/${exported.getOrNull()}" + if (dialsOn) " (the colour only)" else ""
             else -> "; the .cube couldn't be written"
         }
         // The camera shows it in its own line; anyone else who opened the editor gets a toast.
         if (callingActivity == null) Toast.makeText(this, text, Toast.LENGTH_LONG).show()
-        setResult(RESULT_OK, Intent().putExtra(EXTRA_LOOK, file.absolutePath).putExtra(EXTRA_MESSAGE, text))
+        val result = Intent().putExtra(EXTRA_LOOK, file.absolutePath).putExtra(EXTRA_MESSAGE, text)
+        // The dials go back when a profile has to keep them, or when they were moved (to nothing: the camera's go to 0 too).
+        dials?.takeIf { dialsOn || it != startDials }?.let {
+            result.putExtra(EXTRA_DIALS, it.toIntArray()).putExtra(EXTRA_EDITED, inPlace)
+            if (dialsOn || profileName != name) result.putExtra(EXTRA_PROFILE_NAME, profileName)
+        }
+        setResult(RESULT_OK, result)
         finish()
     }
 
@@ -1143,6 +1267,24 @@ class LookEditorActivity : Activity() {
         const val EXTRA_REFERENCE = "reference"
         /** In the result: what was saved and exported, for the opener to show. */
         const val EXTRA_MESSAGE = "message"
+        /** Create: the look named ([EXTRA_LOOK] or [EXTRA_PRESET]) is only where the new one starts. */
+        const val EXTRA_NEW = "new"
+        /** Show the button that opens Make a look in the editor's place (its result goes to the opener). */
+        const val EXTRA_AI = "ai"
+        /**
+         * Texture, Clarity and Dehaze, an IntArray of three (−100..100): given, the camera's now,
+         * which the Detail tab starts from (not given: no such tab). In the result (the same key as
+         * Make a look's): what the camera should set, when one is set or was moved; with
+         * [EXTRA_PROFILE_NAME], the profile to keep them in with the look, and [EXTRA_EDITED].
+         */
+        const val EXTRA_DIALS = com.authrec.lookgen.LookGenActivity.EXTRA_DIALS
+        /**
+         * Given: the profile in use, when the look being edited is its look. In the result: the
+         * profile to save or update with the look and the dials.
+         */
+        const val EXTRA_PROFILE_NAME = "profileName"
+        /** In the result, with [EXTRA_DIALS]: the look was saved over the one opened, so the camera's strength and trims stay as they are. */
+        const val EXTRA_EDITED = "edited"
         private const val PREF_EXPORT = "lookExportCube"
         private const val REQ_CLIP = 1
         private const val ROW = 38
