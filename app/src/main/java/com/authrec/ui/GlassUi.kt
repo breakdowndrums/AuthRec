@@ -968,7 +968,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         screenToSurface.reset()
         a.surfaceView.transformMatrixToGlobal(screenToSurface)
         screenToSurface.invert(screenToSurface)
-        collectGlass(root, 1f, RectF(-1e6f, -1e6f, 1e6f, 1e6f), RectF(-1e6f, -1e6f, 1e6f, 1e6f), 1f, false, out)
+        collectGlass(root, 1f, RectF(-1e6f, -1e6f, 1e6f, 1e6f), RectF(-1e6f, -1e6f, 1e6f, 1e6f), 1f, false, false, out)
         val same = out.size == publishedGlass.size && out.indices.all { i ->
             val p = out[i]
             val q = publishedGlass[i]
@@ -989,9 +989,12 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
      * [clip] where it shows in full; towards [clip]'s edges a scrolling list fades its rows out
      * (strength = the share of the way in, to [power]), and their glass has to fade with them
      * (owner, 2026-12-21, of the Looks sheet: "the elements can be 'cut' off": a pill's glass and
-     * rim ended at a straight line under the tabs while its label faded).
+     * rim ended at a straight line under the tabs while its label faded). [scrolls]: it is in a
+     * scrolling list. A row there is no lens: the glass is drawn with the camera's image, a frame
+     * at a time, and trailed the row while the list moved (or jumped to the look in use on
+     * opening), which left the outline of a pill where the row had been.
      */
-    private fun collectGlass(v: View, parentAlpha: Float, clip: RectF, solid: RectF, power: Float, onGlass: Boolean,
+    private fun collectGlass(v: View, parentAlpha: Float, clip: RectF, solid: RectF, power: Float, onGlass: Boolean, scrolls: Boolean,
                              out: MutableList<GlassRect>, pane: GlassRect? = null) {
         if (v.visibility != View.VISIBLE) return
         val alpha = parentAlpha * v.alpha
@@ -1005,7 +1008,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             else -> { box = null; radius = 0f }
         }
         // On a pane: only as a lens in it, and only round controls (`GlassBackdrop.bendStyle`).
-        val lens = onGlass && pane != null && com.authrec.gl.GlassBackdrop.bendStyle >= 2 && box != null &&
+        val lens = onGlass && !scrolls && pane != null && com.authrec.gl.GlassBackdrop.bendStyle >= 2 && box != null &&
             minOf(box.width(), box.height()) <= a.dp(56)
         var own: GlassRect? = null
         if (box != null && v.width > 0 && (!onGlass || lens)) {
@@ -1030,7 +1033,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             if (!full.intersect(solid)) full = RectF(inner.centerX(), inner.centerY(), inner.centerX(), inner.centerY())
             curve = if (v is FadingScroll) FadingScroll.FADE_POWER else 1f
         }
-        for (i in 0 until v.childCount) collectGlass(v.getChildAt(i), alpha, inner, full, curve, onGlass || box != null, out, own ?: pane)
+        val moves = scrolls || v is ScrollView || v is android.widget.HorizontalScrollView
+        for (i in 0 until v.childCount) collectGlass(v.getChildAt(i), alpha, inner, full, curve, onGlass || box != null, moves, out, own ?: pane)
     }
 
     /**
@@ -1162,7 +1166,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         // From the top each time: it reopened where it was left, with Mode and Resolution out of view.
         if (show && panel === settingsSheet) settingsOpened()
         panel.visibility = if (show) View.VISIBLE else View.GONE
-        if (show) kit.reveal(panel)
+        if (show) kit.reveal(panel, grow = false)
         update()
     }
 

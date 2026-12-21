@@ -541,7 +541,16 @@ internal class GlassBackdrop {
              * image's edge and the frame's are blended over that, or a bent edge shows steps.
              */
             vec3 screenAt(vec2 p, float w) {
-                if (uFrost > 0.5) return texture(uHeavy, p / uScreen).rgb;
+                if (uFrost > 0.5) {
+                    // A pane over the image shows the image, bent or not: past the image's edge
+                    // the blurred copy runs into the black beside it, and a rim that draws in
+                    // what lies beyond it showed that as a dark strip along the pane's edge.
+                    // (Per axis, and only where the pane's own pixel is over the image.)
+                    vec2 lo = uLetterbox.xy + 8.0 * uDp;
+                    vec2 hi = uLetterbox.xy + uLetterbox.zw - 8.0 * uDp;
+                    vec2 over = step(lo, gl_FragCoord.xy) * step(gl_FragCoord.xy, hi);
+                    return texture(uHeavy, mix(p, clamp(p, lo, hi), over) / uScreen).rgb;
+                }
                 vec2 lo = p - uLetterbox.xy;
                 vec2 hi = uLetterbox.xy + uLetterbox.zw - p;
                 float cover = clamp(min(min(lo.x, lo.y), min(hi.x, hi.y)) / w + 0.5, 0.0, 1.0);

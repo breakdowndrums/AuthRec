@@ -758,12 +758,21 @@ internal class UiKit(val context: Context, val glass: Boolean) {
         setOnClickListener { onClick() }
     }
 
-    /** Glass panels appear with a short fade and grow; hiding is immediate (state reads visibility). */
-    fun reveal(panel: View) {
+    /**
+     * Glass panels appear with a short fade and, with [grow], grow a little (a dialog, which is
+     * all views); hiding is immediate (state reads visibility). A panel over the camera's image
+     * only fades: its glass is drawn with the image, a camera frame at a time (30 a second, 12 in
+     * the dark), so while the views grew at the screen's rate the frost stayed a step smaller
+     * behind them. Along the edge that moved most a strip of the bare image showed between rim
+     * and frost, and every rim was double (owner, 2026-12-21: "the elements can be 'cut' off …
+     * only when opening, it fixes it quickly by 'itself'").
+     */
+    fun reveal(panel: View, grow: Boolean = true) {
         if (!glass) return
+        panel.animate().cancel()
         panel.alpha = 0f
-        panel.scaleX = 0.96f
-        panel.scaleY = 0.96f
+        panel.scaleX = if (grow) 0.96f else 1f
+        panel.scaleY = if (grow) 0.96f else 1f
         panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(170)
             .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
     }
