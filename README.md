@@ -12,9 +12,11 @@ balance, colour matrix, lens shading).
 - Open gate 4096×3072 (or 2K superpixel) from 14-bit RAW, 24/25/30 fps
 - Apple Log / S-Log3 / LogC3, or the look baked in
 - HEVC 10-bit, HEVC 8-bit, H.264; up to 150 Mbps
-- 4:3, 16:9, 2:1, 2.39:1 and vertical support
+- 4:3, 16:9, 2:1, 2.39:1 and vertical support; the viewfinder shows the frame beside the controls
+  or as large as the screen allows
 - ISP source as an option: the camera's own 10-bit HLG video with your log and look on top, for
-  far less heat (at the cost of the ISP's noise reduction and tone in the picture)
+  far less heat, with the phone's sharpening, noise reduction and colour boost turned down where
+  it allows (its tone stays in the picture)
 - Pause / resume, stills while recording (the recorded frame, with the look)
 
 **Lenses and zoom**
@@ -26,8 +28,9 @@ balance, colour matrix, lens shading).
 
 **Looks**
 - Live 3D LUTs and looks; LUT import; profiles (the look with its adjustments and the video
-  format) sharable as a file with the LUT inside
-- Look editor (tone, colour, toning, mixer) that exports `.cube`
+  format) sharable as a file with the LUT inside; a shelf for the ones you don't use every day
+- Look editor (tone with a custom curve, colour, toning, mixer) on the camera's frame or bundled
+  reference scenes; exports `.cube`
 - Look AI: describe a look in words, or pick a picture whose colours become a look. Runs on the
   phone; the language model (2.8 GB) is downloaded once, when you ask for it
 - eDR (extended dynamic range): customizable highlight and shadow recovery
