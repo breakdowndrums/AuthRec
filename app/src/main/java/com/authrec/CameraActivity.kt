@@ -3526,8 +3526,12 @@ class CameraActivity : Activity() {
         }, REQ_PICK_LUT)
     }
 
-    internal fun openRecordings() {
-        startActivity(Intent(this, RecordingsActivity::class.java))
+    /** The gallery ([RecordingsActivity]) on Videos, or on [pictures]: the way up this screen is, turning with the phone where this one does. */
+    internal fun openGallery(pictures: Boolean = false) {
+        startActivity(Intent(this, RecordingsActivity::class.java)
+            .putExtra(RecordingsActivity.EXTRA_TAB, if (pictures) RecordingsActivity.TAB_PICTURES else null)
+            .putExtra(LookEditorActivity.EXTRA_ORIENTATION, requestedOrientation)
+            .putExtra(LookEditorActivity.EXTRA_FOLLOW_POSE, ui.rotatesWithScreen && !debugPose))
     }
 
     /** Grabs the live log frame and opens the editor on the current look. */
@@ -4136,7 +4140,13 @@ class CameraActivity : Activity() {
         extras.getString("presetimport")?.let { importFile(Uri.parse(it)) }
         extras.getString("presetdelete")?.let { name -> profiles.firstOrNull { it.name.equals(name, ignoreCase = true) }?.let { deleteProfile(it) } }
         extras.getString("open")?.let { name ->
-            info.postDelayed({ if (name == "recordings") openRecordings() else ui.openForTest(name) }, 1200)
+            info.postDelayed({
+                when (name) {
+                    "recordings", "gallery" -> openGallery()
+                    "pictures" -> openGallery(pictures = true)
+                    else -> ui.openForTest(name)
+                }
+            }, 1200)
         }
         when (extras.getString("cmd")) {
             // Give the camera a moment to start when launched and told to record in one go.

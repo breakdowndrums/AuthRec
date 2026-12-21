@@ -46,6 +46,21 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
     private fun evoText() = if (!a.evoOn) "EVO: off" else a.evoShift()?.let { "EVO: %+.1f".format(it) } ?: "EVO: ${a.evoStrengthLabel()}"
     /** The flash unit as a steady light (back lenses that have one). */
     private val torchButton = kit.button("") { a.setTorch(!a.capture.torch) }
+    /** The clips and photos, with the newest one's thumbnail; opens on its tab. */
+    private val galleryThumb = GalleryThumb(0f, 3f, corner = 12f).apply { setBounds(0, 0, 60, 60) }
+    private var galleryPictures = false
+    private val galleryWatcher = com.authrec.GalleryMedia.Watcher(a, 96) { latest, thumb ->
+        galleryPictures = latest?.video == false
+        galleryThumb.set(thumb, animate = true)
+    }
+    private val galleryButton = kit.button("Gallery") { a.openGallery(pictures = galleryPictures) }.apply {
+        setCompoundDrawables(galleryThumb, null, null, null)
+        compoundDrawablePadding = 16
+        addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) = galleryWatcher.start()
+            override fun onViewDetachedFromWindow(v: View) = galleryWatcher.stop()
+        })
+    }
     /** A still from the recording, under Pause while a clip records. */
     private val snapButton = kit.button("◉ Snap") { a.takeSnap() }
     private val adjustButton = kit.button("Adjust") {
@@ -109,7 +124,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
         aspectButton, sourceButton)
     private val videoOnly = listOf(codecButton, bitrateButton, audioButton, bakeButton, cleanButton, nrButton, fpsButton, sourceButton)
     private val lockedWhileRecording = listOf(profileButton, fpsButton, codecButton, bitrateButton, resButton, sourceButton, audioButton, bakeButton,
-        importButton, modeSwitch, lensButton, settingsButton, aspectButton, mirrorButton)
+        importButton, modeSwitch, lensButton, settingsButton, aspectButton, mirrorButton, galleryButton)
 
     override val lensAnchor: View get() = lensButton
 
@@ -143,6 +158,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
             addView(lensButton)
             addView(mirrorButton)
             addView(modeSwitch)
+            addView(galleryButton)
             addView(settingsButton)
         }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
             setMargins(0, 24, 130, 0) // clear of the system's camera-in-use indicator
@@ -343,7 +359,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
     private fun showSettingsMenu() {
         val menu = android.widget.PopupMenu(a, settingsButton)
         menu.menu.add(0, 0, 0, "Switch to the Glass layout")
-        menu.menu.add(0, 4, 1, "Recordings…")
+        menu.menu.add(0, 4, 1, "Gallery…")
         menu.menu.add(0, 5, 5, "About & licences")
         if (!a.scanning) menu.menu.add(0, 1, 1, "Rescan lenses")
         menu.menu.add(0, 2, 2, "Send diagnostics…")
@@ -358,7 +374,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
                 1 -> a.rescanLenses()
                 2 -> a.sendDiagnostics()
                 3 -> a.openBench()
-                4 -> a.openRecordings()
+                4 -> a.openGallery()
                 5 -> com.authrec.About.show(a, a.kit)
                 6 -> a.recheckRecording()
                 7 -> a.setHaptics(!a.haptics)

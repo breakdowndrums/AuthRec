@@ -3,24 +3,40 @@ package com.authrec
 import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.ImageDecoder
+import android.graphics.Outline
+import android.graphics.RenderEffect
+import android.graphics.Shader
+import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import android.os.Bundle
-import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.util.Log
+import android.util.LruCache
 import android.util.Size
 import android.view.Gravity
+import android.view.OrientationEventListener
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.ViewOutlineProvider
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
-import android.widget.Button
+import android.widget.BaseAdapter
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -28,23 +44,38 @@ import android.widget.ScrollView
 import android.widget.TextView
 import com.authrec.record.SoftwareTranscoder
 import com.authrec.record.Transcoder
+import com.authrec.ui.Glass
 import com.authrec.ui.GlassDialog
+import com.authrec.ui.GlassDrawable
+import com.authrec.ui.PhotoGrid
+import com.authrec.ui.PhotoView
 import com.authrec.ui.UiKit
 import com.authrec.ui.dp
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import kotlin.math.abs
 
 /**
- * The recordings in Movies/AuthRec, newest first: play (the phone's own player), share, compress
- * and delete. Compress re-encodes a smaller copy on the CPU ([SoftwareTranscoder]: HEVC, H.264 or
- * AV1); the original stays. Opened from Settings in either layout; the camera is closed meanwhile.
+ * The gallery: the clips in Movies/AuthRec (Videos, the first tab) and the photos in
+ * Pictures/AuthRec (Pictures), newest first ([GalleryMedia]). Opened from the camera's gallery
+ * button (on the tab of the newest item) and from Settings → App → Gallery in either layout; the
+ * camera is closed meanwhile.
+ *
+ * Videos: play (the phone's own player), share, compress and delete. Compress re-encodes a
+ * smaller copy on the CPU ([SoftwareTranscoder]: HEVC, H.264 or AV1); the original stays.
+ * Pictures: a grid, pinched to see many small ones or a few large ([PhotoGrid]); a tap opens the
+ * photo full screen (pinch or double-tap to zoom, swipe for the next, pinched small: back) with share, delete and "Open with…" (the phone's own viewer or editor). A DNG beside a
+ * JPEG is one photo marked RAW: delete removes both, share asks which.
  *
  * Lists the clips this install made; with READ_MEDIA_VIDEO (asked once) also older ones, e.g.
- * from before a debug ⇄ release reinstall.
+ * from before a debug ⇄ release reinstall. Photos: this install's only (no permission is asked).
+ * The screen starts the way up the camera's is and, where that one turns with the phone (Glass),
+ * turns too.
  *
- * adb (testing): `--es compress <file name> --es preset high|medium|small [--es codec av1]`
+ * adb (testing): `--es tab pictures` opens on Pictures, `--ei view N` then shows the Nth photo.
+ * `--es compress <file name> --es preset high|medium|small [--es codec av1]`
  * compresses that clip as soon as the list is loaded; to compare encoder settings also
  * `--ei mbps N --es rc cq|vbr|cbr --ei bframes N --ef gop S --ei priority 0|1|-1 --ei complexity N
  * --ei quality N --ei qpmin N --ei qpmax N --es tag name`. Software encoders instead: `--es codec
@@ -77,48 +108,82 @@ class RecordingsActivity : Activity() {
     }
     private val rowUpdaters = mutableMapOf<Uri, () -> Unit>()
 
+    // ---- The screen ----
+    private lateinit var ambient: ImageView
+    private lateinit var content: LinearLayout
+    private lateinit var headerRow: LinearLayout
+    private lateinit var tabsView: View
+    private lateinit var markTab: (Int) -> Unit
+    private lateinit var videoPage: ScrollView
+    private lateinit var photoPage: FrameLayout
+    private lateinit var photoGrid: PhotoGrid
+    private lateinit var noPhotos: TextView
+    /** 0 Videos, 1 Pictures. */
+    private var tab = 0
+    private var videoSummary = ""
+    private var photoSummary = ""
+    private var photos = emptyList<GalleryMedia.Photo>()
+    /** The grid's thumbnails (and the viewer's first picture). */
+    private val photoThumbs = object : LruCache<Thumb, Bitmap>((Runtime.getRuntime().maxMemory() / 5).coerceAtMost(64L shl 20).toInt()) {
+        override fun sizeOf(key: Thumb, value: Bitmap) = value.allocationByteCount
+    }
+    private val photoLoader = Executors.newFixedThreadPool(3)
+    private val upright get() = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+
+    // ---- The photo viewer (over the grid) ----
+    private lateinit var viewer: FrameLayout
+    private lateinit var photoView: PhotoView
+    private lateinit var viewerTop: LinearLayout
+    private lateinit var viewerActions: LinearLayout
+    private lateinit var viewerName: TextView
+    private lateinit var viewerDetails: TextView
+    private lateinit var viewerRaw: TextView
+    private lateinit var viewerNote: TextView
+    /** The photo shown (index into [photos]), -1 = the viewer is closed. */
+    private var viewing = -1
+    private var barsShown = true
+    private val decoder = Executors.newSingleThreadExecutor()
+    /** Counts photos shown, so a full-size decode that finishes late is dropped. */
+    private var decodeGen = 0
+    /** The shown photo at full size, once decoded (released when another is shown). */
+    private var full: Bitmap? = null
+    /** A photo whose delete waits for Android's confirmation (not this install's files). */
+    private var deleting: GalleryMedia.Photo? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         EventLog.init(this) // this screen can be the first one a process starts (adb, or after a crash)
+        requestedOrientation = intent.getIntExtra(LookEditorActivity.EXTRA_ORIENTATION, ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
+            .takeIf { it != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED } ?: ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         kit = UiKit(this, glass = true)
-        summary = kit.label("", 12f, dim = true)
-        list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(kit.button("‹ Camera") { finish() })
-            addView(LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(16), 0, 0, 0)
-                addView(kit.label("Recordings", 18f))
-                addView(summary)
-            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        window.apply {
+            setDecorFitsSystemWindows(false)
+            attributes = attributes.apply { layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS }
         }
-        setContentView(FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
-            addView(LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(28), dp(16), dp(28), 0)
-                addView(header)
-                addView(ScrollView(context).apply {
-                    isVerticalFadingEdgeEnabled = true
-                    setFadingEdgeLength(dp(24))
-                    addView(list)
-                }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = dp(10) })
-            })
-        })
+        buildUi()
         // Full screen like the camera (the status bar sat on the header); after setContentView,
         // which creates the window's decor (before it, this threw).
         window.insetsController?.apply {
-            hide(android.view.WindowInsets.Type.systemBars())
-            systemBarsBehavior = android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsets.Type.systemBars())
+            systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) { back() }
+        }
+        showTab(if (intent.getStringExtra(EXTRA_TAB) == TAB_PICTURES) 1 else 0, animate = false)
+        loadAmbient()
         if (checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED ||
             getSharedPreferences("authrec", MODE_PRIVATE).getBoolean("askedVideoAccess", false)) {
             load()
         } else {
             getSharedPreferences("authrec", MODE_PRIVATE).edit().putBoolean("askedVideoAccess", true).apply()
+            loadPhotos()
             requestPermissions(arrayOf(Manifest.permission.READ_MEDIA_VIDEO), REQ_READ)
+        }
+        intent.getIntExtra("view", -1).takeIf { it >= 0 && it < photos.size }?.let { i ->
+            intent.removeExtra("view")
+            showTab(1, animate = false)
+            openPhoto(i)
         }
     }
 
@@ -126,22 +191,269 @@ class RecordingsActivity : Activity() {
         if (requestCode == REQ_READ) load()
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (intent.getBooleanExtra(LookEditorActivity.EXTRA_FOLLOW_POSE, false) && poseListener.canDetectOrientation()) poseListener.enable()
+    }
+
+    override fun onPause() {
+        poseListener.disable()
+        super.onPause()
+    }
+
     override fun onDestroy() {
         cancelJob()
         thumbnails.shutdownNow()
+        photoLoader.shutdownNow()
+        decoder.shutdownNow()
         super.onDestroy()
     }
 
-    // ---- The list ----
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() = back()
+
+    /** The viewer closes first, then the gallery. */
+    private fun back() {
+        if (viewing >= 0) closePhoto() else finish()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        arrange()
+        showVideos()
+        photoAdapter.notifyDataSetChanged()
+        if (viewing >= 0) arrangeViewer()
+    }
+
+    // ---- Pose: the screen turns with the phone, as the camera's does (Glass) ----
+
+    private var heldDegrees = -1
+    private val applyPose = Runnable {
+        val want = when (heldDegrees) {
+            0 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            90 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+            180 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
+            270 -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            else -> return@Runnable
+        }
+        if (requestedOrientation != want) requestedOrientation = want
+    }
+    private val poseListener by lazy {
+        object : OrientationEventListener(this) {
+            override fun onOrientationChanged(degrees: Int) {
+                if (degrees == ORIENTATION_UNKNOWN) return
+                val snapped = ((degrees + 45) / 90 % 4) * 90
+                val off = abs(((degrees - heldDegrees + 540) % 360) - 180)
+                if ((heldDegrees < 0 || off > 60) && snapped != heldDegrees) {
+                    heldDegrees = snapped
+                    main.removeCallbacks(applyPose)
+                    main.postDelayed(applyPose, 250)
+                }
+            }
+        }
+    }
+
+    // ---- Building the screen ----
+
+    private fun buildUi() {
+        // Behind everything the newest picture, blurred far and dark (as in Make a look): something
+        // for the glass to sit on.
+        ambient = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setRenderEffect(RenderEffect.createBlurEffect(dp(60).toFloat(), dp(60).toFloat(), Shader.TileMode.MIRROR))
+            alpha = 0.45f
+        }
+        summary = kit.label("", 12f, dim = true).apply { maxLines = 3 }
+        val (tabs, mark) = kit.track(listOf("Videos", "Pictures"), tabs = true) { showTab(it, animate = true) }
+        tabsView = tabs
+        markTab = mark
+        headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(kit.button("✕") { finish() }.apply {
+                setPadding(dp(13), dp(8), dp(13), dp(8))
+                contentDescription = "Back to the camera"
+            })
+            addView(tabs, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(12) })
+        }
+
+        list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        // Both lists fade out under the header and run off the screen's foot.
+        videoPage = object : ScrollView(this) {
+            override fun getBottomFadingEdgeStrength() = 0f
+        }.apply {
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(24))
+            isVerticalScrollBarEnabled = false
+            addView(list)
+        }
+        photoGrid = PhotoGrid(this).apply {
+            zoom = getSharedPreferences("authrec", MODE_PRIVATE).getInt(PREF_GRID, PhotoGrid.DEFAULT_ZOOM)
+            onZoom = { getSharedPreferences("authrec", MODE_PRIVATE).edit().putInt(PREF_GRID, it).apply() }
+            grid.adapter = photoAdapter
+            grid.setOnItemClickListener { _, _, position, _ -> openPhoto(position) }
+        }
+        noPhotos = kit.label("No photos yet. Photo mode saves them here (Pictures/AuthRec).", 14f, dim = true).apply {
+            setPadding(0, dp(24), 0, 0)
+            visibility = View.GONE
+        }
+        photoPage = FrameLayout(this).apply {
+            addView(photoGrid, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(noPhotos, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START))
+        }
+        val pages = FrameLayout(this).apply {
+            addView(videoPage, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(photoPage, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        }
+        content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(headerRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(pages, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = dp(10) })
+        }
+        buildViewer()
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(ambient, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(View(this@RecordingsActivity).apply { setBackgroundColor(0x66000000) }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(content, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(viewer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            // Clear of the camera cut-out (the picture behind fills the whole screen).
+            setOnApplyWindowInsetsListener { _, insets ->
+                cutout = insets.getInsets(WindowInsets.Type.displayCutout())
+                arrange()
+                if (viewing >= 0) arrangeViewer()
+                insets
+            }
+        }
+        setContentView(root)
+        arrange()
+    }
+
+    private var cutout = android.graphics.Insets.NONE
+    /** The shape [arrange] last put the summary in place for. */
+    private var arrangedUpright: Boolean? = null
+
+    /**
+     * Landscape: the summary beside the tabs on the right; upright (narrower) under them.
+     * ([PhotoGrid] sets its columns by its own width.)
+     */
+    private fun arrange() {
+        val side = dp(if (upright) 14 else 24)
+        content.setPadding(side + cutout.left, dp(14) + cutout.top, side + cutout.right, cutout.bottom)
+        if (arrangedUpright != upright) {
+            arrangedUpright = upright
+            (summary.parent as? ViewGroup)?.removeView(summary)
+            if (upright) {
+                summary.gravity = Gravity.START
+                content.addView(summary, 1, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+            } else {
+                summary.gravity = Gravity.END
+                headerRow.addView(summary, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(16) })
+            }
+        }
+    }
+
+    private fun showTab(i: Int, animate: Boolean) {
+        tab = i
+        markTab(i)
+        listOf(videoPage, photoPage).forEachIndexed { k, p ->
+            p.animate().cancel()
+            if (k == i) {
+                p.visibility = View.VISIBLE
+                if (animate) {
+                    p.alpha = 0f
+                    p.animate().alpha(1f).setDuration(180).start()
+                } else p.alpha = 1f
+            } else p.visibility = View.INVISIBLE
+        }
+        summary.text = if (i == 0) videoSummary else photoSummary
+    }
+
+    /** A message in the summary's place (it goes when the tab changes). */
+    private fun say(text: String) {
+        summary.text = text
+    }
+
+    /** The newest clip or photo behind everything, blurred (nothing: black). */
+    private fun loadAmbient() {
+        photoLoader.execute {
+            val latest = GalleryMedia.latest(this) ?: return@execute
+            val bmp = GalleryMedia.thumbnail(this, latest.uri, 256) ?: return@execute
+            main.post { if (!isDestroyed) ambient.setImageBitmap(bmp) }
+        }
+    }
+
+    /** Rounded corners for a thumbnail. */
+    private fun View.rounded(radiusDp: Int) {
+        outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) = outline.setRoundRect(0, 0, view.width, view.height, dp(radiusDp).toFloat())
+        }
+        clipToOutline = true
+    }
+
+    /**
+     * An action as coloured text with a highlight while pressed (not a capsule each: four rimmed
+     * capsules a row made a cluttered list, as forty did in the settings sheet).
+     */
+    private fun textAction(text: String, color: Int = Glass.ACCENT, onClick: () -> Unit) = TextView(this).apply {
+        this.text = text
+        textSize = 13f
+        setTextColor(color)
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        gravity = Gravity.CENTER
+        maxLines = 1
+        setPadding(dp(11), dp(8), dp(11), dp(8))
+        background = StateListDrawable().apply {
+            setEnterFadeDuration(70)
+            setExitFadeDuration(140)
+            addState(intArrayOf(android.R.attr.state_pressed), GradientDrawable().apply {
+                setColor(Glass.PRESSED)
+                cornerRadius = dp(12).toFloat()
+            })
+            addState(intArrayOf(), ColorDrawable(Color.TRANSPARENT))
+        }
+        setOnClickListener { onClick() }
+        UiKit.pressAnimation(this)
+    }
+
+    /** A row of [textAction]s. */
+    private fun actionRow(vararg actions: View) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL or Gravity.END
+        actions.forEach { addView(it, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)) }
+    }
+
+    /** The RAW mark on a photo: small capitals on a dark pill. */
+    private fun rawMark(size: Float = 9.5f) = TextView(this).apply {
+        text = "RAW"
+        textSize = size
+        setTextColor(Glass.TEXT)
+        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        letterSpacing = 0.08f
+        setPadding(dp(5), dp(1), dp(5), dp(1))
+        background = GradientDrawable().apply {
+            setColor(0x99000000.toInt())
+            setStroke(dp(1), 0x59FFFFFF)
+            cornerRadius = dp(5).toFloat()
+        }
+    }
+
+    // ---- Loading ----
 
     private fun load() {
+        loadVideos()
+        loadPhotos()
+    }
+
+    private fun loadVideos() {
         clips = query()
         val total = clips.sumOf { it.bytes }
-        summary.text = "${clips.size} clips · ${mb(total)}"
-        list.removeAllViews()
-        rowUpdaters.clear()
-        if (clips.isEmpty()) list.addView(kit.label("No recordings yet.", 14f, dim = true).apply { setPadding(0, dp(24), 0, 0) })
-        clips.forEach { list.addView(row(it)) }
+        videoSummary = "${clips.size} ${if (clips.size == 1) "clip" else "clips"} · ${mb(total)}"
+        if (tab == 0) summary.text = videoSummary
+        showVideos()
         intent.getStringExtra("compress")?.let { name ->
             intent.removeExtra("compress")
             clips.firstOrNull { it.name == name }?.let { clip ->
@@ -175,6 +487,16 @@ class RecordingsActivity : Activity() {
         }
     }
 
+    /** The clips as rows (again after a turn: the rows are laid out for the screen's shape). */
+    private fun showVideos() {
+        list.removeAllViews()
+        rowUpdaters.clear()
+        if (clips.isEmpty()) list.addView(kit.label("No recordings yet.", 14f, dim = true).apply { setPadding(0, dp(24), 0, 0) })
+        clips.forEach {
+            list.addView(row(it), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
+        }
+    }
+
     private fun query(): List<Clip> = runCatching {
         val projection = arrayOf(
             MediaStore.Video.Media._ID, MediaStore.Video.Media.DISPLAY_NAME, MediaStore.Video.Media.DURATION,
@@ -184,7 +506,7 @@ class RecordingsActivity : Activity() {
         contentResolver.query(
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI, projection,
             "${MediaStore.Video.Media.RELATIVE_PATH} LIKE ? AND ${MediaStore.Video.Media.IS_PENDING} = 0",
-            arrayOf("${Environment.DIRECTORY_MOVIES}/AuthRec%"), "${MediaStore.Video.Media.DATE_ADDED} DESC",
+            arrayOf("${GalleryMedia.VIDEO_FOLDER}%"), "${MediaStore.Video.Media.DATE_ADDED} DESC",
         )?.use { c ->
             buildList {
                 while (c.moveToNext()) {
@@ -199,23 +521,44 @@ class RecordingsActivity : Activity() {
         emptyList()
     }
 
+    // ---- Videos ----
+
+    /**
+     * A clip on a pane of glass: its thumbnail (tap: play), name and details, and the actions as
+     * coloured words. Upright the actions go under the rest.
+     */
     private fun row(clip: Clip): View {
         val thumb = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             setBackgroundColor(0xFF1A1D22.toInt())
+            rounded(10)
         }
         thumbnails.execute {
             runCatching { contentResolver.loadThumbnail(clip.uri, Size(320, 180), null) }
                 .onSuccess { bmp -> main.post { thumb.setImageBitmap(bmp) } }
         }
+        val thumbBox = FrameLayout(this).apply {
+            addView(thumb, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(View(this@RecordingsActivity).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(0x73000000)
+                    setStroke(dp(1), 0x66FFFFFF)
+                }
+                foreground = PlayGlyph(dp(10).toFloat())
+            }, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER))
+            setOnClickListener { play(clip) }
+            UiKit.pressAnimation(this)
+            contentDescription = "Play ${clip.name}"
+        }
         val details = kit.label(detailsOf(clip), 12f, dim = true)
-        val compress = kit.button("Compress…") { if (busy && jobClip == clip.uri) cancelJob() else askCompress(clip) }
-        val buttons = listOfNotNull(
-            kit.button("Play") { play(clip) },
-            kit.button("Share") { share(clip) },
+        val compress = textAction("Compress…") { if (busy && jobClip == clip.uri) cancelJob() else askCompress(clip) }
+        val actions = actionRow(*listOfNotNull(
+            textAction("Play") { play(clip) },
+            textAction("Share") { share(clip) },
             compress.takeIf { COMPRESS_IN_LIST },
-            kit.button("Delete") { askDelete(clip) }.apply { setTextColor(com.authrec.ui.Glass.DANGER) },
-        )
+            textAction("Delete", Glass.DANGER) { askDelete(clip) },
+        ).toTypedArray())
         rowUpdaters[clip.uri] = {
             val mine = jobClip == clip.uri && busy
             details.text = when {
@@ -225,20 +568,28 @@ class RecordingsActivity : Activity() {
             }
             compress.text = if (mine) "Cancel" else "Compress…"
             compress.isEnabled = !busy || mine
+            compress.alpha = if (compress.isEnabled) 1f else 0.4f
         }
         rowUpdaters[clip.uri]!!()
-        return LinearLayout(this).apply {
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), 0, dp(6), 0)
+            addView(kit.label(clip.name, 14f).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.MIDDLE })
+            addView(details, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(2) })
+        }
+        val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8), 0, dp(8))
-            addView(thumb, LinearLayout.LayoutParams(dp(128), dp(72)))
-            addView(LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(14), 0, dp(10), 0)
-                addView(kit.label(clip.name, 14f))
-                addView(details)
-            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            buttons.forEach { addView(it, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(6) }) }
+            addView(thumbBox, LinearLayout.LayoutParams(dp(128), dp(72)))
+            addView(texts, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            if (!upright) addView(actions)
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GlassDrawable(dp(18).toFloat(), solid = true).apply { baseColor = PANE }
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            addView(top)
+            if (upright) addView(actions, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
         }
     }
 
@@ -263,11 +614,9 @@ class RecordingsActivity : Activity() {
         }
     }.getOrDefault(30)
 
-    // ---- Actions ----
-
     private fun play(c: Clip) = runCatching {
         startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(c.uri, "video/mp4").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-    }.onFailure { summary.text = "No app to play videos: ${it.message}" }
+    }.onFailure { say("No app to play videos: ${it.message}") }
 
     private fun share(c: Clip) {
         startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("video/mp4")
@@ -287,13 +636,358 @@ class RecordingsActivity : Activity() {
             // Not ours (an earlier install's): Android asks the user itself.
             runCatching {
                 startIntentSenderForResult(MediaStore.createDeleteRequest(contentResolver, listOf(c.uri)).intentSender, REQ_DELETE, null, 0, 0, 0)
-            }.onFailure { summary.text = "Can't delete ${c.name}: ${it.message}" }
+            }.onFailure { say("Can't delete ${c.name}: ${it.message}") }
         }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_DELETE) load()
+        if (requestCode == REQ_DELETE_PHOTO) {
+            val p = deleting
+            deleting = null
+            if (resultCode == RESULT_OK && p != null) photoDeleted(p) else loadPhotos()
+        }
+    }
+
+    // ---- Pictures ----
+
+    private fun loadPhotos() {
+        photos = GalleryMedia.photos(this)
+        val raws = photos.count { it.dng != null }
+        photoSummary = "${photos.size} ${if (photos.size == 1) "photo" else "photos"}" +
+            (if (raws > 0) " · $raws with RAW" else "") + " · ${mb(photos.sumOf { it.bytes })}"
+        if (tab == 1) summary.text = photoSummary
+        noPhotos.visibility = if (photos.isEmpty()) View.VISIBLE else View.GONE
+        photoAdapter.notifyDataSetChanged()
+    }
+
+    /** What a grid cell holds (its view's tag). */
+    private class Cell(val image: ImageView, val raw: View)
+
+    private val photoAdapter = object : BaseAdapter() {
+        override fun getCount() = photos.size
+        override fun getItem(position: Int) = photos[position]
+        override fun getItemId(position: Int) = position.toLong()
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val view = convertView ?: newCell()
+            PhotoGrid.still(view)
+            val cell = view.tag as Cell
+            val p = photos[position]
+            val px = photoGrid.cellPx
+            // Zoomed far out the mark would cover the picture.
+            cell.raw.visibility = if (p.dng != null && px >= dp(64)) View.VISIBLE else View.GONE
+            cell.image.invalidateOutline() // the corners go with the cells' size
+            view.contentDescription = p.name + if (p.dng != null) ", with RAW" else ""
+            bindThumb(cell.image, p.uri, thumbPx(px))
+            return view
+        }
+    }
+
+    private fun newCell(): View = PhotoGrid.Companion.Cell(this).apply {
+        val image = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setBackgroundColor(0xFF1A1D22.toInt())
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) = outline.setRoundRect(0, 0, view.width, view.height, photoGrid.cornerPx)
+            }
+            clipToOutline = true
+        }
+        val raw = rawMark()
+        // Gives a little when pressed. The grid presses its cells (they aren't clickable, so a touch
+        // listener would see the finger go down and never up); one layer in, as the cell itself is
+        // moved about by the grid's zoom.
+        addView(FrameLayout(context).apply {
+            isDuplicateParentStateEnabled = true
+            stateListAnimator = android.animation.StateListAnimator().apply {
+                fun scale(to: Float, ms: Long) = android.animation.ObjectAnimator.ofPropertyValuesHolder(null as View?,
+                    android.animation.PropertyValuesHolder.ofFloat(View.SCALE_X, to),
+                    android.animation.PropertyValuesHolder.ofFloat(View.SCALE_Y, to)).setDuration(ms)
+                addState(intArrayOf(android.R.attr.state_pressed), scale(0.94f, 70))
+                addState(intArrayOf(), scale(1f, 140))
+            }
+            addView(image, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(raw, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START).apply {
+                setMargins(dp(6), 0, 0, dp(6))
+            })
+        }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        tag = Cell(image, raw)
+    }
+
+    /** A thumbnail in the cache: zoomed out, hundreds of small ones show at once, so there are sizes. */
+    private data class Thumb(val uri: Uri, val px: Int)
+
+    /** The thumbnail size for cells [cell] px wide (a square cut from a 4:3 picture is 3/4 of it). */
+    private fun thumbPx(cell: Int) = THUMB_SIZES.firstOrNull { it * 3 / 4 >= cell } ?: THUMB_SIZES.last()
+
+    /** The largest thumbnail of [uri] at hand. */
+    private fun cachedThumb(uri: Uri): Bitmap? = THUMB_SIZES.reversed().firstNotNullOfOrNull { photoThumbs.get(Thumb(uri, it)) }
+
+    /** [uri]'s thumbnail into [image], from the cache or loaded behind (dropped if the cell has moved on meanwhile). */
+    private fun bindThumb(image: ImageView, uri: Uri, px: Int) {
+        val key = Thumb(uri, px)
+        val same = (image.tag as? Thumb)?.uri == uri && image.drawable != null
+        image.tag = key
+        image.animate().cancel()
+        image.alpha = 1f
+        photoThumbs.get(key)?.let { return image.setImageBitmap(it) }
+        // Another size of it serves until this one is in (or for good, where it's larger).
+        val other = cachedThumb(uri)
+        if (other != null) image.setImageBitmap(other) else if (!same) image.setImageDrawable(null)
+        if (other != null && maxOf(other.width, other.height) >= px) return
+        photoLoader.execute {
+            if (image.tag != key) return@execute // scrolled past before its turn
+            val bmp = photoThumbs.get(key) ?: GalleryMedia.thumbnail(this, uri, px)?.also { photoThumbs.put(key, it) } ?: return@execute
+            main.post {
+                if (image.tag != key) return@post
+                val empty = image.drawable == null
+                image.setImageBitmap(bmp)
+                if (empty) {
+                    image.alpha = 0f
+                    image.animate().alpha(1f).setDuration(120).start()
+                }
+            }
+        }
+    }
+
+    // ---- The photo viewer ----
+
+    private fun buildViewer() {
+        photoView = PhotoView(this).apply {
+            onTap = { showBars(!barsShown) }
+            onShrink = { closePhoto() }
+            canPage = { dir -> viewing + dir in photos.indices }
+            onPage = { dir -> showPhoto(viewing + dir, enterFrom = dir) }
+        }
+        viewerName = kit.label("", 14f).apply {
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+        }
+        viewerDetails = kit.label("", 12f, dim = true).apply { maxLines = 2 }
+        viewerRaw = rawMark(10f)
+        viewerNote = kit.label("", 13f, dim = true).apply { visibility = View.GONE }
+        viewerTop = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(kit.button("✕") { closePhoto() }.apply {
+                setPadding(dp(13), dp(8), dp(13), dp(8))
+                contentDescription = "Back to the pictures"
+            })
+            addView(LinearLayout(this@RecordingsActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = GlassDrawable(dp(18).toFloat(), solid = true).apply { baseColor = BAR }
+                setPadding(dp(14), dp(6), dp(12), dp(7))
+                addView(LinearLayout(this@RecordingsActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(viewerName)
+                    addView(viewerDetails)
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(viewerRaw, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(10) })
+            }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) })
+        }
+        viewerActions = actionRow(
+            textAction("Open with…") { openWith() },
+            textAction("Share") { sharePhoto() },
+            textAction("Delete", Glass.DANGER) { askDeletePhoto() },
+        ).apply {
+            background = GlassDrawable(dp(20).toFloat(), solid = true).apply { baseColor = BAR }
+            setPadding(dp(4), dp(1), dp(4), dp(1))
+        }
+        viewer = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+            isClickable = true
+            addView(photoView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(viewerNote, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
+            addView(viewerTop)
+            addView(viewerActions)
+        }
+    }
+
+    /**
+     * Landscape: the name on the left of the top, the actions on its right; upright the actions
+     * along the bottom (a row is too narrow for both).
+     */
+    private fun arrangeViewer() {
+        val m = dp(12)
+        if (upright) {
+            viewerTop.layoutParams = FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP).apply {
+                setMargins(m + cutout.left, m + cutout.top, m + cutout.right, 0)
+            }
+            viewerActions.layoutParams = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+                setMargins(0, 0, 0, dp(20) + cutout.bottom)
+            }
+        } else {
+            val actionsW = viewerActions.apply { measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED) }.measuredWidth
+            viewerTop.layoutParams = FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP).apply {
+                setMargins(m + cutout.left, m + cutout.top, m + cutout.right + actionsW + dp(10), 0)
+            }
+            viewerActions.layoutParams = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
+                setMargins(0, m + cutout.top + dp(2), m + cutout.right, 0)
+            }
+        }
+    }
+
+    private fun openPhoto(i: Int) {
+        if (i !in photos.indices) return
+        arrangeViewer()
+        viewer.visibility = View.VISIBLE
+        viewer.alpha = 0f
+        viewer.animate().alpha(1f).setDuration(160).start()
+        showBars(true)
+        showPhoto(i, enterFrom = 0)
+    }
+
+    private fun closePhoto() {
+        photoGrid.reveal(viewing)
+        viewing = -1
+        decodeGen++
+        viewer.animate().alpha(0f).setDuration(140).withEndAction {
+            viewer.visibility = View.GONE
+            photoView.setBitmap(null)
+            full?.recycle()
+            full = null
+        }.start()
+    }
+
+    private fun showBars(show: Boolean) {
+        barsShown = show
+        listOf(viewerTop, viewerActions).forEach { v ->
+            v.animate().cancel()
+            if (show) v.visibility = View.VISIBLE
+            v.animate().alpha(if (show) 1f else 0f).setDuration(160).withEndAction { if (!barsShown) v.visibility = View.INVISIBLE }.start()
+        }
+    }
+
+    /**
+     * Photo [i]: its thumbnail at once, then the full picture decoded behind (up to 4096 px a side;
+     * a hardware bitmap, so the heap holds none of it). [enterFrom]: it slides in from that side.
+     */
+    private fun showPhoto(i: Int, enterFrom: Int) {
+        val p = photos.getOrNull(i) ?: return closePhoto()
+        viewing = i
+        val gen = ++decodeGen
+        viewerName.text = p.name
+        val mp = p.width.toLong() * p.height / 1_000_000
+        val date = SimpleDateFormat("d MMM HH:mm", Locale.getDefault()).format(Date(p.addedS * 1000))
+        viewerDetails.text = listOfNotNull(
+            if (mp > 0) "$mp MP" else null,
+            if (p.jpeg != null && p.dng != null) "JPEG + DNG" else if (p.jpeg == null) "DNG" else null,
+            photoSize(p), date, "${i + 1} of ${photos.size}",
+        ).joinToString(" · ")
+        viewerRaw.visibility = if (p.dng != null) View.VISIBLE else View.GONE
+        viewerNote.visibility = View.GONE
+        val thumb = cachedThumb(p.uri)
+        if (enterFrom != 0) photoView.enter(thumb, enterFrom) else photoView.setBitmap(thumb)
+        full?.recycle()
+        full = null
+        decoder.execute {
+            if (gen != decodeGen) return@execute
+            val bmp = runCatching {
+                ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, p.uri)) { d, info, _ ->
+                    val longest = maxOf(info.size.width, info.size.height)
+                    if (longest > MAX_SIDE) d.setTargetSampleSize((longest + MAX_SIDE - 1) / MAX_SIDE)
+                    d.allocator = ImageDecoder.ALLOCATOR_HARDWARE
+                }
+            }.onFailure { Log.w(TAG, "decoding ${p.name}", it) }.getOrNull()
+            // No thumbnail either (not cached yet): fetch one, so there's something.
+            val small = if (bmp == null && thumb == null) GalleryMedia.thumbnail(this, p.uri, THUMB_SIZES.last()) else null
+            main.post {
+                if (gen != decodeGen || isDestroyed) {
+                    bmp?.recycle()
+                    return@post
+                }
+                when {
+                    bmp != null -> {
+                        photoView.setBitmap(bmp, same = thumb != null)
+                        full = bmp
+                    }
+                    small != null -> photoView.setBitmap(small)
+                    thumb == null -> {
+                        viewerNote.text = "Can't show this picture here. Open with… might."
+                        viewerNote.visibility = View.VISIBLE
+                    }
+                }
+            }
+        }
+    }
+
+    /** Photos are small enough for a decimal to matter. */
+    private fun photoSize(p: GalleryMedia.Photo) = if (p.bytes < 10_000_000) "%.1f MB".format(p.bytes / 1e6) else mb(p.bytes)
+
+    private fun shownPhoto() = photos.getOrNull(viewing)
+
+    private fun openWith() {
+        val p = shownPhoto() ?: return
+        runCatching {
+            startActivity(Intent.createChooser(Intent(Intent.ACTION_VIEW)
+                .setDataAndType(p.uri, if (p.jpeg != null) "image/jpeg" else "image/x-adobe-dng")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), p.name))
+        }.onFailure { say("No app to open it: ${it.message}") }
+    }
+
+    /** The JPEG; where there's a DNG too, which of them (or both) is asked. */
+    private fun sharePhoto() {
+        val p = shownPhoto() ?: return
+        fun send(uris: List<Uri>, mime: String) {
+            val intent = if (uris.size == 1) Intent(Intent.ACTION_SEND).setType(mime).putExtra(Intent.EXTRA_STREAM, uris[0])
+            else Intent(Intent.ACTION_SEND_MULTIPLE).setType("image/*").putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+            runCatching { startActivity(Intent.createChooser(intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), p.name)) }
+                .onFailure { say("Can't share: ${it.message}") }
+        }
+        val jpeg = p.jpeg
+        val dng = p.dng
+        if (jpeg == null || dng == null) return send(p.uris, if (jpeg != null) "image/jpeg" else "image/x-adobe-dng")
+        GlassDialog.message(this, kit, "Share ${p.name}",
+            "The JPEG is the photo as the camera showed it, look and all. The DNG is the sensor's RAW, to develop in an editor.",
+            listOf(GlassDialog.Action("Both") { send(listOf(jpeg, dng), "image/*") },
+                GlassDialog.Action("DNG") { send(listOf(dng), "image/x-adobe-dng") },
+                GlassDialog.Action("JPEG", main = true) { send(listOf(jpeg), "image/jpeg") }))
+    }
+
+    private fun askDeletePhoto() {
+        val p = shownPhoto() ?: return
+        val what = if (p.jpeg != null && p.dng != null) "The JPEG and its RAW (DNG), ${photoSize(p)}" else photoSize(p)
+        GlassDialog.message(this, kit, "Delete ${p.name}?", "$what. This can't be undone from here.",
+            listOf(GlassDialog.Action("Keep"), GlassDialog.Action("Delete", main = true, danger = true) { deletePhoto(p) }))
+    }
+
+    /** Both files of [p]; Android asks the user itself for files an earlier install made. */
+    private fun deletePhoto(p: GalleryMedia.Photo) {
+        val left = p.uris.toMutableList()
+        try {
+            while (left.isNotEmpty()) {
+                contentResolver.delete(left.first(), null, null)
+                left.removeAt(0)
+            }
+            photoDeleted(p)
+        } catch (e: SecurityException) {
+            runCatching {
+                deleting = p
+                startIntentSenderForResult(MediaStore.createDeleteRequest(contentResolver, left).intentSender, REQ_DELETE_PHOTO, null, 0, 0, 0)
+            }.onFailure {
+                deleting = null
+                say("Can't delete ${p.name}: ${it.message}")
+                loadPhotos()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "deleting ${p.name}", e)
+            say("Can't delete ${p.name}: ${e.message}")
+            loadPhotos()
+        }
+    }
+
+    /** The list without [p]; the viewer moves on to the next photo (or the one before, or closes). */
+    private fun photoDeleted(p: GalleryMedia.Photo) {
+        val at = viewing
+        loadPhotos()
+        say("Deleted ${p.name}")
+        if (at < 0) return
+        if (photos.isEmpty()) return closePhoto()
+        showPhoto(at.coerceAtMost(photos.size - 1), enterFrom = 1)
     }
 
     /**
@@ -420,7 +1114,11 @@ class RecordingsActivity : Activity() {
                 })
                 // Quality and Effort side by side: in landscape three rows under each other pushed the
                 // estimate below the dialog's fold.
-                addView(LinearLayout(context).apply {
+                if (upright) {
+                    // (Held upright, the panel is too narrow for them side by side.)
+                    addView(section("Quality", qualityRow, qualityNote))
+                    addView(section("Effort", effortRow, effortNote))
+                } else addView(LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     addView(section("Quality", qualityRow, qualityNote), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                     addView(section("Effort", effortRow, effortNote), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(16) })
@@ -538,10 +1236,49 @@ class RecordingsActivity : Activity() {
         }, "compress").start()
     }
 
+    /** A play triangle, drawn (the ▶ character comes out as a colour emoji on some phones). */
+    private class PlayGlyph(private val size: Float) : android.graphics.drawable.Drawable() {
+        private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            strokeJoin = android.graphics.Paint.Join.ROUND
+        }
+        private val path = android.graphics.Path()
+
+        override fun draw(canvas: android.graphics.Canvas) {
+            val cx = bounds.exactCenterX()
+            val cy = bounds.exactCenterY()
+            // Optically centred: a triangle's weight sits left of its box's centre.
+            path.reset()
+            path.moveTo(cx - size * 0.36f, cy - size * 0.5f)
+            path.lineTo(cx - size * 0.36f, cy + size * 0.5f)
+            path.lineTo(cx + size * 0.56f, cy)
+            path.close()
+            canvas.drawPath(path, paint)
+        }
+
+        override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+        override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) { paint.colorFilter = colorFilter }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity() = android.graphics.PixelFormat.TRANSLUCENT
+    }
+
     companion object {
+        /** Which tab opens: [TAB_PICTURES], else Videos. */
+        const val EXTRA_TAB = "tab"
+        const val TAB_PICTURES = "pictures"
         private const val TAG = "AuthRec"
         private const val REQ_READ = 1
         private const val REQ_DELETE = 2
+        private const val REQ_DELETE_PHOTO = 3
+        /** A clip's pane; the viewer's bars, darker: nothing blurs the photo behind them. */
+        private const val PANE = 0x73101418
+        private const val BAR = 0xCC101418.toInt()
+        /** How far the pictures grid is zoomed ([PhotoGrid.zoom]). */
+        private const val PREF_GRID = "galleryZoom"
+        /** Thumbnails' longest sides in px (MediaStore keeps ones of about the last). */
+        private val THUMB_SIZES = listOf(160, 256, 512)
+        /** The viewer decodes photos up to this many px a side (a 12 MP photo whole). */
+        private const val MAX_SIDE = 4096
         /** The copied AAC track, roughly, for size estimates. */
         private const val AUDIO_BITRATE = 200_000L
         /**
