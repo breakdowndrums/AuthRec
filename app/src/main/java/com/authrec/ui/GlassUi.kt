@@ -504,7 +504,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         addView(LinearLayout(a).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(lookTabs.first)
+            // (The tabs a little closer, so the two buttons and the cross have air at the sheet's 320 dp.)
+            addView(lookTabs.first.apply { (0 until childCount).forEach { getChildAt(it).apply { setPadding(a.dp(12), paddingTop, a.dp(12), paddingBottom) } } })
             // Making a look, where it is seen at once (owner, 2026-12-21: "Finding your way around
             // 'look' is a bit eh still, especially if one wants to create their own look"): Create,
             // the editor on a new look; AI, Make a look from words or a picture.
