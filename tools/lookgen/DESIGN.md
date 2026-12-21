@@ -332,6 +332,59 @@ resumes after a force-stop (from 137 MB, not from zero); Stop deletes the part a
 Not run: "On Wi-Fi" to the end; the upright layout on the
 phone; Edit… from the made look into the editor on the phone.
 
+## 6. "Bloomy" gave Dehaze +50 (owner, 2026-12-21)
+
+"Dreamy, bloomy, film-like, 16mm, ektachrome" → Texture −20, Clarity −15, **Dehaze +50**: "out of 3
+tries, clearly im hinting at film, bloomy, etc which would be reached with usually dehaze to (-) but
+it goes +50?". Reproduced on the Mac to the digit (seed 1), and +30 to +50 on every other seed. The
+prompt said "dehaze: … − adds haze and a bloom/glow"; the model wrote + for nearly every hazy word
+(mist +60, bloom +50) and −60 for "remove the fog". The three tries were one: the seed was always 1.
+The eval passed such answers, as its `dreamy` was "Clarity **or** Dehaze ≤ −15".
+
+**Now**
+- The model answers with **`haze`** (+ = haze, mist, bloom, glow; − = clear air), turned into
+  Dehaze = −haze in `Llm.parse` and `text_llm.to_look`. Section 2's numbers are from before this.
+- The prompt says when haze is 0, and has a few facts on film formats (8/16/35 mm) and stocks
+  (Kodachrome, Velvia, Ektachrome, Portra, CineStill 800T, Tri-X / HP5). One example had haze its
+  words didn't ask for (that leaked into "teal and orange"): now 0.
+- **Make the look again with the same words = another take:** take 1 as before (seed 1, temperature
+  0.2), later ones seed 2, 3, … at 0.8. A new seed alone wasn't enough: at 0.2 the second look was
+  under ΔE 1 from the first (looks the same) in 132 of 224 cases; at 0.8 in 30 of 112.
+- The prompt is 1,718 tokens (was 1,427), so the context went from 2,048 to 2,560: at 2,048 the
+  longest text the field takes failed ("decode failed"). `prompt.state` is rebuilt by itself (its
+  tokens no longer match).
+
+**`eval_words.py`**: the phone's exact setup (Q4_0, llama.cpp on the CPU, our grammar), 56 prompts ×
+5 seeds, checks written before any new prompt was tried. *base* = section 2's 20 with `dreamy` and
+`soft` tightened; *dev* = 19 on bloom, haze, clear air, formats and stocks, looked at while changing
+the prompt; *held* = 17 in other words, never tuned on (they were scored once before the last
+one-number change to an example).
+
+| | Before | After | A second or third press (0.8) |
+|---|---|---|---|
+| **Haze direction right**, all | 94/190 = 49 % | **188/190 = 99 %** | 73/76 = 96 % |
+| … held-out words only | 28/70 = 40 % | **70/70 = 100 %** | 28/28 = 100 % |
+| All checks | 495/670 = 74 % | **619/670 = 92 %** | 238/268 = 89 % |
+| … base (the old 20) | 80 % | 84 % | 81 % |
+| … dev | 70 % | 95 % | 91 % |
+| … held | 70 % | 100 % | 96 % |
+
+The owner's words: Dehaze −45 on all five seeds. The stock checks mostly show that the facts in the
+prompt are used, not that the model knows film.
+
+**Still wrong or weaker:** sepia (never right, before or after), "cinematic night" and "teal and
+orange" (teal shadows too weak to measure), "8mm" (fade stays at 0.1), "teal and orange" with Dehaze
+−15 on 2 of 5 seeds (was 0), "warm golden hour, soft" under the warm line on 4 of 5 (was fine: its
+temperature is higher now, its saturation often lower).
+
+**X14 (2026-12-21 04:19–04:21, 35–36 °C, an update over the 19 December model files):** the old
+`prompt.state` was replaced (instructions read once: 14.8 s, on the 19th 10.0 s for the shorter
+prompt); the owner's exact words, three presses: Dehaze −45 each time, three different looks, 17–19 s
+each, the same numbers as on the Mac.
+
+    eval_words.py <cli> <model.gguf> ../../app/src/main/assets/lookgen/prompt.json --sets base,dev,held --seeds 1,2,3,4,5
+    export_android.py --prompt-only      # after changing the prompt in text_llm.py
+
 ## Caveats
 
 - The dials (Texture / Clarity / Dehaze) and grain are rough stand-ins here (`dials.py`), so the

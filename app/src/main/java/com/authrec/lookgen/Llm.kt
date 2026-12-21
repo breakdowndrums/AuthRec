@@ -41,15 +41,19 @@ class Llm private constructor(private var handle: Long, private val prompt: Prom
      * [fastKeys]: feed the keys the grammar forces in one step each instead of a token at a time.
      * About 1.5× faster on the Mac, but ~4 points fewer desk checks passed over three seeds (the
      * batched path computes slightly different numbers): off by default.
+     *
+     * [take] 1 is the model's surest answer, the same every time for the same words. Later takes
+     * use their own seed and a higher temperature: at the first take's 0.2 another seed mostly
+     * gave a look that couldn't be told apart (tools/lookgen/DESIGN.md, section 6).
      */
-    fun describe(words: String, progress: Progress? = null, seed: Int = 1, fastKeys: Boolean = false): Result {
+    fun describe(words: String, progress: Progress? = null, take: Int = 1, fastKeys: Boolean = false): Result {
         check(handle != 0L) { "closed" }
         // The words go into the model's chat turn as they are: strip the turn markers so typed text
         // can't end the turn early.
         val clean = words.replace("<|turn>", "").replace("<turn|>", "").trim().take(300)
         val none = emptyArray<String>()
         val json = cancellable { nativeGenerate(handle, prompt.suffix.replace("{prompt}", clean), prompt.grammar,
-            if (fastKeys) prompt.keys else none, if (fastKeys) prompt.entryKeys else none, 400, 0.2f, seed, progress?.handle ?: 0L) }
+            if (fastKeys) prompt.keys else none, if (fastKeys) prompt.entryKeys else none, 400, if (take <= 1) 0.2f else 0.8f, take, progress?.handle ?: 0L) }
         return parse(json, prompt.bands, stats())
     }
 
@@ -92,9 +96,10 @@ class Llm private constructor(private var handle: Long, private val prompt: Prom
          * Big cores only would be 4 on most phones; more threads than big cores slows decoding.
          * [state]: where the evaluated prompt is kept between loads (~15 MB); used only when it
          * was made from the same tokens.
+         * The context holds the prompt (1,718 tokens), 300 characters of words and an answer of up to 400.
          */
         fun load(model: File, prompt: Prompt, state: File? = null, progress: Progress? = null, threads: Int = 4): Llm =
-            Llm(cancellable { nativeLoad(model.absolutePath, prompt.prefix, threads, 2048, state?.absolutePath ?: "", progress?.handle ?: 0L) }, prompt)
+            Llm(cancellable { nativeLoad(model.absolutePath, prompt.prefix, threads, 2560, state?.absolutePath ?: "", progress?.handle ?: 0L) }, prompt)
 
         /** The native side says "cancelled" in an IOException. */
         private inline fun <T> cancellable(f: () -> T): T = try {
@@ -130,7 +135,9 @@ class Llm private constructor(private var handle: Long, private val prompt: Prom
                 mono = j.optBoolean("mono", false), mixHue = hue, mixSat = sat, mixLum = lum,
             )
             fun dial(k: String, lo: Int) = j.optInt(k, 0).coerceIn(lo, 100)
-            return Result(p, dial("texture", -100), dial("clarity", -100), dial("dehaze", -100), dial("grain", 0), json, stats)
+            // The model answers with `haze` (+ = haze and glow), the opposite of the app's dial: asked for a
+            // Dehaze below 0, it gave "dreamy, bloomy" +50.
+            return Result(p, dial("texture", -100), dial("clarity", -100), -dial("haze", -100), dial("grain", 0), json, stats)
         }
 
         @JvmStatic private external fun nativeLoad(path: String, prefix: String, threads: Int, ctx: Int, state: String, progress: Long): Long

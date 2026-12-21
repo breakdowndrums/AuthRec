@@ -98,6 +98,8 @@ class LookGenActivity : Activity() {
     private val jobId = AtomicInteger()
     /** The words a Make waits to describe while the model is still being opened. */
     private var queuedWords: String? = null
+    /** How many looks each description has given on this screen: the next press gives another take. */
+    private val takes = HashMap<String, Int>()
 
     /** The look made last (not yet used), with its suggested name and the dials. */
     private class Made(val name: String, val params: LookParams, val dials: Llm.Result?)
@@ -776,13 +778,15 @@ class LookGenActivity : Activity() {
 
     private fun describe(text: String) {
         val id = startJob(Job.WORDS)
+        val take = 1 + (takes[text] ?: 0)
         work.post {
             if (id != jobId.get()) return@post
-            val r = runCatching { ensureLoaded().describe(text, progress) }
+            val r = runCatching { ensureLoaded().describe(text, progress, take) }
             main.post {
                 if (!finishJob(id)) return@post
                 r.onSuccess {
-                    android.util.Log.i("lookgen", "\"$text\": ${it.stats} ${it.json}")
+                    takes[text] = take
+                    android.util.Log.i("lookgen", "\"$text\" (take $take): ${it.stats} ${it.json}")
                     setMade(Made(freeName(nameFrom(text)), it.params, it))
                 }.onFailure {
                     if (it !is Llm.Cancelled) problem("That didn't work: ${it.message}")
@@ -832,7 +836,8 @@ class LookGenActivity : Activity() {
             "shadowHue", "shadowTint" -> "the shadows' colour"
             "highlightHue", "highlightTint" -> "the highlights' colour"
             "mixer" -> "single colours"
-            "texture", "clarity", "dehaze" -> "texture and clarity"
+            "texture", "clarity" -> "texture and clarity"
+            "haze" -> "haze and glow"
             else -> keys[last]
         }
         return "Deciding $what" to ((last + 1).coerceAtLeast(0) * 1000 / keys.size)

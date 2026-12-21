@@ -10,7 +10,9 @@
   mu[272] sd[272] W1[512×272] b1[512] W2[512×512] b2[512] W3[38×512] b3[38] (row-major, [out][in]).
 - ref_check.json: features and outputs for a few pictures, for the Kotlin parity check.
 
-    export_android.py [--template chat_template.jinja]
+    export_android.py [--template chat_template.jinja] [--prompt-only]
+
+--prompt-only: only prompt.json's prompt, grammar and keys (the model file and the MLP as they are).
 """
 import argparse
 import json
@@ -104,13 +106,19 @@ def check_cases(m, n=6):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--template", default="")
+    ap.add_argument("--prompt-only", action="store_true")
     a = ap.parse_args()
     template = open(a.template).read() if a.template else urllib.request.urlopen(TEMPLATE_URL).read().decode()
     os.makedirs(ASSETS, exist_ok=True)
     prefix, suffix = prompt_parts(template)
-    json.dump(dict(model=model_info(), prefix=prefix, suffix=suffix, grammar=grammar(), bands=text_llm.BANDS,
+    path = os.path.join(ASSETS, "prompt.json")
+    model = json.load(open(path))["model"] if a.prompt_only else model_info()
+    json.dump(dict(model=model, prefix=prefix, suffix=suffix, grammar=grammar(), bands=text_llm.BANDS,
                    keys=text_llm.SCHEMA["required"], entryKeys=["band", "hue", "sat", "lum"]),
-              open(os.path.join(ASSETS, "prompt.json"), "w"), indent=1)
+              open(path, "w"), indent=1)
+    if a.prompt_only:
+        print("prefix", len(prefix), "chars")
+        return
     m = export_mlp(os.path.join(ASSETS, "ref_model.bin"))
     json.dump(check_cases(m), open(os.path.join(HERE, "results", "ref_check.json"), "w"))
     print("prefix", len(prefix), "chars; grammar:\n" + grammar())

@@ -93,7 +93,7 @@ def check(name, m, p, d):
         "deepblacks": m["L1"] < 3,
         "hicon": con > 1.08,
         "locon": con < 0.95,
-        "soft": con < 0.97 or d.get("clarity", 0) <= -10 or d.get("dehaze", 0) <= -10,
+        "soft": (con < 0.97 or d.get("clarity", 0) <= -10 or d.get("dehaze", 0) <= -10) and d.get("dehaze", 0) <= 10,
         "desat": sat < 0.8,
         "vivid": sat > 1.12,
         "bright": m["dL"] > 2,
@@ -101,7 +101,7 @@ def check(name, m, p, d):
         "subtle": m["de"] < 6,
         "grain": d.get("grain", 0) >= 25,
         "gritty": d.get("texture", 0) >= 20 or d.get("clarity", 0) >= 20,
-        "dreamy": d.get("dehaze", 0) <= -15 or d.get("clarity", 0) <= -15,
+        "dreamy": d.get("dehaze", 0) <= -15,  # Clarity alone passed until 2026-12-21, beside a Dehaze of +50
         "sepia": sat < 0.5 and m["db"] > 3,
         "teal_shadows": m["shadow_da"] < -1 and m["shadow_db"] < -1,
         "warm_highlights": m["high_db"] > 2,

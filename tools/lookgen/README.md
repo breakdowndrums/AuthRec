@@ -20,6 +20,7 @@ sharable as a preset. Design, comparison and results: **DESIGN.md**.
 | `export_android.py` | writes the phone prototype's assets: Gemma 4 prompt + grammar (`prompt.json`) and the picture model's weights (`ref_model.bin`) |
 | `check_ref.py` + `RefCheck.java` | compare the app's `RefModel.kt` with torch (looks agree to 0.0003) |
 | `score_cli.py` | scores `cpp/lookgen/lookgen_cli` (the phone's text → look code, built for the Mac or run over adb) with the desk checks |
+| `eval_words.py` | the same code on 56 prompts over several seeds, with the haze direction, film formats and stocks (DESIGN section 6) |
 
 ## Setup (outside the repo: `~/Desktop/Android-Projects/AuthRec-ml/`)
 

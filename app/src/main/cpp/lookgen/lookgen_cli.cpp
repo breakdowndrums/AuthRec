@@ -25,21 +25,21 @@ int main(int argc, char** argv) {
     if (atoi(argv[4])) {
         keys = {"mono", "exposure", "contrast", "highlights", "shadows", "fade", "temperature", "tint", "saturation",
                 "vibrance", "shadowHue", "shadowTint", "highlightHue", "highlightTint", "mixer", "texture", "clarity",
-                "dehaze", "grain"};
+                "haze", "grain"};
         entryKeys = {"band", "hue", "sat", "lum"};
     }
     std::string error;
     // LOOKGEN_STATE=<file>: keep the evaluated prefix there between runs (as the app does).
     const char* state = getenv("LOOKGEN_STATE");
     lookgen::Progress progress;
-    lookgen::Llm* llm = lookgen::Llm::load(argv[1], prefix, atoi(argv[3]), 2048, state ? state : "", &progress, error);
+    lookgen::Llm* llm = lookgen::Llm::load(argv[1], prefix, atoi(argv[3]), 2560, state ? state : "", &progress, error);
     if (!llm) { fprintf(stderr, "load: %s\n", error.c_str()); return 1; }
     printf("load %lld ms; prefix %lld tokens in %lld ms%s\n", (long long)llm->stats.loadMs,
            (long long)llm->stats.prefixTokens, (long long)llm->stats.prefixMs, progress.fromState ? " (from the state file)" : "");
     for (int i = 5; i < argc; ++i) {
         std::string p = suffix;
         p.replace(p.find("{prompt}"), 8, argv[i]);
-        std::string out = llm->generate(p, grammar, keys, entryKeys, 400, 0.2f, getenv("LOOKGEN_SEED") ? atoi(getenv("LOOKGEN_SEED")) : 1, &progress, error);
+        std::string out = llm->generate(p, grammar, keys, entryKeys, 400, getenv("LOOKGEN_TEMP") ? atof(getenv("LOOKGEN_TEMP")) : 0.2f, getenv("LOOKGEN_SEED") ? atoi(getenv("LOOKGEN_SEED")) : 1, &progress, error);
         const auto& s = llm->stats;
         printf("%s\n  %s\n  prompt %lld tok %lld ms; generated %lld tok (%lld forced) in %lld steps, %lld ms%s%s\n", argv[i],
                out.c_str(), (long long)s.promptTokens, (long long)s.promptMs, (long long)s.genTokens,
