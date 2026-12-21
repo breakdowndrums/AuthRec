@@ -34,7 +34,7 @@ import kotlin.math.roundToInt
  *
  * Smaller than the usual size the photos are grouped by date (owner: "grouped in some dates, but
  * only when you zoom out a bit"): each date starts a new row, by day, or by month or year where
- * days would leave the rows too empty. The dates themselves stand in the margin ([DateRail]).
+ * days would leave the rows too empty or the cells are too small to name them. The dates themselves stand in the margin ([DateRail]).
  */
 internal class PhotoGrid(context: Context) : FrameLayout(context) {
     /** The size chosen, an index into [STEPS]; kept by the caller ([onZoom]). */
@@ -159,7 +159,9 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
         }
         val level: DateRail.Level
         if (zoom > DEFAULT_ZOOM) {
-            level = DateRail.Level.entries.firstOrNull { rows(it) <= plain * FULLNESS + 1 } ?: DateRail.Level.YEAR
+            // By day only while "21 Nov" fits beside a single row.
+            level = DateRail.Level.entries.firstOrNull { (it != DateRail.Level.DAY || cellPx >= dp(DAY_CELL_DP)) && rows(it) <= plain * FULLNESS + 1 }
+                ?: DateRail.Level.YEAR
             val at = ArrayList<Int>(days.size * 2)
             val ends = ArrayList<Boolean>()
             for (i in days.indices) {
@@ -380,6 +382,7 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
         private const val GROUP_GAP_DP = 10
         /** Grouped by date the grid may be this many times as long as without, else a coarser date is used. */
         private const val FULLNESS = 2f
+        private const val DAY_CELL_DP = 42
         /** Not grouped: up to this many dates to a row are still named by the row's first photo. */
         private const val ROUGHLY = 1.5f
 
