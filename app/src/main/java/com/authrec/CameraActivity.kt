@@ -1218,15 +1218,41 @@ class CameraActivity : Activity() {
     internal fun toggleAwbLock() = setCapture(capture.copy(awbLock = !capture.awbLock))
     internal fun cycleAspect() = setAspect(FrameAspect.entries[(aspect.ordinal + 1) % FrameAspect.entries.size])
     internal fun setAspect(a: FrameAspect) {
+        val before = viewPlace()
         aspect = a
         applyAspect()
+        moveFocusSquare(before)
         settingsChanged()
     }
 
     internal fun setViewFill(on: Boolean) {
+        val before = viewPlace()
         viewFill = on
         applyAspect()
+        moveFocusSquare(before)
         settingsChanged()
+    }
+
+    /** Where the viewfinder shows the RAW camera's image (the renderer's own sums); null without a camera or surface. */
+    private fun viewPlace(): Renderer.Placement? {
+        val (_, vw, vh) = surface ?: return null
+        val cam = camera ?: return null
+        val w = cam.info.size.width.toFloat()
+        val h = cam.info.size.height.toFloat()
+        val quarter = displayQuarterTurns % 2 == 1
+        return Renderer.place(if (quarter) h / w else w / h, frameSize(cam).third, bandAcross = !quarter, vw, vh, viewFill)
+    }
+
+    /** The image moved on screen (it was shown as [before]): the focus square goes with its spot, off screen if that did. */
+    private fun moveFocusSquare(before: Renderer.Placement?) {
+        val after = viewPlace()
+        if (before == null || after == null || focusSquare.visibility != View.VISIBLE) return
+        // Both rectangles are centred on the screen, so its middle stays and the rest scales about it.
+        val (_, vw, vh) = surface ?: return
+        val scaleX = (after.w / after.showX) / (before.w / before.showX)
+        val scaleY = (after.h / after.showY) / (before.h / before.showY)
+        focusSquare.translationX = vw / 2f + (focusSquare.translationX + 70 - vw / 2f) * scaleX - 70
+        focusSquare.translationY = vh / 2f + (focusSquare.translationY + 70 - vh / 2f) * scaleY - 70
     }
 
     private fun applyAspect() {
@@ -1314,17 +1340,12 @@ class CameraActivity : Activity() {
             updateUi()
             return
         }
-        val (_, vw, vh) = surface ?: return
-        val cam = camera ?: return
+        val (_, _, vh) = surface ?: return
+        val place = viewPlace() ?: return
         if (capture.af == AfMode.MANUAL && !simple) return
-        // Undo the preview's placement (letterboxed, or the frame filling the screen: the
-        // renderer's own sums), then the display rotation, to get image coordinates.
-        val w = cam.info.size.width.toFloat()
-        val h = cam.info.size.height.toFloat()
-        val quarter = displayQuarterTurns % 2 == 1
-        val imgAspect = if (quarter) h / w else w / h
-        val place = Renderer.place(imgAspect, frameSize(cam).third, bandAcross = !quarter, vw, vh, viewFill)
-        // Its rectangle is in GL pixels, counted from the bottom.
+        // Undo the preview's placement (letterboxed, or the frame filling the screen), then the
+        // display rotation, to get image coordinates. Its rectangle is in GL pixels, counted from
+        // the bottom.
         var u = (x - place.x) / place.w
         var v = (y - (vh - place.y - place.h)) / place.h
         if (u !in 0f..1f || v !in 0f..1f) return
