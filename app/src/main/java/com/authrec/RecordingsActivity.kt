@@ -45,6 +45,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import com.authrec.record.SoftwareTranscoder
 import com.authrec.record.Transcoder
+import com.authrec.ui.DateRail
 import com.authrec.ui.Glass
 import com.authrec.ui.GlassDialog
 import com.authrec.ui.GlassDrawable
@@ -124,6 +125,8 @@ class RecordingsActivity : Activity() {
     private lateinit var videoPage: FrameLayout
     private lateinit var photoPage: FrameLayout
     private lateinit var photoGrid: PhotoGrid
+    /** The clips' dates, up the left margin (the pictures' are [PhotoGrid.rail]). */
+    private lateinit var clipDates: DateRail
     private lateinit var noPhotos: TextView
     /** 0 Videos, 1 Pictures: the one shown, or sliding in. */
     private val tab get() = content.page
@@ -238,7 +241,7 @@ class RecordingsActivity : Activity() {
         super.onConfigurationChanged(newConfig)
         arrange()
         showVideos()
-        photoAdapter.notifyDataSetChanged()
+        photoGrid.refresh()
         if (viewing >= 0) arrangeViewer()
     }
 
@@ -313,15 +316,23 @@ class RecordingsActivity : Activity() {
             clipToPadding = false
             setPadding(0, 0, 0, dp(16))
         }
+        // The dates stand in the margin, left of the page they belong to.
+        fun FrameLayout.addRail(rail: DateRail) {
+            rail.translationX = -dp(DateRail.WIDTH_DP).toFloat()
+            addView(rail, FrameLayout.LayoutParams(dp(DateRail.WIDTH_DP), MATCH_PARENT))
+        }
+        clipDates = DateRail(this, list)
         videoPage = FrameLayout(this).apply {
             addView(list, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addRail(clipDates)
             addView(noClips, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START))
         }
         photoGrid = PhotoGrid(this).apply {
             zoom = getSharedPreferences("authrec", MODE_PRIVATE).getInt(PREF_GRID, PhotoGrid.DEFAULT_ZOOM)
             onZoom = { getSharedPreferences("authrec", MODE_PRIVATE).edit().putInt(PREF_GRID, it).apply() }
-            grid.adapter = photoAdapter
-            grid.setOnItemClickListener { _, _, position, _ -> openPhoto(position) }
+            bind = ::bindPhoto
+            onOpen = ::openPhoto
+            rail = DateRail(this@RecordingsActivity, grid)
         }
         noPhotos = kit.label("No photos yet. Photo mode's pictures show here.\nOnes from before the app was reinstalled are in the phone's own gallery (Pictures/AuthRec).", 14f, dim = true).apply {
             setLineSpacing(0f, 1.2f)
@@ -330,6 +341,7 @@ class RecordingsActivity : Activity() {
         }
         photoPage = FrameLayout(this).apply {
             addView(photoGrid, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addRail(photoGrid.rail!!)
             addView(noPhotos, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START))
         }
         val pages = FrameLayout(this).apply {
@@ -385,7 +397,8 @@ class RecordingsActivity : Activity() {
      */
     private fun arrange() {
         val side = dp(if (upright) 14 else 24)
-        content.setPadding(side + cutout.left, dp(14) + cutout.top, side + cutout.right, cutout.bottom)
+        // (Left at least as wide as the dates written there.)
+        content.setPadding(maxOf(side, dp(DateRail.WIDTH_DP + 2)) + cutout.left, dp(14) + cutout.top, side + cutout.right, cutout.bottom)
         if (arrangedUpright != upright) {
             arrangedUpright = upright
             (summaryBox.parent as? ViewGroup)?.removeView(summaryBox)
@@ -519,6 +532,12 @@ class RecordingsActivity : Activity() {
         rowUpdaters.clear()
         noClips.visibility = if (clips.isEmpty()) View.VISIBLE else View.GONE
         clipAdapter.notifyDataSetChanged()
+        clipDates.set(clips.days { it.addedS }, 1, DateRail.Level.DAY)
+    }
+
+    private fun <T> List<T>.days(added: (T) -> Long): IntArray {
+        val zone = java.time.ZoneId.systemDefault()
+        return IntArray(size) { DateRail.dayOf(added(this[it]), zone) }
     }
 
     /**
@@ -696,24 +715,15 @@ class RecordingsActivity : Activity() {
         summarise(1, "${photos.size} ${if (photos.size == 1) "photo" else "photos"}" +
             (if (raws > 0) " · $raws with RAW" else "") + " · ${mb(photos.sumOf { it.bytes })}")
         noPhotos.visibility = if (photos.isEmpty()) View.VISIBLE else View.GONE
-        photoAdapter.notifyDataSetChanged()
+        photoGrid.setPhotos(photos.days { it.addedS })
     }
 
-    private val photoAdapter = object : BaseAdapter() {
-        override fun getCount() = photos.size
-        override fun getItem(position: Int) = photos[position]
-        override fun getItemId(position: Int) = position.toLong()
-
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val cell = convertView as? PhotoCell ?: PhotoCell(this@RecordingsActivity)
-            PhotoGrid.still(cell)
-            val p = photos[position]
-            cell.raw = p.dng != null
-            cell.corner = photoGrid.cornerPx
-            cell.contentDescription = p.name + if (p.dng != null) ", with RAW" else ""
-            bindThumb(cell, p.uri, thumbPx(photoGrid.cellPx))
-            return cell
-        }
+    private fun bindPhoto(cell: PhotoCell, i: Int) {
+        val p = photos[i]
+        cell.raw = p.dng != null
+        cell.corner = photoGrid.cornerPx
+        cell.contentDescription = p.name + if (p.dng != null) ", with RAW" else ""
+        bindThumb(cell, p.uri, thumbPx(photoGrid.cellPx))
     }
 
     /** A thumbnail in the cache: zoomed out, hundreds of small ones show at once, so there are sizes. */
