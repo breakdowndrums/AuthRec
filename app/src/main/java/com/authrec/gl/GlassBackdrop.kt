@@ -19,10 +19,14 @@ class GlassRect(val left: Float, val top: Float, val right: Float, val bottom: F
  * drawn by our GL thread, so Android's view blur can't see it; instead every control's rounded
  * shape is filled with the image as if it were a slab of glass: buttons clear (the preview image
  * itself, sharp, or the bending can't be seen; owner: "not bending like real glass" when they
- * showed a blurred copy), panels holding text frosted (a quarter-size blurred copy). The middle
- * magnifies a little; towards the rim the surface turns down steeply and shows what lies just
- * beyond the edge, pulled in, as a drop of glass does (a little more for red than for blue). Over
- * bright scenes the glass darkens so white labels stay readable. The views then draw only a light
+ * showed a blurred copy), panels holding text frosted (a quarter-size blurred copy). How it
+ * bends the image is hand-tuned ([bendStyle] 3: the middle magnified 2 to 4 %, the rim showing what
+ * lies beyond the edge, pulled in, a pane's ends domed, round controls on a pane lenses). Kept for
+ * later: refraction worked out ([bendStyle] 4, the shader's `refracted`): glass of index 1.5, flat on
+ * top, its edge rounded off over a width that follows the control's size; Snell's law at that
+ * surface says where each pixel shows the image from. The flat part shows it as it is, the edge
+ * draws it together (what it shows comes from up to 4 dp further inside, a little more for blue
+ * than for red), and round controls on a pane are lenses. Over bright scenes the glass darkens so white labels stay readable. The views then draw only a light
  * tint and a hairline rim on top.
  *
  * The rim (owner, 2026-12-19, with a reference: "see the shimmer/shine around", and: the edges
@@ -210,6 +214,9 @@ internal class GlassBackdrop {
         val paneRadiusLoc = Gl.uniform(glassProgram, "uPaneRadius")
         val bend = bendStyle
         val overLoc = Gl.uniform(glassProgram, "uOver")
+        val gl = glass
+        GLES30.glUniform4f(Gl.uniform(glassProgram, "uGlass"), gl[0], gl[1], gl[2], gl[3])
+        GLES30.glUniform2f(Gl.uniform(glassProgram, "uGlassCap"), gl[4], 0f)
         for (r in rects) {
             // GL's origin is bottom-left.
             val bottom = viewH - r.bottom
@@ -236,7 +243,7 @@ internal class GlassBackdrop {
             // Panels that hold text are frosted; buttons clear, so the bend shows.
             val sized = r.pane ?: r
             GLES30.glUniform1f(frostLoc, if (frosted(sized, viewH)) 1f else 0f)
-            GLES30.glUniform2f(bendLoc, if (bend == 1 || bend == 3) 1f else 0f, if (r.pane != null) 1f else 0f)
+            GLES30.glUniform2f(bendLoc, when (bend) { 1, 3 -> 1f; 4 -> 2f; else -> 0f }, if (r.pane != null) 1f else 0f)
             r.pane?.let {
                 GLES30.glUniform4f(paneLoc, it.left, viewH - it.bottom, it.right, viewH - it.top)
                 GLES30.glUniform1f(paneRadiusLoc, it.radius)
@@ -318,12 +325,34 @@ internal class GlassBackdrop {
         /**
          * How the glass bends what is behind it (owner, 2026-12-21, of the image's edge seen
          * through the hint: "just a straight line when it should curve a little at bottom and
-         * top, and so does button"). 0 = along the outline's normal, so a line that crosses a
-         * straight edge squarely stays straight, and controls on a pane bend nothing (what
-         * ships); 1 = a pane's ends domed like a drop's, a line near an end bows; 2 = round
-         * controls on a pane are lenses in it (`GlassRect.pane`); 3 = both. adb `--ei glassbend N`.
+         * top, and so does button"). 0 = the hand-tuned curve along the outline's normal, controls
+         * on a pane bend nothing (1.0.0); 1 = a pane's ends domed like a drop's, a line near an
+         * end bows (hand-tuned: no glass of a believable thickness does that); 2 = round
+         * controls on a pane are lenses in it (`GlassRect.pane`); 3 = both, what ships (the owner,
+         * 2026-12-21, having seen 4 beside it: "lets do 3. for now, but dont scrap 4; can be
+         * worked on in the future"); 4 = refraction worked out from the control's size
+         * (`refracted` in the shader), with those lenses ("isnt it 'physics'?"). There a
+         * line that crosses a straight edge squarely stays straight, as behind real glass; it
+         * curves at corners and through the lenses. GPU time on the X14 against 0: the same with
+         * a hint up (3.83 / 3.86 ms a frame, 3: 4.06), +0.16 ms with the settings sheet open
+         * (4.09 / 3.93, 3: 4.27). adb `--ei glassbend N`.
          */
-        @Volatile var bendStyle = 0
+        @Volatile var bendStyle = 3
+        /**
+         * The glass's size for [bendStyle] 4 (the shader's `refracted`). Physics: the index 1.5,
+         * Snell's law at the surface, the straight path from there down to the image. Chosen, to
+         * look like glass without the strong body effects the owner found "too strong": the
+         * rounded edge is half the control's smaller half-size wide [0], 16 dp at most [1]
+         * (4 dp at least); the glass is 0.85 of that thick [2] (1 would be a quarter circle,
+         * upright at the rim, which draws the image together without limit there); the image
+         * lies a quarter of the thickness under the glass [3]; a lens is 0.3 of its half-width
+         * high [4]. With these a 38 dp button moves what it shows by 2.4 dp at most, a pane by
+         * 4 dp, always from further inside (the hand-tuned curve pulled 6 to 20 dp in from
+         * beyond the rim): `feedback/samples/2026-12-21-glass-bend/bend-curves.png`.
+         * Also chosen: red and blue 5 % apart (about nine times a window glass's spread).
+         * adb `--es glass a,b,c,d,e`.
+         */
+        @Volatile var glass = floatArrayOf(0.5f, 16f, 0.85f, 0.25f, 0.3f)
         /** Share of each new ambient copy taken (the rest stays from before). */
         private const val AMBIENT_EASE = 0.5f
 
@@ -466,8 +495,10 @@ internal class GlassBackdrop {
             uniform float uAlpha;
             uniform vec2 uOver;          // the middle of its part over the image (GL pixels)
             uniform float uFrost;        // 0 = clear (buttons), 1 = frosted (panels holding text)
-            uniform vec2 uBend;          // x: 1 = ends domed like a drop's; y: 1 = a control on a pane, a lens in it
+            uniform vec2 uBend;          // x: 1 = ends domed like a drop's, 2 = refraction worked out; y: 1 = a control on a pane, a lens in it
             uniform vec4 uPane;          // for a lens: its pane, as uRect
+            uniform vec4 uGlass;         // the glass's size, see GlassBackdrop.glass
+            uniform vec2 uGlassCap;
             uniform float uPaneRadius;
             uniform vec4 uLetterbox;     // the image on screen: x, y, w, h in GL pixels
             uniform vec4 uCrop;          // the part of the image the screen shows (x, y, w, h; the zoom, a filling viewfinder)
@@ -481,13 +512,22 @@ internal class GlassBackdrop {
             in vec3 vToImage;
             out vec4 fragColor;
 
-            /** What the screen shows at [p] (GL pixels): the image, dimmed outside the frame, black around it. */
-            vec3 screenAt(vec2 p) {
+            /**
+             * What the screen shows at [p] (GL pixels): the image, dimmed outside the frame, black
+             * around it. [w]: how many screen pixels one pixel of the glass takes in there; the
+             * image's edge and the frame's are blended over that, or a bent edge shows steps.
+             */
+            vec3 screenAt(vec2 p, float w) {
                 if (uFrost > 0.5) return texture(uHeavy, p / uScreen).rgb;
-                vec2 uv = (p - uLetterbox.xy) / uLetterbox.zw;
-                if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return vec3(0.0);
+                vec2 lo = p - uLetterbox.xy;
+                vec2 hi = uLetterbox.xy + uLetterbox.zw - p;
+                float cover = clamp(min(min(lo.x, lo.y), min(hi.x, hi.y)) / w + 0.5, 0.0, 1.0);
+                if (cover <= 0.0) return vec3(0.0);
+                vec2 uv = clamp(lo / uLetterbox.zw, 0.0, 1.0);
                 uv.y = 1.0 - uv.y;  // texture row 0 = top of the screen
-                float dim = abs((uBandAcross ? uv.y : uv.x) - 0.5) > 0.5 * uFrameKeep ? 0.38 : 1.0;
+                float along = uBandAcross ? uv.y : uv.x;
+                float size = uBandAcross ? uLetterbox.w : uLetterbox.z;
+                float dim = mix(1.0, 0.38, clamp((abs(along - 0.5) - 0.5 * uFrameKeep) * size / w + 0.5, 0.0, 1.0)) * cover;
                 if (uMirror) uv.x = 1.0 - uv.x;
                 for (int i = 0; i < uRotation; i++) uv = vec2(uv.y, 1.0 - uv.x);
                 uv = uCrop.xy + uv * uCrop.zw;
@@ -529,6 +569,50 @@ internal class GlassBackdrop {
                 return c + rel / (pane ? 1.02 : 1.04) + nb * reach * 0.75 * pow(e, 2.2);
             }
 
+            /** Red, green and blue of the screen for glass at [p] that looks [off] away: red bends a little less than blue. */
+            vec3 spread(vec2 p, vec2 off, float w) {
+                return vec3(screenAt(p + off * 1.05, w).r, screenAt(p + off, w).g, screenAt(p + off * 0.95, w).b);
+            }
+
+            /** The thickness of a control's glass: its edge's width (x) and its height on the flat part (y). */
+            vec2 slab(vec2 hs) {
+                float reach = clamp(uGlass.x * min(hs.x, hs.y), 4.0 * uDp, uGlass.y * uDp);
+                return vec2(reach, uGlass.z * reach);
+            }
+
+            /**
+             * Refraction worked out (owner, 2026-12-21: "cant it be calculated how much it bends
+             * dependent on the shape, size of the element… isnt it 'physics'?"). The control is
+             * glass of index 1.5 lying over the image, flat on top, its edge rounded off as a
+             * circle's arc ([slab]); with [cap] (a round control on a pane) it is a lens instead:
+             * a cap of that arc over its whole width, a quarter as high as its half-width, on glass
+             * [under] thick. The eye looks straight down. Where the surface slopes by m, Snell's
+             * law turns the ray towards the glass's inside by the angle whose tangent is
+             * m (q - 1) / (q + m²), q = √(n² + (n² - 1) m²), and it reaches the image that far
+             * times the glass under it further in. So the flat part shows the image as it is,
+             * the edge draws it together, a lens magnifies. Returns where [p] shows the screen from.
+             */
+            vec2 refracted(vec2 p, vec4 rect, float radius, bool cap, float under, out vec2 nOut, out float eOut) {
+                vec2 c = 0.5 * (rect.xy + rect.zw);
+                vec2 hs = 0.5 * (rect.zw - rect.xy);
+                float r = min(radius, min(hs.x, hs.y));
+                vec2 rel = p - c;
+                vec2 q = abs(rel) - (hs - r);
+                float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+                vec2 n = (q.x > 0.0 || q.y > 0.0) ? normalize(max(q, vec2(1e-3))) : (q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
+                n *= sign(rel + vec2(1e-4));
+                vec2 edge = cap ? vec2(1.0, uGlassCap.x) * min(hs.x, hs.y) : slab(hs);
+                float rc = (edge.x * edge.x + edge.y * edge.y) / (2.0 * edge.y);   // the arc's radius
+                float x = clamp(edge.x + d, 0.0, edge.x);                          // from where the flat part ends
+                float w = sqrt(rc * rc - x * x);
+                float m = x / w;                                                   // the surface's slope
+                float depth = w - (rc - edge.y) + (cap ? under : uGlass.w * edge.y);   // glass under the surface, and the image a little below it
+                float qn = sqrt(2.25 + 1.25 * m * m);
+                nOut = n;
+                eOut = x / edge.x;
+                return p - n * depth * m * (qn - 1.0) / (qn + m * m);
+            }
+
             void main() {
                 vec2 p = gl_FragCoord.xy;
                 vec2 c = 0.5 * (uRect.xy + uRect.zw);
@@ -538,21 +622,38 @@ internal class GlassBackdrop {
                 vec2 q = abs(rel) - (hs - r);
                 float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
                 float a = clamp(0.5 - d, 0.0, 1.0) * uAlpha;
-                if (a <= 0.0) discard;
 
                 bool frosted = uFrost > 0.5;
                 bool lens = uBend.y > 0.5;
                 vec2 n;
                 float e;
-                vec2 src = through(p, uRect, uRadius, frosted && !lens, n, e);
-                if (lens) {
-                    // A control on a pane: what the pane shows where this glass looks.
-                    vec2 paneN;
-                    float paneE;
-                    src = through(src, uPane, uPaneRadius, frosted, paneN, paneE);
+                vec2 src;
+                if (uBend.x > 1.5) {
+                    // A lens stands on its pane: that glass and the gap under it lie below it.
+                    src = refracted(p, uRect, uRadius, lens, (1.0 + uGlass.w) * slab(0.5 * (uPane.zw - uPane.xy)).y, n, e);
+                } else {
+                    src = through(p, uRect, uRadius, frosted && !lens, n, e);
+                    if (lens) {
+                        // A control on a pane: what the pane shows where this glass looks.
+                        vec2 paneN;
+                        float paneE;
+                        src = through(src, uPane, uPaneRadius, frosted, paneN, paneE);
+                    }
                 }
+                // How many screen pixels one pixel here takes in (worked out before the discard:
+                // it needs the neighbours' values).
+                float w = max(max(length(dFdx(src)), length(dFdy(src))), 1.0);
+                if (a <= 0.0) discard;
                 vec2 off = src - p;
-                vec3 col = vec3(screenAt(p + off * 1.05).r, screenAt(p + off).g, screenAt(p + off * 0.95).b);
+                vec3 col;
+                if (w > 1.3 && !frosted) {
+                    // The edge draws the image together: two samples across what the pixel takes
+                    // in, or fine detail flickers there as it moves.
+                    vec2 half_ = 0.25 * min(w, 4.0) * n;
+                    col = 0.5 * (spread(p, off - half_, w) + spread(p, off + half_, w));
+                } else {
+                    col = spread(p, off, w);
+                }
 
                 // Darker over bright scenes, so white labels stay readable.
                 float bright = dot(texture(uHeavy, uOver / uScreen).rgb, vec3(0.2126, 0.7152, 0.0722));
