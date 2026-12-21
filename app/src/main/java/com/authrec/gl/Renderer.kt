@@ -2211,12 +2211,16 @@ class Renderer(
         // The glass's offscreen passes go first so the window's render pass stays in one piece.
         glass?.let {
             it.timing = glassTiming
-            // Only frosted panels and the darkening over bright scenes use the blur (clear glass
-            // shows the image itself), so it needn't be fresh every frame: every other frame
-            // between recordings (half of its ~1 ms), twice a second while recording, where every
-            // millisecond of a viewfinder frame comes out of the encoder's budget.
+            // Clear glass (the buttons) shows the image itself; the blur serves the darkening over
+            // bright scenes and the rim's light, which needn't be fresh every frame: every other
+            // frame between recordings (half of its ~1 ms), twice a second while recording, where
+            // every millisecond of a viewfinder frame comes out of the encoder's budget. A frosted
+            // panel shows the blur itself, though, and at half rate its background visibly stuttered
+            // beside the image (owner, 2026-12-21): every frame while one is open, recording too
+            // (panels are open for moments there).
             val now = SystemClock.elapsedRealtimeNanos()
-            val refresh = now - lastGlassNs >= if (recording == null) GLASS_REFRESH_IDLE_NS else GLASS_REFRESH_RECORDING_NS
+            val refresh = rects.any { r -> GlassBackdrop.frosted(r, viewH) } ||
+                now - lastGlassNs >= if (recording == null) GLASS_REFRESH_IDLE_NS else GLASS_REFRESH_RECORDING_NS
             if (refresh) lastGlassNs = now
             it.prepare(tex, texW, texH, rotation, mirror, letterbox, viewW, viewH, frameCrop, refresh = refresh, zoom = zoom)
         }

@@ -31,7 +31,9 @@ class GlassRect(val left: Float, val top: Float, val right: Float, val bottom: F
  * Cost on the X14 (`glasstiming` adb hook, which glFinishes around the screen draw): screen draw
  * 1.8 ms a frame without glass, ~3.3 ms with ~18 shapes and a fresh blur every frame. The
  * renderer refreshes the blur every other frame between recordings (the whole screen pass 1.9 →
- * 1.45 ms of GPU time, 2026-10-21) and twice a second while recording. Nothing at all while
+ * 1.45 ms of GPU time, 2026-10-21) and twice a second while recording, but every frame while a
+ * frosted panel is open, whose background would lag the image round it (+0.56 ms a frame then,
+ * settings sheet open, 2026-12-21). Nothing at all while
  * [GlassRect]s are empty (Classic layout). GL thread only; created on first use. The scene's
  * light on the rims (two more passes into an 83×37 target per blur refresh, worked out at the
  * corners of a 4×4 grid per shape) costs ~0.07 ms a frame on the X14's main screen, inside the
@@ -205,7 +207,7 @@ internal class GlassBackdrop {
             GLES30.glUniform1f(radiusLoc, r.radius)
             GLES30.glUniform1f(alphaLoc, r.alpha)
             // Panels that hold text are frosted; buttons clear, so the bend shows.
-            GLES30.glUniform1f(frostLoc, if (minOf(r.right - r.left, r.bottom - r.top) > viewH * 0.16f) 1f else 0f)
+            GLES30.glUniform1f(frostLoc, if (frosted(r, viewH)) 1f else 0f)
             GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 6 * g * g)
         }
         GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
@@ -255,6 +257,12 @@ internal class GlassBackdrop {
     }
 
     companion object {
+        /**
+         * Whether shape [r] is a panel that holds text, drawn frosted over the blurred copy; the
+         * smaller ones are clear glass over the image itself.
+         */
+        fun frosted(r: GlassRect, viewH: Int) = minOf(r.right - r.left, r.bottom - r.top) > viewH * 0.16f
+
         private const val SCALE = 4
         private const val AMBIENT_SCALE = 8
         /**
