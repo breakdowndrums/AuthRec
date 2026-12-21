@@ -466,6 +466,7 @@ class CameraActivity : Activity() {
         photoRaw = prefs.getBoolean("photoRaw", false)
         haptics = prefs.getBoolean("haptics", true)
         zoomLens = prefs.getBoolean("zoomLens", true)
+        infoLevel = runCatching { InfoLevel.valueOf(prefs.getString("infoLevel", null)!!) }.getOrDefault(InfoLevel.FULL)
         lutSoften = prefs.getBoolean("lutSoften", false)
         photoNr = prefs.getInt("photoNr", 2).coerceIn(0, 3)
         photoTexture = prefs.getInt("photoTexture", 0)
@@ -522,6 +523,7 @@ class CameraActivity : Activity() {
             .putBoolean("photoRaw", photoRaw)
             .putBoolean("haptics", haptics)
             .putBoolean("zoomLens", zoomLens)
+            .putString("infoLevel", infoLevel.name)
             .putBoolean("lutSoften", lutSoften)
             .putInt("photoNr", photoNr)
             .putInt("photoTexture", photoTexture)
@@ -1161,6 +1163,23 @@ class CameraActivity : Activity() {
 
     internal fun setZoomLens(on: Boolean) {
         zoomLens = on
+        settingsChanged()
+    }
+
+    /**
+     * How much the text over the image says in Pro and Photo (owner, 2026-12-21: "Right now it spits
+     * basically everything out"). Basic: ISO and shutter. Standard: also the frame, what is recorded
+     * and EVO, without the workings (profile, gain, fps, frame time). Warnings (heat, limits, lost
+     * frames) and passing messages show at every level: a phone about to stop the clip has to say so.
+     */
+    internal enum class InfoLevel(val label: String) { OFF("Off"), BASIC("Basic"), STANDARD("Standard"), FULL("Full") }
+    internal var infoLevel = InfoLevel.FULL
+        private set
+
+    internal fun cycleInfoLevel() = setInfoLevel(InfoLevel.entries[(infoLevel.ordinal + 1) % InfoLevel.entries.size])
+
+    internal fun setInfoLevel(l: InfoLevel) {
+        infoLevel = l
         settingsChanged()
     }
 
@@ -3031,7 +3050,7 @@ class CameraActivity : Activity() {
     private fun heatNote(): String? = when {
         batteryTempC >= HOT_STOP_C -> "🌡 %.1f °C: too hot to record, let the phone cool".format(batteryTempC)
         batteryTempC >= HOT_WARN_C -> "🌡 %.1f °C: recording stops at %.0f °C".format(batteryTempC, HOT_STOP_C)
-        batteryTempC >= WARM_C -> "🌡 %.1f °C".format(batteryTempC)
+        batteryTempC >= WARM_C && (simple || infoLevel >= InfoLevel.STANDARD) -> "🌡 %.1f °C".format(batteryTempC)
         thermalStatus >= PowerManager.THERMAL_STATUS_CRITICAL -> "🌡 critical heat: too hot to record, let the phone cool"
         thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE -> "🌡 phone is throttling hard: frames will be skipped"
         thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE -> "🌡 phone is throttling (thermal status $thermalStatus)"
@@ -3598,7 +3617,8 @@ class CameraActivity : Activity() {
         ui.onStats()
         info.text = unbroken(buildString {
             heatNote()?.let { append(it) }
-            if (!simple) {
+            if (!simple && infoLevel < InfoLevel.FULL) appendBriefInfo("$fw×$fh" + if (aspect != FrameAspect.OPEN_GATE) " ${aspect.label}" else "", iso, shutter)
+            if (!simple && infoLevel == InfoLevel.FULL) {
                 if (isNotEmpty()) append("\n")
                 append("$fw×$fh" + (if (aspect != FrameAspect.OPEN_GATE) " ${aspect.label}" else "") + " · ISP source, ${ispLook.label.lowercase()} · ${profile.label} · records " +
                     (if (bakeLut) "the look" else "Log") + "\n")
@@ -3607,12 +3627,7 @@ class CameraActivity : Activity() {
                 ispRenderer?.lutInput?.takeIf { it != profile && views.getOrNull(viewIndex) is ViewEntry.CubeFile }
                     ?.let { append("\nLUT expects ${it.label}: converting from ${profile.label}") }
             }
-            recorder?.takeIf { !warmingUp && (classicUi || !simple) }?.let {
-                val secs = recordedMs() / 1000
-                if (isNotEmpty()) append("\n")
-                append("%s %d:%02d · %s".format(if (paused) "❚❚ PAUSED" else "● REC", secs / 60, secs % 60, if (bakeLut || simple) "look baked in" else "clean log"))
-                if (!simple) append(" · %d frames · %d MB · dropped %d".format(it.framesWritten, it.bytesWritten / 1_000_000, stats.droppedWhileRecording))
-            }
+            appendRecording(stats.droppedWhileRecording)
             lastResult?.let { if (isNotEmpty()) append("\n"); append(it) }
         })
     }
@@ -3956,7 +3971,8 @@ class CameraActivity : Activity() {
         ui.onStats()
         info.text = unbroken(buildString {
             heatNote()?.let { append(it) }
-            if (!simple) {
+            if (!simple && infoLevel < InfoLevel.FULL) appendBriefInfo(out, m?.iso, shutter)
+            if (!simple && infoLevel == InfoLevel.FULL) {
                 if (isNotEmpty()) append("\n")
                 // Pro records the look only with Settings → Record on Look (Simple always): said here,
                 // or Log clips come as a surprise (owner: "Pro only records Log").
@@ -3967,29 +3983,70 @@ class CameraActivity : Activity() {
                 if (stats.viewFps < stats.fps - 2) append(" · view %.0f fps".format(stats.viewFps))
                 renderer?.lutInput?.takeIf { it != profile && views.getOrNull(viewIndex) is ViewEntry.CubeFile }
                     ?.let { append("\nLUT expects ${it.label}: converting from ${profile.label}") }
-                if (capture.ae == AeMode.PRIORITY && priorityAtLimit) append("\n⚠ priority limits reached: image darker than target")
-                renderer?.takeIf { evoOn }?.let { r ->
-                    append("\nEVO " + when (r.evoMode) {
-                        Evo.Mode.OFF -> "off in Manual"
-                        Evo.Mode.HOLD -> "held %+.1f EV".format(r.evoViewEv)
-                        Evo.Mode.RUN -> "%+.1f EV".format(r.evoViewEv)
-                    })
-                    if (abs(r.evoSensorEv) > 0.01f) append(" (sensor %+.1f)".format(r.evoSensorEv))
-                    if (r.evoBlownWithout > 0.005f) append(" · blown %.0f%% → %.0f%%".format(r.evoBlownWithout * 100, r.evoBlown * 100))
-                    if (!r.sensorRangeStops.isNaN()) append(" · sensor range ≈%.1f stops".format(r.sensorRangeStops))
-                }
-                renderer?.recoverableClipFraction?.takeIf { it > 0.01f && !edrOn && edrAvailable() }
-                    ?.let { append("\n%.0f%% of the view blown out; eDR can bring it back".format(it * 100)) }
+                appendPriorityWarning()
+                appendEvoInfo()
                 if (m != null && m.shading == null) append("\nno lens shading map")
             }
-            recorder?.takeIf { !warmingUp && (classicUi || !simple) }?.let {
-                val secs = recordedMs() / 1000
-                if (isNotEmpty()) append("\n")
-                append("%s %d:%02d · %s".format(if (paused) "❚❚ PAUSED" else "● REC", secs / 60, secs % 60, if (bakeLut || simple) "look baked in" else "clean log"))
-                if (!simple) append(" · %d frames · %d MB · dropped %d".format(it.framesWritten, it.bytesWritten / 1_000_000, stats.droppedWhileRecording))
-            }
+            appendRecording(stats.droppedWhileRecording)
             lastResult?.let { if (isNotEmpty()) append("\n"); append(it) }
         })
+    }
+
+    /** The info text below Full: see [InfoLevel]. [frame]: the size that is recorded or taken. */
+    private fun StringBuilder.appendBriefInfo(frame: String, iso: Int?, shutter: String) {
+        fun line(text: String) { if (isNotEmpty()) append("\n"); append(text) }
+        if (infoLevel == InfoLevel.STANDARD) line(frame + if (photo) "" else " · records " + if (bakeLut) "the look" else "Log")
+        if (infoLevel >= InfoLevel.BASIC) line("ISO ${iso ?: "-"} · $shutter")
+        appendPriorityWarning()
+        if (infoLevel == InfoLevel.STANDARD) appendEvoInfo()
+    }
+
+    private fun StringBuilder.appendPriorityWarning() {
+        if (ispRunning || capture.ae != AeMode.PRIORITY || !priorityAtLimit) return
+        if (isNotEmpty()) append("\n")
+        append("⚠ priority limits reached: image darker than target")
+    }
+
+    /** What EVO does, and what eDR could bring back. */
+    private fun StringBuilder.appendEvoInfo() {
+        renderer?.takeIf { evoOn }?.let { r ->
+            append("\nEVO " + when (r.evoMode) {
+                Evo.Mode.OFF -> "off in Manual"
+                Evo.Mode.HOLD -> "held %+.1f EV".format(r.evoViewEv)
+                Evo.Mode.RUN -> "%+.1f EV".format(r.evoViewEv)
+            })
+            if (abs(r.evoSensorEv) > 0.01f) append(" (sensor %+.1f)".format(r.evoSensorEv))
+            if (r.evoBlownWithout > 0.005f) append(" · blown %.0f%% → %.0f%%".format(r.evoBlownWithout * 100, r.evoBlown * 100))
+            if (!r.sensorRangeStops.isNaN()) append(" · sensor range ≈%.1f stops".format(r.sensorRangeStops))
+        }
+        renderer?.recoverableClipFraction?.takeIf { it > 0.01f && !edrOn && edrAvailable() }
+            ?.let { append("\n%.0f%% of the view blown out; eDR can bring it back".format(it * 100)) }
+    }
+
+    /**
+     * The clip being recorded. Glass has the time in its REC pill, so below Standard it says nothing
+     * here unless frames get lost (owner: "off could also show frame drops (if they do happen …)").
+     */
+    private fun StringBuilder.appendRecording(dropped: Int) {
+        val rec = recorder?.takeIf { !warmingUp && (classicUi || !simple) } ?: return
+        val level = if (simple) InfoLevel.FULL else infoLevel
+        val lost = if (dropped == 1) "1 frame dropped" else "$dropped frames dropped"
+        if (!classicUi && level < InfoLevel.STANDARD) {
+            if (dropped > 0) append((if (isNotEmpty()) "\n" else "") + "⚠ $lost")
+            return
+        }
+        val secs = recordedMs() / 1000
+        if (isNotEmpty()) append("\n")
+        append("%s %d:%02d".format(if (paused) "❚❚ PAUSED" else "● REC", secs / 60, secs % 60))
+        if (level < InfoLevel.STANDARD) {
+            if (dropped > 0) append(" · ⚠ $lost")
+            return
+        }
+        append(" · " + if (bakeLut || simple) "look baked in" else "clean log")
+        if (simple) return
+        val mb = rec.bytesWritten / 1_000_000
+        if (level == InfoLevel.FULL) append(" · %d frames · %d MB · dropped %d".format(rec.framesWritten, mb, dropped))
+        else append(" · %d MB".format(mb) + if (dropped > 0) " · ⚠ $lost" else "")
     }
 
     /**
@@ -4306,6 +4363,7 @@ class CameraActivity : Activity() {
         if (extras.containsKey("photoedge")) Renderer.debugPhotoEdge = extras.getBoolean("photoedge")
         if (extras.containsKey("haptics")) setHaptics(extras.getBoolean("haptics"))
         if (extras.containsKey("zoomlens")) setZoomLens(extras.getBoolean("zoomlens"))
+        extras.getString("infolevel")?.let { v -> InfoLevel.entries.find { it.name.equals(v, ignoreCase = true) }?.let { setInfoLevel(it) } }
         if (extras.containsKey("photonr")) setPhotoNr(extras.getInt("photonr"))
         if (extras.containsKey("photonrold")) Renderer.debugPhotoNrOld = extras.getBoolean("photonrold")
         if (extras.containsKey("photodemosaic")) Renderer.debugPhotoDemosaic = extras.getBoolean("photodemosaic")
