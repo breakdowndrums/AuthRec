@@ -27,6 +27,10 @@ import android.text.TextPaint
 import android.text.TextUtils
 import android.text.method.LinkMovementMethod
 import android.text.style.ClickableSpan
+import android.transition.ChangeBounds
+import android.transition.Fade
+import android.transition.TransitionManager
+import android.transition.TransitionSet
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.OrientationEventListener
@@ -36,6 +40,7 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.ViewOutlineProvider
 import android.view.WindowInsets
+import android.view.WindowInsetsAnimation
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
@@ -129,6 +134,8 @@ class LookGenActivity : Activity() {
     private lateinit var words: EditText
     private lateinit var makeButton: TextView
     private lateinit var ideasView: View
+    /** The page's part under the field: the ideas and the Make button. */
+    private lateinit var wordsMore: View
     private lateinit var workBox: LinearLayout
     private lateinit var cancelButton: View
     private lateinit var workText: TextView
@@ -136,6 +143,17 @@ class LookGenActivity : Activity() {
     private lateinit var resultText: TextView
     private lateinit var modelRow: View
     private lateinit var modelRowText: TextView
+
+    /**
+     * Typing the words in landscape: the keyboard leaves a strip about 140 dp high, which the title
+     * row and the tabs filled, with the field scrolled out below them. While it's up only the field
+     * shows, with a Make button beside it ([typingMake]), in a wide panel right above the keyboard;
+     * [typingHides] steps aside. Upright there is room for everything, and nothing changes.
+     */
+    private var typing = false
+    private lateinit var typingMake: TextView
+    private lateinit var typingHides: List<View>
+    private var keyboardUp = false
 
     // ---- The frame ----
     private var source: IntArray? = null
@@ -179,7 +197,7 @@ class LookGenActivity : Activity() {
         }
         arrange()
         if (android.os.Build.VERSION.SDK_INT >= 33) {
-            onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) { leave() }
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) { back() }
         }
         val samplePath = intent.getStringExtra(LookEditorActivity.EXTRA_SAMPLE)
         samplePath?.let { BitmapFactory.decodeFile(it) }?.let { setSample(it, intent.getIntExtra(LookEditorActivity.EXTRA_TURN, 0)) }
@@ -216,7 +234,29 @@ class LookGenActivity : Activity() {
     }
 
     @Deprecated("Deprecated in Java")
-    override fun onBackPressed() = leave()
+    override fun onBackPressed() = back()
+
+    /** Back closes the keyboard first, then the screen. */
+    private fun back() = if (keyboardUp) hideKeyboard() else leave()
+
+    /** While typing in landscape a tap beside the field and its button closes the keyboard, and does nothing else. */
+    private var closingTap = false
+
+    override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+            closingTap = typing && listOf(words, typingMake).none { v ->
+                val r = android.graphics.Rect()
+                v.getGlobalVisibleRect(r) && r.apply { inset(-dp(8), -dp(8)) }.contains(e.x.toInt(), e.y.toInt())
+            }
+            if (closingTap) hideKeyboard()
+        }
+        return closingTap || super.dispatchTouchEvent(e)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        root.requestApplyInsets()  // a dialog's keyboard isn't this screen's: see the insets listener
+    }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
@@ -347,12 +387,16 @@ class LookGenActivity : Activity() {
             it.addView(modelRowText, 0, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
 
-        val body = LinearLayout(this).apply {
+        val below = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(pager, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(workBox, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(12) })
             addView(resultText, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
             addView(modelRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(pager, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(below, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
         scroll = ScrollView(this).apply {
             isVerticalFadingEdgeEnabled = true
@@ -361,18 +405,20 @@ class LookGenActivity : Activity() {
             addView(body, ViewGroup.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
 
+        val tabRow = FrameLayout(this).apply { addView(tabs, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER_HORIZONTAL)) }
+        typingHides = listOf(pictureBox, header, tabRow, wordsMore, below)
         panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GlassDrawable(dp(24).toFloat(), solid = true).apply { baseColor = 0x8C101418.toInt() }
             setPadding(dp(12), dp(10), dp(12), dp(10))
             isClickable = true
             addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            addView(FrameLayout(this@LookGenActivity).apply { addView(tabs, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER_HORIZONTAL)) },
-                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+            addView(tabRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
             addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = dp(10) })
         }
 
         frame = LinearLayout(this).apply {
+            clipToPadding = false  // on the way into the typing layout: not cut where the keyboard is yet to be
             addView(pictureBox)
             addView(panel)
         }
@@ -384,11 +430,19 @@ class LookGenActivity : Activity() {
             // Clear of the camera cut-out, and above the keyboard while the words are typed.
             setOnApplyWindowInsetsListener { _, insets ->
                 val cut = insets.getInsets(WindowInsets.Type.displayCutout())
-                val ime = insets.getInsets(WindowInsets.Type.ime()).bottom
+                // (Only this window's own keyboard: under a dialog that has one the screen stays as it is.)
+                val ime = if (hasWindowFocus()) insets.getInsets(WindowInsets.Type.ime()).bottom else 0
+                keyboardUp = ime > 0
+                setTyping(keyboardUp && words.hasFocus() && !upright())
                 frame.setPadding(cut.left, cut.top, cut.right, maxOf(cut.bottom, ime))
                 insets
             }
         }
+        // Asks for nothing but the timing: with a callback the insets above come as the keyboard starts
+        // to close, not once it has gone, so the screen comes back together with its slide.
+        root.setWindowInsetsAnimationCallback(object : WindowInsetsAnimation.Callback(DISPATCH_MODE_STOP) {
+            override fun onProgress(insets: WindowInsets, running: MutableList<WindowInsetsAnimation>) = insets
+        })
         setContentView(root)
         showTab(0, animate = false)
         showResult()
@@ -425,11 +479,24 @@ class LookGenActivity : Activity() {
                 if (action == EditorInfo.IME_ACTION_GO) { make(); true } else false
             }
         }
-        addView(words, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        typingMake = kit.button("Make the look") { make() }.apply {
+            kit.setOn(this, true)
+            visibility = View.GONE
+        }
+        addView(LinearLayout(this@LookGenActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(words, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(typingMake, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) })
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         ideasView = ideas()
-        addView(ideasView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
         makeButton = kit.button("Make the look") { make() }.apply { kit.setOn(this, true) }
-        addView(makeButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        wordsMore = LinearLayout(this@LookGenActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(ideasView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+            addView(makeButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        }
+        addView(wordsMore, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
     }
 
     /** A few descriptions to start from: a tap puts one in the field. */
@@ -463,11 +530,40 @@ class LookGenActivity : Activity() {
         addView(kit.action("Pick a picture") { pickPicture() }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
     }
 
-    /** Picture beside the panel in landscape, above it upright (as in the editor). */
+    private fun upright() = windowManager.currentWindowMetrics.bounds.let { it.height() > it.width() }
+
+    /** Into and out of the typing layout ([typing]), together with the keyboard's own slide. */
+    private fun setTyping(on: Boolean) {
+        if (on == typing) return
+        typing = on
+        TransitionManager.beginDelayedTransition(frame, TransitionSet().apply {
+            ordering = TransitionSet.ORDERING_TOGETHER
+            addTransition(Fade(Fade.OUT).setDuration(90))
+            addTransition(ChangeBounds().setDuration(220))
+            addTransition(Fade(Fade.IN).setStartDelay(90).setDuration(160))
+        })
+        typingHides.forEach { it.visibility = if (on) View.GONE else View.VISIBLE }
+        // (The other page keeps its room under this one otherwise.)
+        pages[1].visibility = if (on) View.GONE else if (tab == 1) View.VISIBLE else View.INVISIBLE
+        typingMake.visibility = if (on) View.VISIBLE else View.GONE
+        if (on) scroll.scrollTo(0, 0)
+        arrange()
+    }
+
+    /** Picture beside the panel in landscape, above it upright (as in the editor); see [typing]. */
     private fun arrange() {
         val size = windowManager.currentWindowMetrics.bounds
-        val upright = size.height() > size.width()
+        val upright = upright()
         val m = dp(10)
+        // (The gap under the tabs, which aren't there while typing.)
+        scroll.layoutParams = (scroll.layoutParams as LinearLayout.LayoutParams).apply { topMargin = if (typing) 0 else dp(10) }
+        if (typing) {
+            frame.orientation = LinearLayout.HORIZONTAL
+            frame.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            panel.layoutParams = LinearLayout.LayoutParams(minOf(size.width() - 2 * m, dp(720)), WRAP_CONTENT).apply { setMargins(m, dp(6), m, dp(6)) }
+            frame.requestLayout()
+            return
+        }
         frame.orientation = if (upright) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
         if (upright) {
             pictureBox.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { setMargins(m, m, m, 0) }
@@ -605,9 +701,11 @@ class LookGenActivity : Activity() {
         ideasView.visibility = words.visibility
         makeButton.visibility = words.visibility
         val busy = job != null && job != Job.PRELOAD
-        makeButton.isEnabled = !busy
+        listOf(makeButton, typingMake).forEach {
+            it.isEnabled = !busy
+            it.alpha = if (busy) 0.45f else 1f
+        }
         cancelButton.visibility = if (job == Job.CHECK || job == Job.IMPORT) View.GONE else View.VISIBLE
-        makeButton.alpha = if (busy) 0.45f else 1f
         modelRowText.text = if (ready) "Look model · ${ModelStore.gb(store.file.length())} on the phone" else "About the look model"
     }
 
