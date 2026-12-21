@@ -302,15 +302,17 @@ def chart():
     return img
 
 
-def photo(name, top=0.5):
-    """A photograph (photos/, see SOURCES.md there) as scene light: its sRGB picture with the plain
-    look undone, so the app's Rec.709 look shows it exactly as the file. Cut to 16:9; [top]: where
-    the cut sits, 0 = the picture's top, 1 = its bottom."""
+def photo(*parts):
+    """Photographs (photos/, see SOURCES.md there) as scene light: the sRGB picture with the plain
+    look undone, so the app's Rec.709 look shows it exactly as the file. Each part is a file name
+    and the box cut from it (left, top, right, bottom in its pixels); the parts stand side by side,
+    sharing the frame's width equally."""
     def scene():
-        im = Image.open(Path(__file__).parent / "photos" / name).convert("RGB")
-        h = round(im.width * H / W)
-        y0 = round((im.height - h) * top)
-        im = im.crop((0, y0, im.width, y0 + h)).resize((W, H), Image.LANCZOS)
+        im = Image.new("RGB", (W, H))
+        w = W // len(parts)
+        for i, (name, box) in enumerate(parts):
+            part = Image.open(Path(__file__).parent / "photos" / name).convert("RGB")
+            im.paste(part.crop(box).resize((w, H), Image.LANCZOS), (i * w, 0))
         f = np.clip(np.asarray(im, np.float32) / 255, 0, 1)
         f = np.where(f <= 0.04045, f / 12.92, ((f + 0.055) / 1.055) ** 2.4)   # sRGB decode: what the filmic curve put out
         f = np.clip(f, 0, 0.985)
@@ -322,7 +324,10 @@ def photo(name, top=0.5):
 
 # In the app: two photographs and two painted scenes (owner, 2026-12-21). The other painted ones
 # (daylight, skin, interior) stay here for `--all`.
-SCENES = [("1-daylight", photo("medicine-bow.jpg")), ("2-portrait", photo("mother-nature-summer.jpg", top=0.1)),
+SCENES = [("1-daylight", photo(("medicine-bow.jpg", (0, 100, 1920, 1180)))),
+          # Two people, two skins, a grey shutter and a white shirt beside dark leaves and a black dress
+          # (owner, 2026-12-21, of the first portrait: "very orange-yellow heavy, even on the skintones").
+          ("2-portrait", photo(("sitting-and-smiling.jpg", (533, 100, 1386, 1060)), ("brunette-woman-portrait.jpg", (491, 40, 1469, 1140)))),
           ("3-night-street", night), ("4-chart", chart)]
 PAINTED = [("5-painted-daylight", daylight), ("6-painted-skin-tones", skin), ("7-painted-interior", interior)]
 
