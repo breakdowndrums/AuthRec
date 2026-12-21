@@ -528,6 +528,8 @@ internal class SheetPager(context: Context) : android.widget.FrameLayout(context
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        // A sheet of a fixed height (the Looks sheet): the pages fill it.
+        if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) return
         val page = current ?: return
         targetHeight = page.measuredHeight
         setMeasuredDimension(measuredWidth, if (f < 1f) (fromHeight + (targetHeight - fromHeight) * f + 0.5f).toInt() else targetHeight)

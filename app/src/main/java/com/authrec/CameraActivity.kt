@@ -107,6 +107,15 @@ class CameraActivity : Activity() {
     /** Named settings at the top of the Look menu (see [Profile]). */
     internal var profiles: List<Profile> = emptyList()
         private set
+    /**
+     * Looks, LUTs and profiles stored away ("look:<label>", "profile:<name>"; pref `shelved`): out
+     * of the everyday lists, on the Shelf (Glass: the Looks sheet's second tab; Classic: the look
+     * menu's "Stored away"). Only the lists leave them out: they stay in [views] and [profiles],
+     * so a profile whose look is stored away opens as before (owner, 2026-12-21: "You dont have to
+     * delete the look but it wont clutter your selection either").
+     */
+    internal var shelved: Set<String> = emptySet()
+        private set
     internal var codec = VideoCodec.HEVC_10
         private set
     internal var bitrateMbps = 150
@@ -443,6 +452,7 @@ class CameraActivity : Activity() {
 
     private fun loadPrefs() {
         profiles = Profile.load(prefs)
+        shelved = prefs.getStringSet("shelved", emptySet())!!.toSet()
         simple = prefs.getBoolean("simple", true)
         photo = !simple && prefs.getBoolean("photo", false)
         photoRaw = prefs.getBoolean("photoRaw", false)
@@ -1977,8 +1987,48 @@ class CameraActivity : Activity() {
     // No keyboard at first: in landscape it covers the dialog's buttons (Delete).
     internal fun promptEditProfile(p: Profile) = askProfileName("Rename \"${p.name}\"",
         "Or share it as a file (its look goes with it; whoever imports it keeps their own video format), or delete it.", p.name, "Rename",
-        extras = listOf("Share" to { shareProfile(p) }, "Delete" to { deleteProfile(p) }),
+        extras = listOf("Share" to { shareProfile(p) }, (if (isShelved(p)) "Bring back" else "Store away") to { setShelved(p, !isShelved(p)) },
+            "Delete" to { deleteProfile(p) }),
         keyboard = false) { renameProfile(p, it) }
+
+    internal fun isShelved(v: ViewEntry) = "look:${v.label}" in shelved
+    internal fun isShelved(p: Profile) = "profile:${p.name}" in shelved
+    internal fun setShelved(v: ViewEntry, on: Boolean) = setShelved("look:${v.label}", plainName(v), on)
+    internal fun setShelved(p: Profile, on: Boolean) = setShelved("profile:${p.name}", p.name, on)
+
+    private fun setShelved(key: String, name: String, on: Boolean) {
+        if ((key in shelved) == on) return
+        saveShelved(if (on) shelved + key else shelved - key)
+        note(if (on) "\"$name\" stored away" else "\"$name\" back in the list")
+        updateUi()
+    }
+
+    private fun saveShelved(keys: Set<String>) {
+        shelved = keys
+        prefs.edit().putStringSet("shelved", keys).apply()
+    }
+
+    /**
+     * Hold a look or LUT in Glass's lists: store it away or bring it back; the user's own can
+     * also be deleted from here (that asks again, in [promptDeleteView]).
+     */
+    internal fun promptView(v: ViewEntry) {
+        val name = plainName(v)
+        val stored = isShelved(v)
+        val message = if (stored) "Stored away. Bring it back to put it in the list again."
+            else "Store it away: it leaves the list and waits on the Shelf. Profiles that use it keep working."
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(20), dp(24), dp(4))
+            addView(kit.label(name, 18f).apply { typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL) })
+            addView(kit.label(message, 13f, dim = true), LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        }
+        GlassDialog.show(this, kit, content, listOfNotNull(
+            if (deletable(v)) GlassDialog.Action("Delete…", danger = true) { promptDeleteView(v) } else null,
+            GlassDialog.Action("Cancel"),
+            GlassDialog.Action(if (stored) "Bring back" else "Store away", main = true) { setShelved(v, !stored) },
+        ), turn = ui.heldTurn)
+    }
 
     /** A look made in the editor or an imported LUT: the user's to delete (Log and the built-in looks aren't). */
     internal fun deletable(v: ViewEntry) = v is ViewEntry.UserLook || v is ViewEntry.CubeFile
@@ -2033,6 +2083,7 @@ class CameraActivity : Activity() {
         val name = plainName(v)
         if (file.exists() && !file.delete()) return note("\"$name\" couldn't be deleted")
         if (v is ViewEntry.CubeFile) prefs.edit().remove("lutInput:${file.name}").apply()
+        saveShelved(shelved - "look:${v.label}")
         // The look in use stays; if it was this one, the first built-in look takes over.
         val current = views.getOrNull(viewIndex)?.label
         refreshViews(selectLabel = current.takeIf { it != v.label })
@@ -2105,12 +2156,14 @@ class CameraActivity : Activity() {
         if (profiles.any { it !== p && it.name.equals(name, ignoreCase = true) }) return note("There's already a profile called \"$name\"")
         profiles = profiles.map { if (it === p) it.copy(name = name) else it }
         Profile.save(prefs, profiles)
+        if (isShelved(p)) saveShelved(shelved - "profile:${p.name}" + "profile:$name")
         note("Profile renamed to \"$name\"")
     }
 
     private fun deleteProfile(p: Profile) {
         profiles = profiles.filter { it !== p }
         Profile.save(prefs, profiles)
+        saveShelved(shelved - "profile:${p.name}")
         note("Profile \"${p.name}\" deleted")
     }
 
@@ -2185,12 +2238,12 @@ class CameraActivity : Activity() {
         val free = profilesUsable()
         val now = snapshotProfile("")
         // A heading, not a choice: small and grey (disabled alone, it looked like any other item).
-        if (profiles.isNotEmpty()) menu.menu.add(PROFILE_GROUP, PROFILE_HEADER, 0, android.text.SpannableString("PROFILES").apply {
+        if (profiles.any { !isShelved(it) }) menu.menu.add(PROFILE_GROUP, PROFILE_HEADER, 0, android.text.SpannableString("PROFILES").apply {
             setSpan(android.text.style.RelativeSizeSpan(0.75f), 0, length, 0)
             setSpan(android.text.style.ForegroundColorSpan(Color.GRAY), 0, length, 0)
         }).isEnabled = false
         profiles.forEachIndexed { i, p ->
-            menu.menu.add(PROFILE_GROUP, PROFILE_BASE + i, 1 + i, (if (p.sameSettings(now)) "● " else "") + p.name).isEnabled = free
+            if (!isShelved(p)) menu.menu.add(PROFILE_GROUP, PROFILE_BASE + i, 1 + i, (if (p.sameSettings(now)) "● " else "") + p.name).isEnabled = free
         }
         menu.menu.add(PROFILE_GROUP, PROFILE_SAVE, 1 + profiles.size, "Save current as profile…")
         if (profiles.isNotEmpty()) {
@@ -2202,7 +2255,7 @@ class CameraActivity : Activity() {
         menu.menu.add(PROFILE_GROUP, PROFILE_IMPORT, 4 + profiles.size, "Import a preset file…")
         val first = 5 + profiles.size  // the looks' place in the menu, after the profiles
         views.forEachIndexed { i, v ->
-            if (simple && v is ViewEntry.LogView) return@forEachIndexed
+            if ((simple && v is ViewEntry.LogView) || isShelved(v)) return@forEachIndexed
             val group = when (v) {
                 ViewEntry.LogView -> 0
                 is ViewEntry.BuiltIn -> 1
@@ -2227,8 +2280,25 @@ class CameraActivity : Activity() {
             val sub = menu.menu.addSubMenu(6, VIEW_DELETE_MENU, first + views.size + 2, "Delete a look or LUT ▸")
             own.forEachIndexed { i, v -> sub.add(PROFILE_EDIT_GROUP, VIEW_DELETE_BASE + i, i, v.label) }
         }
+        // The Shelf: what's stored away is used from here, and things go in and out (Glass: the
+        // Looks sheet's Shelf tab, and holding an entry).
+        val stored = profiles.filter { isShelved(it) }.map { it.name to { if (free) applyProfile(it) } } +
+            views.withIndex().filter { (_, v) -> isShelved(v) && !(simple && v is ViewEntry.LogView) }.map { (i, v) -> v.label to { selectView(i) } }
+        val storable = profiles.filter { !isShelved(it) }.map { it.name to { setShelved(it, true) } } +
+            views.filter { !isShelved(it) && !(simple && it is ViewEntry.LogView) }.map { v -> v.label to { setShelved(v, true) } }
+        val returnable = profiles.filter { isShelved(it) }.map { it.name to { setShelved(it, false) } } +
+            views.filter { isShelved(it) }.map { v -> v.label to { setShelved(v, false) } }
+        val shelfMenus = listOf("Stored away ▸" to stored, "Store one away ▸" to storable, "Bring one back ▸" to returnable)
+        shelfMenus.forEachIndexed { m, (title, items) ->
+            if (items.isEmpty()) return@forEachIndexed
+            val sub = menu.menu.addSubMenu(7, SHELF_MENU + m, first + views.size + 3 + m, title)
+            items.forEachIndexed { i, (name, _) -> sub.add(PROFILE_EDIT_GROUP, SHELF_BASE + m * 1000 + i, i, name) }
+        }
         menu.setOnMenuItemClickListener { item ->
             when {
+                item.itemId in SHELF_MENU until SHELF_MENU + 3 -> return@setOnMenuItemClickListener false
+                item.itemId in SHELF_BASE until SHELF_BASE + 3000 ->
+                    shelfMenus[(item.itemId - SHELF_BASE) / 1000].second.getOrNull((item.itemId - SHELF_BASE) % 1000)?.second?.invoke()
                 item.itemId == LUT_INPUT_MENU || item.itemId == PROFILE_EDIT_MENU || item.itemId == PROFILE_SHARE_MENU || item.itemId == VIEW_DELETE_MENU ->
                     return@setOnMenuItemClickListener false // opens the submenu
                 item.itemId == PROFILE_SAVE -> promptSaveProfile()
@@ -4299,5 +4369,7 @@ class CameraActivity : Activity() {
         private const val VIEW_DELETE_MENU = 11_005
         private const val VIEW_DELETE_BASE = 15_000
         private const val MAKE_LOOK_ITEM = 11_006
+        private const val SHELF_MENU = 11_010
+        private const val SHELF_BASE = 16_000
     }
 }
