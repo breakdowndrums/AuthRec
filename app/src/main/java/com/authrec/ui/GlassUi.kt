@@ -912,7 +912,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         }
         // Wide enough for what another lens shows there, so the row keeps its place across a lens change.
         steadyWidth(isoChip, "0000")
-        steadyWidth(focusChip, "Auto", "Locked", "Fixed")
+        steadyWidth(focusChip, "Auto", "Fixed")
     }
 
     /** [chip] never narrower than any of [values] needs under its caption (see [setCaption]). */
@@ -1044,7 +1044,9 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         tightenProBar(true)
         place(proBarScroll, WRAP_CONTENT, WRAP_CONTENT, bottom or centreH, left = a.dp(4), right = a.dp(4), bottom = below + a.dp(10))
         val aboveBar = below + a.dp(76)
-        for (p in listOf(aePanel, isoPanel, shutterPanel, wbPanel, fpsPanel)) place(p, WRAP_CONTENT, WRAP_CONTENT, bottom or centreH, bottom = aboveBar)
+        // Clear of the screen's sides, as the sheets are (Exposure is as wide as it may be).
+        for (p in listOf(aePanel, isoPanel, shutterPanel, wbPanel, fpsPanel)) place(p, WRAP_CONTENT, WRAP_CONTENT, bottom or centreH,
+            left = a.dp(12), right = a.dp(12), bottom = aboveBar)
         dialViews.forEach { it.layoutParams = (it.layoutParams as LinearLayout.LayoutParams).apply { width = w - a.dp(64) } }
         place(a.focusBar, (w * 0.88f).toInt(), WRAP_CONTENT, bottom or centreH, bottom = aboveBar)
         place(a.priorityPanel, WRAP_CONTENT, WRAP_CONTENT, bottom or centreH, bottom = aboveBar + a.dp(130))
@@ -1945,6 +1947,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     override fun update() {
         // After this pass's layout: a panel that closed lays nothing out.
         controls.post { fadeCoveredInfo() }
+        a.syncBack()
         val recording = a.recording
         val busy = recording || a.stopping || a.warmingUp || a.photoBusy
         recordButton.photo = a.photo
@@ -2117,9 +2120,9 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         val manual = a.capture.ae == AeMode.MANUAL
         // (Before a lens's first frame there is no metadata: the row showed Manual's stored values,
         // "400" and "1/60", as if metered.)
-        a.camera?.latestMeta?.let { meta ->
-            meteredIso = meta.iso
-            meta.exposureNs.takeIf { it > 0 }?.let { meteredNs = it }
+        a.metered()?.let { (iso, ns) ->
+            meteredIso = iso
+            meteredNs = ns
         }
         val iso = if (manual) a.capture.iso else meteredIso ?: a.capture.iso
         val ns = if (manual) a.capture.exposureNs else meteredNs ?: a.capture.exposureNs
@@ -2227,6 +2230,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             else -> null
         }?.let { if (it.visibility != View.VISIBLE) toggle(it) }
     }
+
+    override val panelOpen get() = panels.any { it.visibility == View.VISIBLE }
 
     override fun dismissPanels(): Boolean {
         var closed = false

@@ -21,6 +21,9 @@ internal interface CameraUi {
     /** Closes an open panel or sheet; true if one was open (a tap on the image then does only that). */
     fun dismissPanels(): Boolean
 
+    /** A panel or sheet is open: what Back closes first ([CameraActivity.syncBack]). */
+    val panelOpen: Boolean
+
     /** A one-off suggestion with one action (e.g. the eDR hint); [onClose] runs either way. */
     fun showHint(text: String, action: String, onAction: () -> Unit, onClose: () -> Unit = {})
 

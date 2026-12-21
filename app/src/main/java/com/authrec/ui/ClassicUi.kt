@@ -65,6 +65,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
     private val snapButton = kit.button("◉ Snap") { a.takeSnap() }
     private val adjustButton = kit.button("Adjust") {
         adjustPanel.visibility = if (adjustPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        a.syncBack()
     }
     private val fpsButton = kit.button("") { a.cycleFps() }
     private val codecButton = kit.button("") { a.cycleCodec() }
@@ -257,6 +258,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
     }
 
     override fun update() {
+        a.syncBack()
         val recording = a.recording
         recButton.text = when {
             a.stopping || a.photoBusy -> "Saving…"
@@ -400,6 +402,8 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
         // EVO's shift changes by itself.
         evoButton.text = evoText()
     }
+
+    override val panelOpen get() = adjustPanel.visibility == View.VISIBLE || a.priorityPanel.visibility == View.VISIBLE
 
     override fun dismissPanels(): Boolean {
         if (adjustPanel.visibility != View.VISIBLE) return false

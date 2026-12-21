@@ -961,7 +961,8 @@ class CameraActivity : Activity() {
         focusLabel.text = "MF  " + if (d < 0.05f) "∞" else "%.2f m".format(1 / d)
     }
 
-    internal fun hasAfLens() = (camera?.info?.minFocusDiopters ?: 1f) > 0f
+    internal fun hasAfLens() = (camera?.info?.minFocusDiopters
+        ?: ispCamera?.characteristics?.get(android.hardware.camera2.CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 1f) > 0f
 
     /** Manual focus (Pro, on a lens that can focus): the focus bar and peaking show. */
     internal val manualFocus get() = capture.af == AfMode.MANUAL && !simple && hasAfLens()
@@ -1362,16 +1363,47 @@ class CameraActivity : Activity() {
     }
 
 
+    /** Closes whatever panel is open; false when none was. */
+    private fun closePanels(): Boolean {
+        // By what shows, not by [priorityPanelOpen]: Glass keeps that while its Exposure panel is
+        // closed, and the next tap on the image was taken for closing it.
+        val limits = priorityPanel.visibility == View.VISIBLE
+        if (!ui.dismissPanels() && !limits) return false
+        priorityPanelOpen = false
+        updateUi()
+        return true
+    }
+
+    private var backCloses: android.window.OnBackInvokedCallback? = null
+
+    /**
+     * With a panel open Back closes it; it used to leave the app (and end a clip). The callback is
+     * there only while one is open, so Back is the system's own otherwise.
+     */
+    internal fun syncBack() {
+        if (android.os.Build.VERSION.SDK_INT < 33 || !::ui.isInitialized) return
+        val open = ui.panelOpen
+        if (open == (backCloses != null)) return
+        if (open) backCloses = android.window.OnBackInvokedCallback { closePanels() }.also {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, it)
+        } else {
+            backCloses?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
+            backCloses = null
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (::ui.isInitialized && closePanels()) return
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
+    }
+
     // ---- Focus ----
 
     private fun onPreviewTap(x: Float, y: Float, lock: Boolean) {
         // A tap on the image first dismisses any open panel.
-        val closed = ui.dismissPanels()
-        if (priorityPanelOpen || closed) {
-            priorityPanelOpen = false
-            updateUi()
-            return
-        }
+        if (closePanels()) return
         val (_, _, vh) = surface ?: return
         val place = viewPlace() ?: return
         if (capture.af == AfMode.MANUAL && !simple) return
@@ -3632,6 +3664,13 @@ class CameraActivity : Activity() {
         updateUi()
     }
 
+    /** ISO and shutter (ns) the ISP source's camera last used: it isn't [camera], so it has no `latestMeta`. */
+    private var ispMetered: Pair<Int, Long>? = null
+
+    /** ISO and shutter (ns) as the camera meters them; null until the lens's first frame. */
+    internal fun metered(): Pair<Int, Long>? =
+        if (ispRunning) ispMetered else camera?.latestMeta?.takeIf { it.exposureNs > 0 }?.let { it.iso to it.exposureNs }
+
     private fun showIspStats(stats: IspRenderer.Stats) {
         val cam = ispCamera ?: return
         val result = cam.latestResult
@@ -3641,6 +3680,8 @@ class CameraActivity : Activity() {
         exposureSlider.warn = false
         droppedFrames = stats.droppedWhileRecording
         lastEffectiveIso = iso
+        ispMetered = result?.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME)?.takeIf { it > 0 }
+            ?.let { ns -> iso?.let { it to ns } }
         ui.onStats()
         info.text = unbroken(buildString {
             heatNote()?.let { append(it) }
