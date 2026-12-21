@@ -303,14 +303,14 @@ internal class GlassBackdrop {
          * on a pane bend nothing (1.0.0); 1 = a pane's ends domed like a drop's, a line near an
          * end bows (hand-tuned: no glass of a believable thickness does that); 2 = round
          * controls on a pane are lenses in it (`GlassRect.pane`); 3 = both; 4 = refraction worked
-         * out from the control's size (`refracted` in the shader), with those lenses (to ship:
+         * out from the control's size (`refracted` in the shader), with those lenses (what ships:
          * the owner picked 3 and asked for it to be worked out, "isnt it 'physics'?"). There a
          * line that crosses a straight edge squarely stays straight, as behind real glass; it
          * curves at corners and through the lenses. GPU time on the X14 against 0: the same with
          * a hint up (3.83 / 3.86 ms a frame, 3: 4.06), +0.16 ms with the settings sheet open
          * (4.09 / 3.93, 3: 4.27). adb `--ei glassbend N`.
          */
-        @Volatile var bendStyle = 0
+        @Volatile var bendStyle = 4
         /**
          * The glass's size for [bendStyle] 4 (the shader's `refracted`). Physics: the index 1.5,
          * Snell's law at the surface, the straight path from there down to the image. Chosen, to
