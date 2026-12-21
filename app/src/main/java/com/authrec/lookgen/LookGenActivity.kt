@@ -434,7 +434,9 @@ class LookGenActivity : Activity() {
                 val ime = if (hasWindowFocus()) insets.getInsets(WindowInsets.Type.ime()).bottom else 0
                 keyboardUp = ime > 0
                 setTyping(keyboardUp && words.hasFocus() && !upright())
-                frame.setPadding(cut.left, cut.top, cut.right, maxOf(cut.bottom, ime))
+                // (Typing: as much room on the side without the cut-out, so the panel is centred over the keyboard.)
+                val side = maxOf(cut.left, cut.right)
+                frame.setPadding(if (typing) side else cut.left, cut.top, if (typing) side else cut.right, maxOf(cut.bottom, ime))
                 insets
             }
         }
