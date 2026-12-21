@@ -800,6 +800,15 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
                 marginEnd = a.dp(if (tight) 2 else 4)
             }
         }
+        // Wide enough for what another lens shows there, so the row keeps its place across a lens change.
+        steadyWidth(isoChip, "0000")
+        steadyWidth(focusChip, "Auto", "Locked", "Fixed")
+    }
+
+    /** [chip] never narrower than any of [values] needs under its caption (see [setCaption]). */
+    private fun steadyWidth(chip: Button, vararg values: String) {
+        val bold = android.graphics.Paint(chip.paint).apply { typeface = Typeface.create(chip.typeface, Typeface.BOLD) }
+        chip.minWidth = kotlin.math.ceil(values.maxOf { bold.measureText(it) }).toInt() + chip.paddingLeft + chip.paddingRight
     }
 
     private fun arrangeLandscape() {
@@ -1873,9 +1882,14 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         tintLabel.text = "Tint %+d".format(a.wbTint)
         if (warmthBar.progress != a.wbWarmth + 100) warmthBar.progress = a.wbWarmth + 100
         if (tintBar.progress != a.wbTint + 100) tintBar.progress = a.wbTint + 100
-        focusChip.visibility = if (a.hasAfLens()) View.VISIBLE else View.GONE
-        setCaption(focusChip, a.afLabel().removePrefix("AF: ").let { if (it == "MF") "Manual" else it })
-        kit.setOn(focusChip, a.capture.af == AfMode.MANUAL)
+        // On a lens without focus (the X14's 0.6x) it stays, dimmed: gone, the row closed up and moved
+        // while the picture, held for the lens change, still had the old row's glass in it (owner,
+        // 2026-12-21: "the pills overlay eachother for a frame or two").
+        val focuses = a.hasAfLens()
+        setCaption(focusChip, if (focuses) a.afLabel().removePrefix("AF: ").let { if (it == "MF") "Manual" else it } else "Fixed")
+        focusChip.isEnabled = focuses
+        focusChip.alpha = if (focuses) 1f else 0.45f
+        kit.setOn(focusChip, focuses && a.capture.af == AfMode.MANUAL)
         setCaption(fpsChip, "${a.capture.fps}")
         fpsChip.visibility = if (a.photo) View.GONE else View.VISIBLE
         fpsRow.second(fpsOptions.indexOf(a.capture.fps))
@@ -1922,11 +1936,20 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     }
 
     /** ISO / shutter chips and dials: the camera's own values while auto exposure runs. */
+    /** The camera's ISO and shutter as last shown: kept until a lens just opened reports its own. */
+    private var meteredIso: Int? = null
+    private var meteredNs: Long? = null
+
     private fun updateExposureValues() {
         val manual = a.capture.ae == AeMode.MANUAL
-        val meta = a.camera?.latestMeta
-        val iso = if (manual) a.capture.iso else meta?.iso ?: a.capture.iso
-        val ns = if (manual) a.capture.exposureNs else meta?.exposureNs?.takeIf { it > 0 } ?: a.capture.exposureNs
+        // (Before a lens's first frame there is no metadata: the row showed Manual's stored values,
+        // "400" and "1/60", as if metered.)
+        a.camera?.latestMeta?.let { meta ->
+            meteredIso = meta.iso
+            meta.exposureNs.takeIf { it > 0 }?.let { meteredNs = it }
+        }
+        val iso = if (manual) a.capture.iso else meteredIso ?: a.capture.iso
+        val ns = if (manual) a.capture.exposureNs else meteredNs ?: a.capture.exposureNs
         val effective = a.lastEffectiveIso
         setCaption(isoChip, "$iso", auto = !manual)
         isoTitle.text = if (effective != null && effective > iso * 1.4) "ISO  ·  ≈${a.isoText(effective)} with gain" else "ISO"
