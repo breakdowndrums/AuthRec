@@ -876,3 +876,128 @@ internal class DialBar(context: Context, private val neutral: Int) : SeekBar(con
         return true
     }
 }
+
+/**
+ * A part of a panel that opens and closes by growing from nothing to its content's height
+ * (the Exposure panel's limits). The panel is laid out again each frame, so its frosted
+ * rectangle follows, as with [SheetPager]. In a panel anchored by its bottom edge that edge
+ * stays put and the panel grows upwards.
+ */
+internal class Reveal(context: Context, private val content: View) : android.widget.FrameLayout(context) {
+    private var f = 0f
+    private var anim: ValueAnimator? = null
+    var open = false
+        private set
+
+    init {
+        addView(content, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+        content.visibility = View.INVISIBLE
+    }
+
+    fun set(open: Boolean, animate: Boolean) {
+        if (open == this.open) return
+        this.open = open
+        anim?.cancel()
+        val to = if (open) 1f else 0f
+        if (!animate || !isAttachedToWindow) return step(to)
+        anim = ValueAnimator.ofFloat(f, to).apply {
+            duration = 260
+            interpolator = android.view.animation.DecelerateInterpolator(1.6f)
+            addUpdateListener { step(it.animatedValue as Float) }
+            start()
+        }
+    }
+
+    private fun step(v: Float) {
+        f = v
+        // Closed it keeps its place at no height (not GONE): its width still counts, so the
+        // panel is as wide open as closed.
+        content.visibility = if (v == 0f) View.INVISIBLE else View.VISIBLE
+        // The rows show once there is room for most of them.
+        content.alpha = ((v - 0.35f) / 0.65f).coerceIn(0f, 1f)
+        requestLayout()
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+        setMeasuredDimension(measuredWidth, (content.measuredHeight * f + 0.5f).toInt())
+    }
+}
+
+/**
+ * A range on a row of stops, set by dragging its two ends (the Priority limits: one thumb's
+ * drag each, where the steppers took a tap per stop on one of eight buttons).
+ */
+internal class RangeBar(context: Context, private val onChange: (lo: Int, hi: Int) -> Unit) : View(context) {
+    private var count = 2
+    var lo = 0
+        private set
+    var hi = 1
+        private set
+    /** The end being dragged: 0 = low, 1 = high, -1 = none, 2 = not known yet (both on one stop). */
+    private var held = -1
+    val dragging get() = held >= 0
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val r = Glass.dp(context, 11f)
+    private val line = Glass.dp(context, 4f)
+
+    fun set(count: Int, lo: Int, hi: Int) {
+        this.count = count.coerceAtLeast(2)
+        this.lo = lo.coerceIn(0, this.count - 1)
+        this.hi = hi.coerceIn(this.lo, this.count - 1)
+        invalidate()
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) = setMeasuredDimension(
+        getDefaultSize(Glass.dp(context, 260f).toInt(), widthMeasureSpec), resolveSize(Glass.dp(context, 40f).toInt(), heightMeasureSpec))
+
+    private fun x(i: Int) = r + (width - 2 * r) * i / (count - 1)
+
+    override fun onDraw(canvas: Canvas) {
+        val y = height / 2f
+        paint.style = Paint.Style.FILL
+        paint.clearShadowLayer()
+        paint.color = 0x38FFFFFF
+        canvas.drawRoundRect(r, y - line / 2, width - r, y + line / 2, line / 2, line / 2, paint)
+        if (count <= 24) for (i in 0 until count) canvas.drawCircle(x(i), y, line * 0.3f, paint)
+        paint.color = Glass.ACCENT_DEEP
+        canvas.drawRoundRect(x(lo), y - line / 2, x(hi), y + line / 2, line / 2, line / 2, paint)
+        paint.color = Glass.TEXT
+        paint.setShadowLayer(Glass.dp(context, 3f), 0f, Glass.dp(context, 1f), 0x66000000)
+        canvas.drawCircle(x(lo), y, r, paint)
+        canvas.drawCircle(x(hi), y, r, paint)
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (!isEnabled) return false
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
+                held = when {
+                    lo == hi -> 2
+                    kotlin.math.abs(e.x - x(lo)) <= kotlin.math.abs(e.x - x(hi)) -> 0
+                    else -> 1
+                }
+                if (held != 2) move(e.x)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (held == 2 && kotlin.math.abs(e.x - x(lo)) > r / 2) held = if (e.x < x(lo)) 0 else 1
+                if (held == 0 || held == 1) move(e.x)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> held = -1
+        }
+        return true
+    }
+
+    private fun move(px: Float) {
+        val i = ((px - r) / (width - 2 * r) * (count - 1)).let { Math.round(it) }.coerceIn(0, count - 1)
+        val newLo = if (held == 0) minOf(i, hi) else lo
+        val newHi = if (held == 1) maxOf(i, lo) else hi
+        if (newLo == lo && newHi == hi) return
+        lo = newLo
+        hi = newHi
+        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        invalidate()
+        onChange(lo, hi)
+    }
+}

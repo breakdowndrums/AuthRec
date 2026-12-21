@@ -1068,7 +1068,8 @@ class CameraActivity : Activity() {
             AeMode.PRIORITY -> -EV_RANGE..EV_RANGE
             AeMode.MANUAL -> 0f..0f // all digital gain: ISO and shutter are set by hand
         }
-        priorityPanel.visibility = if (!simple && capture.ae == AeMode.PRIORITY && priorityPanelOpen) View.VISIBLE else View.GONE
+        // Classic's panel of steppers; Glass shows the limits inside its Exposure panel.
+        priorityPanel.visibility = if (classicUi && !simple && capture.ae == AeMode.PRIORITY && priorityPanelOpen) View.VISIBLE else View.GONE
         updatePriorityPanel()
         ui.update()
     }
@@ -1639,7 +1640,8 @@ class CameraActivity : Activity() {
         capture = settings
         if (priorityStarted) {
             info.post(priorityTick)
-            priorityPanelOpen = true
+            // Glass: the limits open when asked for (owner, 2026-12-21: "revealing the options if person wants them").
+            if (classicUi) priorityPanelOpen = true
         }
         if (modeChanged) applyExposure()
         camera?.update(capture)
@@ -1833,6 +1835,29 @@ class CameraActivity : Activity() {
                 addView(kit.button("✕ Done") { priorityPanelOpen = false; updateUi() })
             })
         }
+    }
+
+    // The limits for Glass's Exposure panel, which sets them by dragging a range ([RangeBar]).
+    /** Shutter limits to choose from, fastest first (as the panel reads: "1/250 – 1/30"). */
+    internal fun limitShutterStops(): List<Long> = priorityShutterStops().reversed()
+    internal val limitShutter get() = limits.fastestNs to limits.slowestNs
+    internal val limitIso get() = limits.isoMin to limits.isoMax
+    internal val limitPreferLowIso get() = limits.preferLowIso
+    internal fun limitsText() = "1/${(1e9 / limits.fastestNs).roundToInt()} – 1/${(1e9 / limits.slowestNs).roundToInt()}" to "${limits.isoMin} – ${limits.isoMax}"
+
+    internal fun setShutterLimits(fastestNs: Long, slowestNs: Long) {
+        limits = limits.copy(fastestNs = minOf(fastestNs, slowestNs), slowestNs = maxOf(fastestNs, slowestNs))
+        limitsChanged()
+    }
+
+    internal fun setIsoLimits(min: Int, max: Int) {
+        limits = limits.copy(isoMin = minOf(min, max), isoMax = maxOf(min, max))
+        limitsChanged()
+    }
+
+    internal fun setPreferLowIso(on: Boolean) {
+        limits = limits.copy(preferLowIso = on)
+        limitsChanged()
     }
 
     private fun limitsChanged() {
