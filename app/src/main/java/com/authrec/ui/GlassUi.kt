@@ -1055,6 +1055,14 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             sourceNote.visibility = if (sourceNote.text.isEmpty() || a.simple) View.GONE else View.VISIBLE
             a.source
         }, usable = { it == CameraActivity.Source.RAW || a.ispOffered() }, note = sourceNote) { a.setSource(it) }
+        // How much of the phone's own look the ISP source keeps: as in the flat list.
+        val ispLookNote = kit.label("", 11f, dim = true)
+        choice("ISP picture", true, CameraActivity.IspLook.entries.map { it.label to it }, {
+            ispLookNote.text = if (a.source == CameraActivity.Source.ISP) "Natural: the phone's sharpening off, its noise reduction at the least, its colour boost down. " +
+                    "Clean keeps the full noise reduction. Phone's own is the camera's look as it comes." else ""
+            ispLookNote.visibility = if (ispLookNote.text.isEmpty() || a.simple) View.GONE else View.VISIBLE
+            a.ispLook
+        }, usable = { a.source == CameraActivity.Source.ISP }, note = ispLookNote) { a.setIspLook(it) }
         frame()
         choice("Frame rate", false, listOf("24" to 24, "25" to 25, "30" to 30), { a.capture.fps }) { a.setFps(it) }
         val codecNote = kit.label("", 11f, dim = true)
@@ -1233,6 +1241,14 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             sourceNote.visibility = if (sourceNote.text.isEmpty() || a.simple) View.GONE else View.VISIBLE
             a.source
         }, usable = { it == CameraActivity.Source.RAW || a.ispOffered() }, note = sourceNote) { a.setSource(it) }
+        val ispLookNote = kit.label("", 11f, dim = true)
+        videoRows += ispLookNote
+        videoRows += choice("ISP picture", true, CameraActivity.IspLook.entries.map { it.label to it }, {
+            ispLookNote.text = if (a.source == CameraActivity.Source.ISP) "Natural: the phone's sharpening off, its noise reduction at the least, its colour boost down. " +
+                    "Clean keeps the full noise reduction. Phone's own is the camera's look as it comes." else ""
+            ispLookNote.visibility = if (ispLookNote.text.isEmpty() || a.simple) View.GONE else View.VISIBLE
+            a.ispLook
+        }, usable = { a.source == CameraActivity.Source.ISP }, note = ispLookNote) { a.setIspLook(it) }
         choice("Frame", false, CameraActivity.FrameAspect.entries.map { it.label to it }, { a.aspect }) { a.setAspect(it) }
         videoRows += choice("Frame rate", false, listOf("24" to 24, "25" to 25, "30" to 30), { a.capture.fps }) { a.setFps(it) }
         val codecNote = kit.label("", 11f, dim = true)
