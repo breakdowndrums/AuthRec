@@ -6,7 +6,13 @@ import android.util.Log
 
 /** A control's glass shape in surface pixels (top-left origin), drawn only inside [clip]. */
 class GlassRect(val left: Float, val top: Float, val right: Float, val bottom: Float, val radius: Float, val alpha: Float,
-                val clip: android.graphics.RectF? = null)
+                val clip: android.graphics.RectF? = null,
+                /**
+                 * For a control on a glass pane, drawn as a lens in it (`GlassBackdrop.bendStyle`):
+                 * that pane. The lens shows what the pane shows, bent once more, clear or frosted
+                 * as the pane is.
+                 */
+                val pane: GlassRect? = null)
 
 /**
  * What the Glass layout's controls show of the image behind them. The preview is a SurfaceView
@@ -192,6 +198,10 @@ internal class GlassBackdrop {
         val radiusLoc = Gl.uniform(glassProgram, "uRadius")
         val alphaLoc = Gl.uniform(glassProgram, "uAlpha")
         val frostLoc = Gl.uniform(glassProgram, "uFrost")
+        val bendLoc = Gl.uniform(glassProgram, "uBend")
+        val paneLoc = Gl.uniform(glassProgram, "uPane")
+        val paneRadiusLoc = Gl.uniform(glassProgram, "uPaneRadius")
+        val bend = bendStyle
         for (r in rects) {
             // GL's origin is bottom-left.
             val bottom = viewH - r.bottom
@@ -207,7 +217,13 @@ internal class GlassBackdrop {
             GLES30.glUniform1f(radiusLoc, r.radius)
             GLES30.glUniform1f(alphaLoc, r.alpha)
             // Panels that hold text are frosted; buttons clear, so the bend shows.
-            GLES30.glUniform1f(frostLoc, if (frosted(r, viewH)) 1f else 0f)
+            val sized = r.pane ?: r
+            GLES30.glUniform1f(frostLoc, if (frosted(sized, viewH)) 1f else 0f)
+            GLES30.glUniform2f(bendLoc, if (bend == 1 || bend == 3) 1f else 0f, if (r.pane != null) 1f else 0f)
+            r.pane?.let {
+                GLES30.glUniform4f(paneLoc, it.left, viewH - it.bottom, it.right, viewH - it.top)
+                GLES30.glUniform1f(paneRadiusLoc, it.radius)
+            }
             GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 6 * g * g)
         }
         GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
@@ -281,6 +297,15 @@ internal class GlassBackdrop {
          * between"). adb `--ei glasslit N`.
          */
         @Volatile var litStyle = 2
+        /**
+         * How the glass bends what is behind it (owner, 2026-12-21, of the image's edge seen
+         * through the hint: "just a straight line when it should curve a little at bottom and
+         * top, and so does button"). 0 = along the outline's normal, so a line that crosses a
+         * straight edge squarely stays straight, and controls on a pane bend nothing (what
+         * ships); 1 = a pane's ends domed like a drop's, a line near an end bows; 2 = round
+         * controls on a pane are lenses in it (`GlassRect.pane`); 3 = both. adb `--ei glassbend N`.
+         */
+        @Volatile var bendStyle = 0
         /** Share of each new ambient copy taken (the rest stays from before). */
         private const val AMBIENT_EASE = 0.5f
 
@@ -422,6 +447,9 @@ internal class GlassBackdrop {
             uniform float uRadius;
             uniform float uAlpha;
             uniform float uFrost;        // 0 = clear (buttons), 1 = frosted (panels holding text)
+            uniform vec2 uBend;          // x: 1 = ends domed like a drop's; y: 1 = a control on a pane, a lens in it
+            uniform vec4 uPane;          // for a lens: its pane, as uRect
+            uniform float uPaneRadius;
             uniform vec4 uLetterbox;     // the image on screen: x, y, w, h in GL pixels
             uniform float uZoom;         // the screen shows the image's middle 1/uZoom
             uniform int uRotation;       // as the screen draws it
@@ -447,6 +475,41 @@ internal class GlassBackdrop {
                 return texture(uImage, uv).rgb * dim;
             }
 
+            /**
+             * Where glass of this outline, seen at [p], shows the screen from: the middle
+             * magnified a little, the rim turned down steeply. [pane]: frosted, with text on it
+             * (a gentler bend). [nOut]: the outline's outward normal at p; [eOut]: 1 at the rim,
+             * 0 on the flat part.
+             */
+            vec2 through(vec2 p, vec4 rect, float radius, bool pane, out vec2 nOut, out float eOut) {
+                vec2 c = 0.5 * (rect.xy + rect.zw);
+                vec2 hs = 0.5 * (rect.zw - rect.xy);
+                float r = min(radius, min(hs.x, hs.y));
+                vec2 rel = p - c;
+                vec2 q = abs(rel) - (hs - r);
+                float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+                // Outward normal of the outline (the distance field's gradient).
+                vec2 n = (q.x > 0.0 || q.y > 0.0) ? normalize(max(q, vec2(1e-3))) : (q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
+                n *= sign(rel + vec2(1e-4));
+                float band = clamp(min(hs.x, hs.y) * (pane ? 0.25 : 0.5), 8.0, 90.0);
+                float e = 1.0 - clamp(-d / band, 0.0, 1.0);
+                // The way the surface turns down: along the outline's normal, or (a drop) towards
+                // the outline of a pill of the same size with ends twice as long as it is thick,
+                // so near an end the bend also leans along the edge and a line bows there.
+                vec2 nb = n;
+                float reach = band;
+                if (uBend.x > 0.5) {
+                    float rp = min(hs.x, hs.y);
+                    vec2 k = hs.x > hs.y ? vec2(2.0, 1.0) : vec2(1.0, 2.0);
+                    vec2 qp = (abs(rel) - max(hs - rp * k, 0.0)) / (k * k);
+                    nb = normalize(max(qp, vec2(1e-3))) * sign(rel + vec2(1e-4));
+                    reach = max(band, min(rp * 0.5, 90.0));
+                }
+                nOut = n;
+                eOut = e;
+                return c + rel / (pane ? 1.02 : 1.04) + nb * reach * 0.75 * pow(e, 2.2);
+            }
+
             void main() {
                 vec2 p = gl_FragCoord.xy;
                 vec2 c = 0.5 * (uRect.xy + uRect.zw);
@@ -458,14 +521,17 @@ internal class GlassBackdrop {
                 float a = clamp(0.5 - d, 0.0, 1.0) * uAlpha;
                 if (a <= 0.0) discard;
 
-                // Outward normal of the outline (the distance field's gradient).
-                vec2 n = (q.x > 0.0 || q.y > 0.0) ? normalize(max(q, vec2(1e-3))) : (q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
-                n *= sign(rel + vec2(1e-4));
-
                 bool frosted = uFrost > 0.5;
-                float band = clamp(min(hs.x, hs.y) * (frosted ? 0.25 : 0.5), 8.0, 90.0);
-                float e = 1.0 - clamp(-d / band, 0.0, 1.0);          // 1 at the rim, 0 on the flat part
-                vec2 src = c + rel / (frosted ? 1.02 : 1.04) + n * band * 0.75 * pow(e, 2.2);
+                bool lens = uBend.y > 0.5;
+                vec2 n;
+                float e;
+                vec2 src = through(p, uRect, uRadius, frosted && !lens, n, e);
+                if (lens) {
+                    // A control on a pane: what the pane shows where this glass looks.
+                    vec2 paneN;
+                    float paneE;
+                    src = through(src, uPane, uPaneRadius, frosted, paneN, paneE);
+                }
                 vec2 off = src - p;
                 vec3 col = vec3(screenAt(p + off * 1.05).r, screenAt(p + off).g, screenAt(p + off * 0.95).b);
 

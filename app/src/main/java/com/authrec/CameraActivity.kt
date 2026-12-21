@@ -3952,6 +3952,7 @@ class CameraActivity : Activity() {
      * aspect = 4:3 | 16:9 | 2:1 | 2.39:1 (recorded frame), glasstiming = true (log the backdrop's GPU time),
      * glassrim = 0..3 (`--ei`: the Glass rim: the old hairline | sheen | sheen + the scene's light (default) | that stronger),
      * glasslit = 1..5 (`--ei`: lit shapes' fill, see GlassBackdrop.litStyle; 2 ships), glassgrid = N (`--ei`: squares a side the glass shapes are drawn with),
+     * glassbend = 0..3 (`--ei`: how the glass bends, see GlassBackdrop.bendStyle; 0 ships),
      * scene = <image file> | off (a picture in the camera image's place, to look at the controls over any scene;
      *   a bare name is a file in the app's external files folder: `adb push x.jpg /sdcard/Android/data/com.authrec/files/`),
      * stage = true (with scene: no camera at all, the picture and the controls' glass only; works on the emulator;
@@ -4111,6 +4112,7 @@ class CameraActivity : Activity() {
             if (extras.getBoolean("stage", false) || stage != null) com.authrec.gl.Renderer.scenePath?.let { path -> enterStage(path) }
         }
         if (extras.containsKey("glassgrid")) com.authrec.gl.GlassBackdrop.grid = extras.getInt("glassgrid")
+        if (extras.containsKey("glassbend")) com.authrec.gl.GlassBackdrop.bendStyle = extras.getInt("glassbend")
         if (extras.containsKey("glassrim") || extras.containsKey("glasslit")) {
             com.authrec.gl.GlassBackdrop.rimStyle = extras.getInt("glassrim", com.authrec.gl.GlassBackdrop.rimStyle)
             com.authrec.gl.GlassBackdrop.litStyle = extras.getInt("glasslit", com.authrec.gl.GlassBackdrop.litStyle)

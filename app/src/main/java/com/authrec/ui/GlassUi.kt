@@ -214,17 +214,101 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     private var recPulse: ValueAnimator? = null
     private val hintText = kit.label(size = 13f).apply { maxWidth = a.dp(420) }
     private val hintAction = kit.button("") { }
-    private val hint = LinearLayout(a).apply {
+    /**
+     * The hint's ✕: the round button as it was, inside a 48 dp square that takes the touch
+     * (owner, 2026-12-21: "very difficult to close (x) when vertical mode"; the button alone is
+     * 40 × 36 dp, and upright there was no room left for it at all, see [arrangeHint]).
+     */
+    private val hintCloseBox = FrameLayout(a).apply {
+        contentDescription = "Close"
+        setOnClickListener { closeHint() }
+        val cross = kit.button("✕") { }.apply {
+            isClickable = false
+            isFocusable = false
+            isDuplicateParentStateEnabled = true
+            // Its own press animation would see the finger come down and never go up (the box
+            // takes the touch), and leave it shrunk: the box animates it instead.
+            setOnTouchListener(null)
+        }
+        addView(cross, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
+        setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> cross.animate().scaleX(0.94f).scaleY(0.94f).setDuration(70).start()
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL ->
+                    cross.animate().scaleX(1f).scaleY(1f).setDuration(140).start()
+            }
+            false
+        }
+    }
+    private val hintRow = LinearLayout(a).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
+    }
+    private val hint = LinearLayout(a).apply {
+        orientation = LinearLayout.VERTICAL
         background = GlassDrawable(a.dp(20).toFloat(), solid = true)
-        setPadding(a.dp(16), a.dp(10), a.dp(10), a.dp(10))
-        addView(hintText)
-        addView(hintAction, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = a.dp(12) })
-        addView(kit.button("✕") { closeHint() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = a.dp(6) })
+        setPadding(a.dp(16), a.dp(4), a.dp(4), a.dp(4))
+        addView(hintRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         visibility = View.GONE
     }
     private var hintClose: (() -> Unit)? = null
+
+    /** The hint's top from the layout's top with nothing in its way, and where it is now. */
+    private var hintBase = 0
+    private var hintTop = 0
+    private var hintFollowsInfo = false
+
+    /**
+     * The hint goes under the info text, whatever its length: upright on the X14 that text is
+     * four lines, and the banner's first line was drawn over its last (in landscape it touched
+     * the third). While a hint shows it only moves down, so a line of the info text that comes
+     * and goes doesn't make the banner jump; [fresh] places it anew (a new hint, a new pose).
+     */
+    private fun settleHint(fresh: Boolean) {
+        val info = a.info
+        val under = if (info.visibility == View.VISIBLE && info.height > 0 && info.text.isNotEmpty()) info.bottom + a.dp(8) else 0
+        val top = maxOf(hintBase, under, if (fresh) 0 else hintTop)
+        hintTop = top
+        val lp = hint.layoutParams as? FrameLayout.LayoutParams ?: return
+        if (lp.topMargin != top) {
+            lp.topMargin = top
+            hint.layoutParams = lp
+        }
+    }
+
+    /**
+     * The hint banner for the pose, [top] from the layout's top. Landscape: one row, text, action,
+     * ✕, centred. Upright that row is wider than the screen (the ✕, last in it, was left no
+     * width), so the text and the ✕ share the row, the action goes under them, and the banner
+     * ends before the EV slider's capsule.
+     */
+    private fun arrangeHint(top: Int, uprightWidth: Int = 0) {
+        hintBase = top
+        hintTop = top
+        // Under the info text again once the new pose is laid out.
+        hint.post { settleHint(fresh = true) }
+        val stacked = uprightWidth > 0
+        (hintAction.parent as? android.view.ViewGroup)?.removeView(hintAction)
+        hintRow.removeAllViews()
+        val box = a.dp(48)
+        if (stacked) {
+            hintText.maxWidth = Int.MAX_VALUE
+            hintRow.addView(hintText, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            hintRow.addView(hintCloseBox, LinearLayout.LayoutParams(box, box))
+            hint.addView(hintAction, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                gravity = Gravity.END
+                marginEnd = a.dp(10)
+                bottomMargin = a.dp(6)
+            })
+            place(hint, uprightWidth, WRAP_CONTENT, Gravity.TOP or Gravity.START, left = a.dp(12), top = top)
+        } else {
+            hintText.maxWidth = a.dp(420)
+            hintRow.addView(hintText, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            hintRow.addView(hintAction, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = a.dp(12) })
+            hintRow.addView(hintCloseBox, LinearLayout.LayoutParams(box, box))
+            place(hint, WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = top)
+        }
+    }
 
     // ---- Bottom (Pro): exposure bar and its panels ----
     private val aeChip = captionChip("EXPOSURE") { toggle(aePanel) }
@@ -565,7 +649,9 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         addView(controls, FrameLayout.LayoutParams(screenW, screenH, Gravity.CENTER))
         // Back to front. The REC pill sits in the mode switch's place (locked while recording):
         // over the image it covered Pro's statistics (owner, 2026-10-21).
-        listOf(a.info, recPill, hint, modeBox, leftColumn, settingsChip, a.exposureSlider, zoomRuler, recordButton, lensColumn,
+        // The hint after the EV slider: the slider's view reaches 130 px left of its capsule (room
+        // for its number) and takes touches from 40 px left of it, which is where the hint's ✕ is.
+        listOf(a.info, recPill, modeBox, leftColumn, settingsChip, a.exposureSlider, hint, zoomRuler, recordButton, lensColumn,
             flipButton, pauseButton, snapButton, mirrorButton, torchButton, proBarScroll,
             aePanel, isoPanel, shutterPanel, wbPanel, fpsPanel, a.focusBar, a.priorityPanel, adjustPanel, settingsSheet, lookSheet,
         ).forEach { controls.addView(it) }
@@ -646,8 +732,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         a.info.maxWidth = Int.MAX_VALUE
         place(a.info, WRAP_CONTENT, WRAP_CONTENT, top or start, left = side + a.dp(14), top = a.dp(10))
         place(recPill, WRAP_CONTENT, WRAP_CONTENT, top or start, left = a.dp(20), top = a.dp(16))
-        hintText.maxWidth = a.dp(420)
-        place(hint, WRAP_CONTENT, WRAP_CONTENT, top or centreH, top = a.dp(52))
+        arrangeHint(top = a.dp(52))
 
         // Left margin.
         place(modeBox, WRAP_CONTENT, WRAP_CONTENT, top or start, left = a.dp(20), top = a.dp(16))
@@ -717,8 +802,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         // use" dot, is this layout's top left: the mode switch starts beside the dot, not under it.
         val cornerLeft = a.dp(if (turn == 270) 42 else 16)
         place(recPill, WRAP_CONTENT, WRAP_CONTENT, top or start, left = cornerLeft, top = a.dp(14))
-        hintText.maxWidth = w - a.dp(140)
-        place(hint, WRAP_CONTENT, WRAP_CONTENT, top or centreH, top = imgTop + a.dp(52))
+        arrangeHint(top = imgTop + a.dp(52), uprightWidth = w - a.dp(12) - sliderW - a.dp(4))
 
         place(modeBox, WRAP_CONTENT, WRAP_CONTENT, top or start, left = cornerLeft, top = a.dp(14))
         place(settingsChip, WRAP_CONTENT, WRAP_CONTENT, top or end, right = a.dp(16), top = a.dp(14))
@@ -795,7 +879,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             val p = out[i]
             val q = publishedGlass[i]
             p.left == q.left && p.top == q.top && p.right == q.right && p.bottom == q.bottom && p.alpha == q.alpha &&
-                p.clip == q.clip
+                p.clip == q.clip && (p.pane == null) == (q.pane == null)
         }
         if (same) return
         publishedGlass = out
@@ -809,7 +893,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
      * pane as tinted shapes instead of each opening its own clear window through the frost (owner:
      * the settings pills showed the scene sharper than the sheet around them).
      */
-    private fun collectGlass(v: View, parentAlpha: Float, clip: RectF, onGlass: Boolean, out: MutableList<GlassRect>) {
+    private fun collectGlass(v: View, parentAlpha: Float, clip: RectF, onGlass: Boolean, out: MutableList<GlassRect>, pane: GlassRect? = null) {
         if (v.visibility != View.VISIBLE) return
         val alpha = parentAlpha * v.alpha
         if (alpha < 0.02f) return
@@ -821,10 +905,15 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             v.background is GlassDrawable -> { box = android.graphics.RectF(0f, 0f, v.width.toFloat(), v.height.toFloat()); radius = (v.background as GlassDrawable).radius }
             else -> { box = null; radius = 0f }
         }
-        if (box != null && v.width > 0 && !onGlass) {
+        // On a pane: only as a lens in it, and only round controls (`GlassBackdrop.bendStyle`).
+        val lens = onGlass && pane != null && com.authrec.gl.GlassBackdrop.bendStyle >= 2 && box != null &&
+            minOf(box.width(), box.height()) <= a.dp(56)
+        var own: GlassRect? = null
+        if (box != null && v.width > 0 && (!onGlass || lens)) {
             val b = toSurface(v, box)
-            val r = GlassRect(b.left, b.top, b.right, b.bottom, toScreen.mapRadius(radius), alpha, clip)
+            val r = GlassRect(b.left, b.top, b.right, b.bottom, toScreen.mapRadius(radius), alpha, clip, if (lens) pane else null)
             if (r.right > clip.left && r.left < clip.right && r.bottom > clip.top && r.top < clip.bottom) out += r
+            if (!onGlass) own = r
         }
         if (v !is android.view.ViewGroup) return
         var inner = clip
@@ -834,7 +923,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
                 (v.width - if (pad) v.paddingRight else 0).toFloat(), (v.height - if (pad) v.paddingBottom else 0).toFloat()))
             if (!inner.intersect(clip)) return
         }
-        for (i in 0 until v.childCount) collectGlass(v.getChildAt(i), alpha, inner, onGlass || box != null, out)
+        for (i in 0 until v.childCount) collectGlass(v.getChildAt(i), alpha, inner, onGlass || box != null, out, own ?: pane)
     }
 
     // ---- Building blocks ----
@@ -1840,6 +1929,13 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             closeHint()
         }
         hintClose = onClose
+        if (!hintFollowsInfo) {
+            hintFollowsInfo = true
+            a.info.addOnLayoutChangeListener { _, _, _, _, bottom, _, _, _, oldBottom ->
+                if (bottom != oldBottom && hint.visibility == View.VISIBLE) hint.post { settleHint(fresh = false) }
+            }
+        }
+        settleHint(fresh = true)
         hint.alpha = 0f
         hint.visibility = View.VISIBLE
         hint.animate().alpha(1f).setDuration(250).start()
