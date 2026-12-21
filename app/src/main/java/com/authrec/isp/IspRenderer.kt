@@ -22,6 +22,7 @@ import com.authrec.gl.Gl
 import com.authrec.gl.GlassBackdrop
 import com.authrec.gl.GlassRect
 import com.authrec.gl.PipelineShaders
+import com.authrec.gl.Renderer
 import com.authrec.record.Recorder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -73,6 +74,8 @@ internal class IspRenderer(
     @Volatile var mirror = false
     /** Share of the image's height a recording keeps (its centre band, as Renderer.frameCrop); the viewfinder marks the rest. */
     @Volatile var frameCrop = 1f
+    /** The viewfinder fills the screen with the recorded frame (as Renderer.viewFill, see Renderer.place). */
+    @Volatile var viewFill = false
     /** Digital zoom: the middle 1/zoom of the image, in the viewfinder and the recording (as Renderer's, without its easing). */
     @Volatile var zoom = 1f
     private fun zoomed(crop: FloatArray?): FloatArray? {
@@ -402,27 +405,31 @@ internal class IspRenderer(
     private fun drawView() {
         val quarter = rotation % 2 == 1
         val imgAspect = if (quarter) height.toFloat() / width else width.toFloat() / height
-        val viewAspect = viewW.toFloat() / viewH
-        val (vw, vh) = if (viewAspect > imgAspect) (viewH * imgAspect).toInt() to viewH else viewW to (viewW / imgAspect).toInt()
-        val letterbox = intArrayOf((viewW - vw) / 2, (viewH - vh) / 2, vw, vh)
+        val place = Renderer.place(imgAspect, frameCrop, bandAcross = !quarter, viewW, viewH, viewFill)
+        val vw = place.w
+        val vh = place.h
+        val letterbox = place.rect
+        // The part of the image on screen: the zoom's middle, less what Fill puts past the screen.
+        val crop = place.crop(quarter, zoom)
         val out = if (showLook) 1 else 0
         val rects = glassRects
         if (rects.isNotEmpty()) {
             // The Glass controls show the image behind them (GlassBackdrop), which wants it as a
-            // texture: the view is made once at the size it has on screen (rows top first, like
-            // the RAW path's view textures) and the screen and the glass both draw from that.
+            // texture: the view is made once at the size it has on screen, of the part on screen
+            // only (rows top first, like the RAW path's view textures) and the screen and the
+            // glass both draw from that.
             val tw = (if (quarter) vh else vw).coerceAtLeast(2)
             val th = (if (quarter) vw else vh).coerceAtLeast(2)
             ensureViewTarget(tw, th)
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, viewFbo)
             GLES30.glViewport(0, 0, tw, th)
-            useProgram(out, 2, true, zoomed(null)) // upside down for GL: its row 0 gets the image's top
+            useProgram(out, 2, true, crop) // upside down for GL: its row 0 gets the image's top
             GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
             val glass = backdrop ?: GlassBackdrop().also { backdrop = it }
             val now = SystemClock.elapsedRealtimeNanos()
             val refresh = now - lastGlassNs >= if (recording == null) 50_000_000L else 500_000_000L
             if (refresh) lastGlassNs = now
-            glass.prepare(viewTex, tw, th, rotation, mirror, letterbox, viewW, viewH, frameCrop, refresh = refresh)
+            glass.prepare(viewTex, tw, th, rotation, mirror, letterbox, viewW, viewH, place.keep, refresh = refresh)
             clearScreen()
             GLES30.glViewport(letterbox[0], letterbox[1], vw, vh)
             if (copyProgram == 0) copyProgram = Gl.renderProgram(IspShaders.vertex, IspShaders.copyFragment)
@@ -433,15 +440,15 @@ internal class IspRenderer(
             GLES30.glUniform1i(Gl.uniform(copyProgram, "uMirror"), if (mirror) 1 else 0)
             GLES30.glUniform4f(Gl.uniform(copyProgram, "uCrop"), 0f, 0f, 1f, 1f)
             GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
-            drawFrameMask(letterbox[0], letterbox[1], vw, vh)
+            drawFrameMask(place)
             glass.drawShapes(rects, viewW, viewH, density)
             return
         }
         clearScreen()
         GLES30.glViewport(letterbox[0], letterbox[1], vw, vh)
-        useProgram(out, rotation, mirror, zoomed(null))
+        useProgram(out, rotation, mirror, crop)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
-        drawFrameMask(letterbox[0], letterbox[1], vw, vh)
+        drawFrameMask(place)
     }
 
     private fun clearScreen() {
@@ -463,37 +470,10 @@ internal class IspRenderer(
     }
 
     /** Darkens what a cropped frame leaves out and draws thin lines at its edges (as Renderer.drawFrameMask). */
-    private fun drawFrameMask(x: Int, y: Int, w: Int, h: Int) {
-        val keep = frameCrop
-        if (keep >= 0.999f) return
+    private fun drawFrameMask(place: Renderer.Placement) {
+        if (place.keep >= 0.999f) return
         if (maskProgram == 0) maskProgram = Gl.renderProgram(PipelineShaders.displayVertex, PipelineShaders.solidFragment)
-        val horizontal = rotation % 2 == 0
-        val span = if (horizontal) h else w
-        val bar = ((1f - keep) / 2f * span).roundToInt()
-        GLES30.glUseProgram(maskProgram)
-        GLES30.glEnable(GLES30.GL_BLEND)
-        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
-        GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
-        val color = Gl.uniform(maskProgram, "uColor")
-        fun fill(sx: Int, sy: Int, sw: Int, sh: Int, r: Float, g: Float, b: Float, a: Float) {
-            GLES30.glScissor(sx, sy, sw, sh)
-            GLES30.glUniform4f(color, r, g, b, a)
-            GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
-        }
-        val line = 3
-        if (horizontal) {
-            fill(x, y, w, bar, 0f, 0f, 0f, 0.62f)
-            fill(x, y + h - bar, w, bar, 0f, 0f, 0f, 0.62f)
-            fill(x, y + bar, w, line, 1f, 1f, 1f, 0.55f)
-            fill(x, y + h - bar - line, w, line, 1f, 1f, 1f, 0.55f)
-        } else {
-            fill(x, y, bar, h, 0f, 0f, 0f, 0.62f)
-            fill(x + w - bar, y, bar, h, 0f, 0f, 0f, 0.62f)
-            fill(x + bar, y, line, h, 1f, 1f, 1f, 0.55f)
-            fill(x + w - bar - line, y, line, h, 1f, 1f, 1f, 0.55f)
-        }
-        GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
-        GLES30.glDisable(GLES30.GL_BLEND)
+        Renderer.frameMask(maskProgram, place)
     }
 
     private fun encodeFrame(rec: Recording, captured: Long) {

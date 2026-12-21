@@ -38,6 +38,10 @@ internal class SceneStage(private val path: String) {
     private val density = android.content.res.Resources.getSystem().displayMetrics.density
 
     @Volatile var glassRects: List<GlassRect> = emptyList()
+    /** The recorded frame's share of the picture's height (Renderer.frameCrop) and Fit / Fill, as the renderer shows them. */
+    @Volatile var frameKeep = 1f
+    @Volatile var viewFill = false
+    private var maskProgram = 0
 
     private val tick = object : Runnable {
         override fun run() {
@@ -120,25 +124,32 @@ internal class SceneStage(private val path: String) {
     }
 
     private fun draw() {
-        // The picture letterboxed into the view, as the renderer does the camera's image.
-        val imgAspect = texW.toFloat() / texH
-        val (vw, vh) = if (viewW.toFloat() / viewH > imgAspect) (viewH * imgAspect).toInt() to viewH else viewW to (viewW / imgAspect).toInt()
-        val letterbox = intArrayOf((viewW - vw) / 2, (viewH - vh) / 2, vw, vh)
+        // The picture placed in the view as the renderer places the camera's image. It is cut
+        // already turned, so the frame's band runs across a landscape screen and down an upright one.
+        val bandAcross = viewW > viewH
+        val place = Renderer.place(texW.toFloat() / texH, frameKeep, bandAcross, viewW, viewH, viewFill)
+        val crop = place.crop(quarter = false, zoom = 1f)
+        val letterbox = place.rect
         val rects = glassRects
         val glass = if (rects.isNotEmpty()) (backdrop ?: GlassBackdrop().also { backdrop = it }) else null
-        glass?.prepare(tex, texW, texH, 0, false, letterbox, viewW, viewH, 1f, refresh = true)
+        glass?.prepare(tex, texW, texH, 0, false, letterbox, viewW, viewH, place.keep, refresh = true, crop = crop, bandAcross = bandAcross)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glViewport(0, 0, viewW, viewH)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
-        GLES30.glViewport(letterbox[0], letterbox[1], vw, vh)
+        GLES30.glViewport(place.x, place.y, place.w, place.h)
         GLES30.glUseProgram(program)
         Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, tex)
         GLES30.glUniform1i(Gl.uniform(program, "uTex"), 0)
         GLES30.glUniform1i(Gl.uniform(program, "uRotation"), 0)
         GLES30.glUniform1i(Gl.uniform(program, "uMirror"), 0)
-        GLES30.glUniform4f(Gl.uniform(program, "uCrop"), 0f, 0f, 0f, 0f)
+        val c = crop ?: floatArrayOf(0f, 0f, 0f, 0f)
+        GLES30.glUniform4f(Gl.uniform(program, "uCrop"), c[0], c[1], c[2], c[3])
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+        if (place.keep < 0.999f) {
+            if (maskProgram == 0) maskProgram = Gl.renderProgram(PipelineShaders.displayVertex, PipelineShaders.solidFragment)
+            Renderer.frameMask(maskProgram, place)
+        }
         glass?.drawShapes(rects, viewW, viewH, density)
     }
 

@@ -79,25 +79,32 @@ internal class GlassBackdrop {
     private var mirror = false
     private val letterbox = IntArray(4)
     private var frameKeep = 1f
-    /** The renderer's digital zoom: the glass shows the same middle 1/zoom of the image as the screen. */
-    private var zoom = 1f
+    private var bandAcross = true
+    /**
+     * The part of the image the screen shows (x, y, w, h in its own axes, as the display shader's
+     * uCrop): the middle 1/zoom with the renderer's digital zoom, less what a filling viewfinder
+     * puts past the screen. The glass shows the same.
+     */
+    private val crop = floatArrayOf(0f, 0f, 1f, 1f)
 
     /**
      * Step 1, before anything is drawn to the window: [image] as the screen shows it ([rotation]
-     * quarter turns, inside [letterbox] = x, y, w, h in GL pixels), small and blurred. Doing this
+     * quarter turns, its [crop] inside [letterbox] = x, y, w, h in GL pixels; the recorded frame
+     * [frameKeep] of that across the band, [bandAcross] = along the screen's width), small and blurred. Doing this
      * first keeps the window's own render pass in one piece: switching to our buffers half way
      * made a tile-based GPU (Adreno) write the whole screen out and read it back, ~2 ms a frame.
      * [refresh] = false keeps the last blurred copy (while recording, every GPU millisecond counts).
      */
     fun prepare(image: Int, imageW: Int, imageH: Int, rotation: Int, mirror: Boolean, letterbox: IntArray, viewW: Int, viewH: Int,
-                frameKeep: Float, refresh: Boolean, zoom: Float = 1f) {
+                frameKeep: Float, refresh: Boolean, crop: FloatArray? = null, bandAcross: Boolean = rotation % 2 == 0) {
         if (timing) { GLES30.glFinish(); t0 = SystemClock.elapsedRealtimeNanos() }
         this.image = image
         this.rotation = rotation
         this.mirror = mirror
         letterbox.copyInto(this.letterbox)
         this.frameKeep = frameKeep
-        this.zoom = zoom.coerceAtLeast(1f)
+        this.bandAcross = bandAcross
+        (crop ?: FULL).copyInto(this.crop)
         val w = (viewW / SCALE).coerceAtLeast(1)
         val h = (viewH / SCALE).coerceAtLeast(1)
         val fresh = w != bw || h != bh
@@ -131,7 +138,7 @@ internal class GlassBackdrop {
         GLES30.glUniform1i(Gl.uniform(downProgram, "uImage"), 0)
         GLES30.glUniform1i(Gl.uniform(downProgram, "uRotation"), rotation)
         GLES30.glUniform1i(Gl.uniform(downProgram, "uMirror"), if (mirror) 1 else 0)
-        GLES30.glUniform4f(Gl.uniform(downProgram, "uCrop"), (1f - 1f / zoom) / 2f, (1f - 1f / zoom) / 2f, 1f / zoom, 1f / zoom)
+        GLES30.glUniform4f(Gl.uniform(downProgram, "uCrop"), crop[0], crop[1], crop[2], crop[3])
         // Each output pixel covers roughly imageW / (letterbox width / SCALE) source texels.
         val spread = (imageW.toFloat() / (letterbox[2].coerceAtLeast(1) / SCALE) / 4f).coerceAtLeast(0.5f)
         GLES30.glUniform2f(Gl.uniform(downProgram, "uTexel"), spread / imageW, spread / imageH)
@@ -188,8 +195,8 @@ internal class GlassBackdrop {
         GLES30.glUniform1i(Gl.uniform(glassProgram, "uRotation"), rotation)
         GLES30.glUniform1i(Gl.uniform(glassProgram, "uMirror"), if (mirror) 1 else 0)
         GLES30.glUniform1f(Gl.uniform(glassProgram, "uFrameKeep"), frameKeep)
-        GLES30.glUniform1f(Gl.uniform(glassProgram, "uZoom"), zoom)
-        GLES30.glUniform1i(Gl.uniform(glassProgram, "uBandAcross"), if (rotation % 2 == 0) 1 else 0)
+        GLES30.glUniform4f(Gl.uniform(glassProgram, "uCrop"), crop[0], crop[1], crop[2], crop[3])
+        GLES30.glUniform1i(Gl.uniform(glassProgram, "uBandAcross"), if (bandAcross) 1 else 0)
         GLES30.glUniform1f(Gl.uniform(glassProgram, "uDp"), density)
         GLES30.glEnable(GLES30.GL_BLEND)
         GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
@@ -202,6 +209,7 @@ internal class GlassBackdrop {
         val paneLoc = Gl.uniform(glassProgram, "uPane")
         val paneRadiusLoc = Gl.uniform(glassProgram, "uPaneRadius")
         val bend = bendStyle
+        val overLoc = Gl.uniform(glassProgram, "uOver")
         for (r in rects) {
             // GL's origin is bottom-left.
             val bottom = viewH - r.bottom
@@ -216,6 +224,15 @@ internal class GlassBackdrop {
             GLES30.glUniform4f(rectLoc, r.left, bottom, r.right, top)
             GLES30.glUniform1f(radiusLoc, r.radius)
             GLES30.glUniform1f(alphaLoc, r.alpha)
+            // Where its brightness is judged: the middle of what lies over the image. A chip half
+            // on the margin (a filling 16:9 viewfinder) has its own middle on the image's edge,
+            // where the blur is half black: over a bright scene it stayed clear, its label unreadable.
+            val l = maxOf(r.left, letterbox[0].toFloat())
+            val rt = minOf(r.right, (letterbox[0] + letterbox[2]).toFloat())
+            val b = maxOf(bottom, letterbox[1].toFloat())
+            val t = minOf(top, (letterbox[1] + letterbox[3]).toFloat())
+            if (rt > l && t > b) GLES30.glUniform2f(overLoc, (l + rt) / 2f, (b + t) / 2f)
+            else GLES30.glUniform2f(overLoc, (r.left + r.right) / 2f, (bottom + top) / 2f)
             // Panels that hold text are frosted; buttons clear, so the bend shows.
             val sized = r.pane ?: r
             GLES30.glUniform1f(frostLoc, if (frosted(sized, viewH)) 1f else 0f)
@@ -280,6 +297,7 @@ internal class GlassBackdrop {
         fun frosted(r: GlassRect, viewH: Int) = minOf(r.right - r.left, r.bottom - r.top) > viewH * 0.16f
 
         private const val SCALE = 4
+        private val FULL = floatArrayOf(0f, 0f, 1f, 1f)
         private const val AMBIENT_SCALE = 8
         /**
          * A shape is drawn as grid × grid squares; the sheen and the scene's light are worked out
@@ -446,15 +464,16 @@ internal class GlassBackdrop {
             uniform vec4 uRect;          // left, bottom, right, top in GL pixels
             uniform float uRadius;
             uniform float uAlpha;
+            uniform vec2 uOver;          // the middle of its part over the image (GL pixels)
             uniform float uFrost;        // 0 = clear (buttons), 1 = frosted (panels holding text)
             uniform vec2 uBend;          // x: 1 = ends domed like a drop's; y: 1 = a control on a pane, a lens in it
             uniform vec4 uPane;          // for a lens: its pane, as uRect
             uniform float uPaneRadius;
             uniform vec4 uLetterbox;     // the image on screen: x, y, w, h in GL pixels
-            uniform float uZoom;         // the screen shows the image's middle 1/uZoom
+            uniform vec4 uCrop;          // the part of the image the screen shows (x, y, w, h; the zoom, a filling viewfinder)
             uniform int uRotation;       // as the screen draws it
             uniform bool uMirror;
-            uniform float uFrameKeep;    // share of the image the recorded frame keeps; the rest is dimmed
+            uniform float uFrameKeep;    // share of the image on screen the recorded frame keeps; the rest is dimmed
             uniform bool uBandAcross;    // that band runs along the screen's width
             uniform float uDp;
             uniform vec2 uRim;           // sheen on the rim (0: the old line), the scene's light on it
@@ -471,7 +490,7 @@ internal class GlassBackdrop {
                 float dim = abs((uBandAcross ? uv.y : uv.x) - 0.5) > 0.5 * uFrameKeep ? 0.38 : 1.0;
                 if (uMirror) uv.x = 1.0 - uv.x;
                 for (int i = 0; i < uRotation; i++) uv = vec2(uv.y, 1.0 - uv.x);
-                uv = 0.5 + (uv - 0.5) / max(uZoom, 1.0);
+                uv = uCrop.xy + uv * uCrop.zw;
                 return texture(uImage, uv).rgb * dim;
             }
 
@@ -536,7 +555,7 @@ internal class GlassBackdrop {
                 vec3 col = vec3(screenAt(p + off * 1.05).r, screenAt(p + off).g, screenAt(p + off * 0.95).b);
 
                 // Darker over bright scenes, so white labels stay readable.
-                float bright = dot(texture(uHeavy, c / uScreen).rgb, vec3(0.2126, 0.7152, 0.0722));
+                float bright = dot(texture(uHeavy, uOver / uScreen).rgb, vec3(0.2126, 0.7152, 0.0722));
                 col *= 1.0 - (frosted ? 0.25 : 0.4) * smoothstep(0.35, 0.85, bright);
 
                 // A little shade inside the far side (the light comes from the top left; GL y
