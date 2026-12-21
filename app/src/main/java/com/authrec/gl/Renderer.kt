@@ -531,6 +531,7 @@ class Renderer(
         // A photo's own colour NR comes after its develop pass ([photoNr]); the video one only for comparison.
         photo?.final == true -> if (debugPhotoNrOld) 2 else 1
         photoMode || photo != null -> 1
+        comparing -> minOf(cleanup, 1)
         recording?.nrShed == true -> minOf(cleanup, 1)
         else -> cleanup
     }
@@ -675,7 +676,10 @@ class Renderer(
      * a 1×1 texture, 8 the develop pass, 16 the viewfinder's draw, 32 the develop pass's log
      * goes to a 1×1 image (its writes fall away), 64 the viewfinder's picture isn't made from the
      * log (recording log: the screen draws the last one), 128 nothing is drawn for the encoder (a
-     * gap in the clip), 256 the encoder's frame is handed over without being drawn. With [knockCycle] (adb knockcycle=true) a
+     * gap in the clip), 256 the encoder's frame is handed over without being drawn; with the dials
+     * baked in 512 their pyramid and 1024 their last pass (the long way; the short one draws that into the encoder's
+     * surface: 4). 2048 sends a full-size clip's frames the long way (see [QuadPath]): "0,2048,0,2048" compares the
+     * two. With [knockCycle] (adb knockcycle=true) a
      * recording walks through [knockOrder] (adb knockorder="0,63,191"), [KNOCK_NS] each, and logs when each began: one
      * clip, one process, one temperature for all of them.
      */
@@ -688,19 +692,33 @@ class Renderer(
     private var knockTex = 0
 
     private fun pickKnock() {
-        if (!knockCycle) { knockNow = knock; knockStartNs = 0L; knockIndex = -1; return }
+        if (!knockCycle) { knockNow = knock; knockStartNs = 0L; knockIndex = -1; knockFrom = null; return }
         val rec = recording
-        if (rec == null || rec.preroll) { knockNow = 0; knockStartNs = 0L; knockIndex = -1; return }
+        if (rec == null || rec.preroll) { knockNow = 0; knockStartNs = 0L; knockIndex = -1; knockFrom = null; return }
         val now = SystemClock.elapsedRealtimeNanos()
         if (knockStartNs == 0L) knockStartNs = now
         val i = ((now - knockStartNs) / KNOCK_NS).toInt()
         val order = knockOrder
         knockNow = order.getOrElse(i) { 0 }
         if (i != knockIndex) {
+            // The step that ended, as this thread saw it (all but its first second: the clock settles).
+            val was = knockFrom
+            if (was != null && rec.clipFrames > was.frames) {
+                val n = rec.clipFrames - was.frames
+                val ms = DoubleArray(6) { (rec.stageNs[it] - was.stageNs[it]) / 1e6 / n }
+                android.util.Log.i("AuthRec", "knocked %d step %d: %d frames, %.1f ms each (sums %.1f, upload %.1f, passes %.1f, encoder %.1f), %d lost, %d waiting, %d the short way".format(
+                    was.knock, knockIndex, n, (rec.clipMs - was.ms) / n, ms[0], ms[1], ms[2] + ms[3] + ms[4], ms[5], rec.dropped - was.lost, pending.size, rec.quadFrames - was.quads))
+            }
+            knockFrom = null
             knockIndex = i
             android.util.Log.i("AuthRec", "knock %d step %d at %.3f s".format(if (i < order.size) knockNow else -1, i, now / 1e9))
+        } else if (knockFrom == null && now - knockStartNs - i * KNOCK_NS > 1_000_000_000L) {
+            knockFrom = KnockMark(knockNow, rec.clipFrames, rec.clipMs, rec.stageNs.clone(), rec.dropped, rec.quadFrames)
         }
     }
+
+    private class KnockMark(val knock: Int, val frames: Int, val ms: Double, val stageNs: LongArray, val lost: Int, val quads: Int)
+    private var knockFrom: KnockMark? = null
 
     private val stageNs = LongArray(7)
     private var stageFrames = 0
@@ -886,6 +904,8 @@ class Renderer(
         var clockOffsetNs = 0L
         /** The clip's frames, how many preview frames were drawn meanwhile (a choppy viewfinder shows here), and their total time on this thread. */
         var clipFrames = 0
+        /** Those that went the short way ([QuadPath]). */
+        var quadFrames = 0
         var viewFrames = 0
         var clipMs = 0.0
         /** Where [clipMs] went, by [stage]; and how much of it the GL thread itself was computing. */
@@ -980,8 +1000,9 @@ class Renderer(
             if (clipFrames == 0 || clipMs <= 0.0) return ""
             val ms = { i: Int -> stageNs[i] / 1e6 / clipFrames }
             val other = clipMs / clipFrames - stageNs.sum() / 1e6 / clipFrames
-            return " (sums %.1f, upload %.1f, prep %.1f, develop %.1f, encoder %.1f, other %.1f ms; %d %% of it computing)"
-                .format(ms(0), ms(1), ms(2), ms(3) + ms(4), ms(5), other, Math.round(clipCpuNs / 1e4 / clipMs))
+            return " (sums %.1f, upload %.1f, prep %.1f, develop %.1f, encoder %.1f, other %.1f ms; %d %% of it computing%s)"
+                .format(ms(0), ms(1), ms(2), ms(3) + ms(4), ms(5), other, Math.round(clipCpuNs / 1e4 / clipMs),
+                    when (quadFrames) { 0 -> ""; clipFrames -> "; the short way"; else -> "; $quadFrames frames the short way" })
         }
     }
 
@@ -1543,6 +1564,10 @@ class Renderer(
             sharpness = measureSharpness(image, it)
             sharpnessTimestamp = timestamp
         }
+        if (recording == null) {
+            dropQuads()
+            tryQuads(meta)
+        }
         frameCounter++
         pickKnock()
         stage(0)
@@ -1558,8 +1583,9 @@ class Renderer(
         }
         stage(1)
         runPipeline(meta)
+        if (quadCheck && meta != null) checkQuads(meta)
         recording?.let {
-            finishForRecording(it)
+            if (!quadFrame) finishForRecording(it)
             encodeFrame(it, timestamp)
         }
         pendingSnap?.let { snap ->
@@ -1662,8 +1688,18 @@ class Renderer(
         }
         rec.lastTimestamp = timestamp
         rec.lastWallNs = SystemClock.elapsedRealtimeNanos()
-        if (!rec.preroll) rec.clipFrames++
+        if (!rec.preroll) {
+            rec.clipFrames++
+            if (quadFrame) rec.quadFrames++
+        }
         if (knockNow and 128 != 0) return
+
+        // The short way draws the frame straight into the encoder's surface; where that isn't one to
+        // one (zoomed, another lens's size), into the long way's image, which is drawn as before.
+        val quad = quadPath?.takeIf { quadFrame }
+        val quadMap = if (quad != null) quadMap(rec) else null
+        if (quad != null && quadMap == null) quad.drawInto(if (rec.bakeLut) viewTex else logTex, quadColour!!, rec.bakeLut, quadDials)
+        quadWhole = quad != null && quadMap == null
 
         // A second context shares our textures: it waits on the GPU (not the CPU) for the compute
         // passes. The main context's own commands are in order anyway.
@@ -1685,8 +1721,10 @@ class Renderer(
         GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
         GLES30.glViewport(0, 0, rec.outW, rec.outH)
         if (knockNow and 4 != 0 && knockTex == 0) knockTex = Gl.texture2D(GLES30.GL_RGBA16F, 1, 1, linear = true)
-        if (knockNow and 256 == 0) drawTexture(
-            if (knockNow and 4 != 0) knockTex else recFinish?.out ?: if (rec.bakeLut) target.view else target.log,
+        if (knockNow and 256 != 0) Unit
+        else if (quad != null && quadMap != null && knockNow and 4 == 0) quad.draw(quadColour!!, rec.bakeLut, quadDials, quadMap)
+        else drawTexture(
+            if (knockNow and 4 != 0) knockTex else recFinish?.out?.takeIf { quad == null } ?: if (rec.bakeLut) target.view else target.log,
             rotationQuarterTurns = rec.quarterTurns,
             crop = shaken(zoomed(rec.crop), rec, timestamp),
             // A lens whose frame isn't the encoder's size (a clip carried over from another lens):
@@ -1912,7 +1950,7 @@ class Renderer(
         if (!autoGainFrozen && ++gainFramesUnfrozen >= FIRST_GAIN_FRAMES) autoGainTrusted = true
     }
 
-    private fun currentGain(): Float = 2f.pow(totalGainEv) * exposureComp
+    private fun currentGain(): Float = if (trying) 1f else 2f.pow(totalGainEv) * exposureComp
 
     /** Sensor timestamp of the frame before (0: none yet), for the time between frames. */
     private var lastTimestamp = 0L
@@ -1954,8 +1992,22 @@ class Renderer(
         val wb = meta?.wbGains ?: floatArrayOf(1f, 1f, 1f, 1f)
         val prepWb = FloatArray(4) { wb[it] * shift[it] }
 
-        // Pass 1: normalise RAW: with the pixel fix one thread per 2×2 quad, without one per pixel
-        // (see PipelineShaders.prepFixDefects).
+        quadFrame = quadsFor(recording)
+        if (quadFrame && runQuads(meta, prepWb, recording!!)) return
+
+        prepRaw(meta, prepWb)
+        stage(2)
+        photo?.let { burstFrame(it, meta, prepWb) }
+        if (activeCleanup() >= 2) updateColourChange(prepWb, meta)
+        stage(4)
+        develop(meta)
+    }
+
+    /**
+     * Pass 1: normalise RAW: with the pixel fix one thread per 2×2 quad, without one per pixel
+     * (see PipelineShaders.prepFixDefects).
+     */
+    private fun prepRaw(meta: FrameMeta?, prepWb: FloatArray) {
         val fix = activeCleanup() >= 1
         val prep = if (fix) prepFixProgram else prepProgram
         GLES30.glUseProgram(prep)
@@ -1970,19 +2022,16 @@ class Renderer(
         else if (fix) GLES31.glDispatchCompute((w / 2 + 15) / 16, (h / 2 + 15) / 16, 1)
         else GLES31.glDispatchCompute((w + 15) / 16, (h + 15) / 16, 1)
         GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT)
-        stage(2)
-        photo?.let { burstFrame(it, meta, prepWb) }
-        if (activeCleanup() >= 2) updateColourChange(prepWb, meta)
-        stage(4)
-        develop(meta)
     }
 
+    /** White-balanced camera RGB → the linear light of log profile [p]'s gamut. */
+    private fun colourMatrix(meta: FrameMeta?, p: LogProfile) = ColorMath.multiply(ColorMath.convert(Primaries.REC709, p.primaries),
+        meta?.ccm ?: doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
+
     /** Pass 2: demosaic, colour noise reduction, colour, log, the view (and the clean log). */
-    private fun develop(meta: FrameMeta?) {
+    private fun develop(meta: FrameMeta?, target: DevelopTarget = developTarget()) {
         val p = profile
-        val ccm = meta?.ccm ?: doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
-        val camToTarget = ColorMath.multiply(ColorMath.convert(Primaries.REC709, p.primaries), ccm)
-        val target = developTarget()
+        val camToTarget = colourMatrix(meta, p)
         val prog = target.program
         val outW = target.width
         val outH = target.height
@@ -2006,6 +2055,228 @@ class Renderer(
         GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT or GLES31.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT)
         stage(3)
         if (activeCleanup() >= 2) logColourNrMotion()
+    }
+
+    // ---- A full-size clip's short way, without colour NR (see QuadPath) ----
+
+    /** Debug (adb quads=false): such clips take the passes they had before 2026-12-22, to compare. */
+    @Volatile var quadsOn = true
+    /** Debug (adb quadcheck=true): the next viewfinder frame developed both ways at full size; the event log says what they differ by. */
+    @Volatile var quadCheck = false
+    private var quadPath: QuadPath? = null
+    /** This GPU can't: not looked at again by this renderer. */
+    private var quadsOut = false
+    /** This frame goes the short way, with these colours and dials. */
+    private var quadFrame = false
+    private var quadColour: QuadPath.Colour? = null
+    private var quadDials: QuadPath.Dials? = null
+    /** Its whole image is in viewTex / logTex as well (it couldn't be drawn straight into the encoder's surface). */
+    private var quadWhole = false
+    /** The screen shows its viewfinder image (else, zoomed in on a baked clip, that whole one). */
+    private var quadShows = false
+    /** [compareWays] at work: the long way runs at full size without colour NR, and writes the log and the view. */
+    private var comparing = false
+    /** On a made-up RAW ([tryQuads]): not at the gain the scene in front of the camera has. */
+    private var trying = false
+
+    /** What a clip needs the short way to have been tried for. */
+    private enum class QuadKind { LOG, VIEW, DIALS }
+    private var quadCompileNs = 0L
+    /** Per [QuadKind], once asked: see [quadVerdict]. */
+    private val quadOk = arrayOfNulls<Boolean>(QuadKind.entries.size)
+
+    /**
+     * Whether [rec]'s frame can go the short way: full size, no colour NR, and tried on this phone
+     * before ([tryQuads]). Asked for every frame, so a clip can change over (colour NR shed when hot).
+     */
+    private fun quadsFor(rec: Recording?): Boolean {
+        if (rec == null || !quadsOn || quadsOut || rec.failed || rec.superpixel || rec.scaled || photo != null || activeCleanup() >= 2 ||
+            knockNow and KNOCK_LONG_WAY != 0) return false
+        if (quadVerdict(if (!rec.bakeLut) QuadKind.LOG else if (finishOn()) QuadKind.DIALS else QuadKind.VIEW) != true) return false
+        // Usually compiled between clips; not for a clip that comes from another lens, or whose log
+        // profile changes: one program a frame then (~1 ms each from the driver's cache), the frame going the long way.
+        return try {
+            !(quadPath ?: QuadPath(w, h, sensor.redOffset).also { quadPath = it }).compileNext(profile.shaderId)
+        } catch (e: Exception) {
+            quadsFailed(e)
+        }
+    }
+
+    private fun quadsFailed(e: Exception): Boolean {
+        EventLog.log("The short way through the GPU doesn't work here: full-size clips go the long one", e)
+        quadsOut = true
+        quadFrame = false
+        return false
+    }
+
+    /** The passes of the short way up to the encoder's draw; false (and never again) when they fail here. */
+    private fun runQuads(meta: FrameMeta?, prepWb: FloatArray, rec: Recording): Boolean = try {
+        val q = quadPath!!
+        val colour = quadColours(meta)
+        val dials = if (rec.bakeLut && finishOn()) currentDials() else null
+        quadColour = colour
+        quadDials = dials
+        quadWhole = false
+        if (knockNow and 2 == 0) quadPrep(q, meta, prepWb)
+        stage(2)
+        if (dials != null) {
+            if (knockNow and 8 == 0) q.developForDials(colour, dials)
+            if (knockNow and KNOCK_PYRAMID == 0) q.pyramid(dials)
+        }
+        stage(3)
+        true
+    } catch (e: Exception) {
+        quadsFailed(e)
+    }
+
+    private fun currentDials() = QuadPath.Dials(photoTexture, photoClarity, photoDehaze)
+
+    private fun quadColours(meta: FrameMeta?): QuadPath.Colour {
+        val p = profile
+        val baked = bakedNow() // one answer for the whole frame: a program can have it written in
+        return QuadPath.Colour(colourMatrix(meta, p), currentGain(), p.shaderId, oneTable = baked && lutEnabled) { setViewUniforms(it, p, baked) }
+    }
+
+    private fun quadPrep(q: QuadPath, meta: FrameMeta?, prepWb: FloatArray) {
+        val (rx, ry) = sensor.redOffset
+        val b = meta?.blackLevel ?: FloatArray(4)
+        // From 2×2 positions to R, G_even, G_odd, B.
+        val black = FloatArray(4) { b[((ry + (it shr 1)) and 1) * 2 + ((rx + it) and 1)] }
+        q.prep(rawTex, shadingTex, black, meta?.whiteLevel ?: 1023f, prepWb, shadingMost, fix = activeCleanup() >= 1)
+    }
+
+    /**
+     * The encoder's frame as pixels of the image (QuadPath.draw's map), or null where it isn't one
+     * to one: zoomed, shaken, another lens's size, or drawn in a second context.
+     */
+    private fun quadMap(rec: Recording): IntArray? {
+        if (rec.ownContext || zoom > 1.0005f || debugShakePx > 0 || rec.quarterTurns % 2 != 0) return null
+        val (cx, cy, cw, ch) = rec.crop
+        val x = (cx * w).roundToInt()
+        val y = (cy * h).roundToInt()
+        if (abs(cx * w - x) > 0.01f || abs(cy * h - y) > 0.01f || abs(cw * w - rec.outW) > 0.01f || abs(ch * h - rec.outH) > 0.01f) return null
+        // The surface's row 0 is the picture's bottom; the front camera's half turn turns both axes.
+        val turned = rec.quarterTurns == 2
+        val back = rec.mirror != turned
+        return intArrayOf(if (back) x + rec.outW - 1 else x, if (turned) y else y + rec.outH - 1, if (back) -1 else 1, if (turned) 1 else -1)
+    }
+
+    /** Between clips: the images freed at the first frame after one (until then the screen may be drawn from them again). */
+    private fun dropQuads() {
+        if (!quadFrame) return
+        quadFrame = false
+        quadWhole = false
+        quadPath?.release()
+    }
+
+    /** What trying the short way for [kind] gave on this phone: whether the pictures were the same; null: not tried. */
+    private fun quadVerdict(kind: QuadKind) = quadOk[kind.ordinal] ?: quadKey(kind).let { key ->
+        quadStore?.takeIf { it.contains(key) }?.getBoolean(key, false)
+    }.also { quadOk[kind.ordinal] = it }
+    /** This driver and these shaders; with the sensor's Bayer order, what a verdict is good for. */
+    private val quadBuild by lazy { "${GLES30.glGetString(GLES30.GL_VERSION)} %08x ".format(QuadShaders.revision) }
+    private fun quadKey(kind: QuadKind) = quadBuild + "${sensor.redOffset.first}${sensor.redOffset.second} $kind"
+
+    /**
+     * Between clips, a step at a time so the viewfinder hardly notices: the short way's programs
+     * compiled, one a frame, and on a phone (driver, version of the shaders) it hasn't run on, the
+     * way tried: a made-up RAW with something of everything in it developed both ways, and used
+     * only where the pictures are the same. Other GPUs can't all be tested on a desk, and a
+     * shader some driver gets wrong would otherwise show up as someone's ruined clip. Before the
+     * frame's own upload: it uses the same images.
+     */
+    private fun tryQuads(meta: FrameMeta?) {
+        if (meta == null || quadsOut || photo != null || photoMode || superpixel) return
+        val t0 = SystemClock.elapsedRealtimeNanos()
+        try {
+            val q = quadPath ?: if (QuadPath.possible(w, h)) QuadPath(w, h, sensor.redOffset).also { quadPath = it } else {
+                EventLog.log("Full-size clips go the long way through the GPU: it has no 16-bit fixed-point images")
+                quadsOut = true
+                return
+            }
+            if (q.compileNext(profile.shaderId)) {
+                quadCompileNs += SystemClock.elapsedRealtimeNanos() - t0
+                return
+            }
+            if (quadCompileNs > 0) {
+                android.util.Log.i("AuthRec", "short way: programs compiled in %.0f ms".format(quadCompileNs / 1e6))
+                quadCompileNs = 0
+            }
+            val kind = QuadKind.entries.firstOrNull { quadVerdict(it) == null } ?: return
+            trying = true
+            q.drawPattern(rawTex, meta.blackLevel, meta.whiteLevel)
+            val wb = floatArrayOf(2f, 1f, 1f, 1.8f)
+            // Dehaze below 0 is a bloom, other maths than above.
+            val tried = (if (kind == QuadKind.DIALS) listOf(-0.66f, 0.5f) else listOf(0f)).map { compareWays(kind, meta, wb, QuadPath.Dials(0.3f, 0.2f, it), 768, 768) }
+            val same = tried.all { it.same }
+            EventLog.log("Short way through the GPU for full-size clips, tried for $kind: ${tried.joinToString("; ")}: ${if (same) "used" else "NOT used"} (${(SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000} ms)")
+            quadOk[kind.ordinal] = same
+            quadStore?.let { store ->
+                val edit = store.edit()
+                store.all.keys.filter { !it.startsWith(quadBuild) }.forEach { edit.remove(it) } // an older driver's or version's
+                edit.putBoolean(quadKey(kind), same).apply()
+            }
+        } catch (e: Exception) {
+            quadsFailed(e)
+        } finally {
+            if (trying) quadPath?.release()
+            trying = false
+        }
+    }
+
+    /**
+     * [quadCheck]: the viewfinder's frame, just developed, developed both ways at full size and compared
+     * but for the outermost two pixels, where the long way's demosaic takes the wrong colours' neighbours.
+     */
+    private fun checkQuads(meta: FrameMeta) {
+        if (recording != null || photo != null || quadPath?.compileNext(profile.shaderId) != false) return
+        quadCheck = false
+        for (kind in QuadKind.entries) {
+            val found = runCatching { compareWays(kind, meta, FloatArray(4) { meta.wbGains[it] * wbShift[it] }, currentDials(), w - 4, h - 4) }
+            EventLog.log("Short way against long way, this frame at gain ${"%.2f".format(currentGain())}, $kind: ${found.getOrElse { "failed: $it" }}")
+        }
+        quadPath?.release()
+    }
+
+    /** The RAW in rawTex with [meta] and white balance [prepWb], developed at full size both ways as a clip of [kind] would be; compared over the [cw]×[ch] pixels in its middle. */
+    private fun compareWays(kind: QuadKind, meta: FrameMeta, prepWb: FloatArray, dials: QuadPath.Dials, cw: Int, ch: Int): QuadPath.Difference {
+        val q = quadPath!!
+        var finished: FinishTarget? = null
+        comparing = true
+        try {
+            prepRaw(meta, prepWb)
+            develop(meta, DevelopTarget(if (fastNr()) fastDevelopProgram else developProgram, viewTex, logTex, w, h))
+            if (kind == QuadKind.DIALS) finished = FinishTarget(w, h).also { applyFinish(viewTex, it, viewOctave = 0, dials) }
+            val colour = quadColours(meta)
+            quadPrep(q, meta, prepWb)
+            if (finished != null) {
+                q.developForDials(colour, dials)
+                q.pyramid(dials)
+            }
+            val difference = QuadPath.Difference()
+            val image = finished?.out ?: if (kind == QuadKind.LOG) logTex else viewTex
+            val withDials = if (finished != null) dials else null
+            for (y in 0 until ch step COMPARE_ROWS) {
+                q.compare(difference, image, colour, kind != QuadKind.LOG, withDials, (w - cw) / 2, (h - ch) / 2 + y, cw, minOf(COMPARE_ROWS, ch - y))
+            }
+            q.tryDrawInto(image, colour, kind != QuadKind.LOG, withDials) // what a zoomed clip does
+            return difference
+        } finally {
+            comparing = false
+            finished?.release()
+        }
+    }
+
+    /**
+     * The size of the short way's viewfinder image: the whole image as large as the screen shows it
+     * (one resampling, and no pixels made that aren't shown), at most a colour per quad; that
+     * also where the two are so close that noise would beat ([beatsWithNoise]).
+     */
+    private fun quadViewSize(place: Placement, quarter: Boolean): Pair<Int, Int> {
+        val shown = if (quarter) place.h / place.showY else place.w / place.showX
+        // Peaking looks at the image's own pixels: the size it's used to.
+        if (zoom > 1.0005f || peaking || shown >= w / 2 || beatsWithNoise(w / 2 / shown)) return w / 2 to h / 2
+        return shown.roundToInt() to (shown * h / w).roundToInt()
     }
 
     // ---- Temporal colour noise reduction (see PipelineShaders.developBase) ----
@@ -2190,19 +2461,10 @@ class Renderer(
      * for [prog], with our log profile [p]: the baked view LUT when one matches the settings, else
      * the source LUT with eDR / conversion / strength done per pixel (while a bake catches up).
      */
-    private fun setViewUniforms(prog: Int, p: LogProfile) {
-        pendingBaked?.let { (key, lut) ->
-            pendingBaked = null
-            bakedTex = uploadLutTexture(lut, bakedTex)
-            bakedSize = lut.size
-            bakedKey = key
-        }
-        val key = currentViewKey()?.takeIf { bakeViewLut }
-        val baked = key != null && key == bakedKey
-        if (key != null && !baked) requestBake(key)
+    private fun setViewUniforms(prog: Int, p: LogProfile, baked: Boolean = bakedNow()) {
         Gl.bindTexture(1, GLES30.GL_TEXTURE_3D, if (baked) bakedTex else lutTex)
         // Writing the full-size log image costs ~100 MB of memory traffic a frame; skip it unless used.
-        GLES30.glUniform1i(Gl.uniform(prog, "uWriteLog"), if (recording?.bakeLut == false || pendingLogCapture != null || photoNrPending) 1 else 0)
+        GLES30.glUniform1i(Gl.uniform(prog, "uWriteLog"), if (recording?.bakeLut == false || pendingLogCapture != null || photoNrPending || comparing) 1 else 0)
         GLES30.glUniform1i(Gl.uniform(prog, "uWriteView"), if (viewFromLog() || photoNrPending) 0 else 1)
         GLES30.glUniform1i(Gl.uniform(prog, "uUseLut"), if (lutEnabled) 1 else 0)
         if (baked) {
@@ -2235,6 +2497,20 @@ class Renderer(
         GLES30.glUniform1f(Gl.uniform(prog, "uVibrance"), vibrance)
     }
 
+    /** Whether the look as it's set now is in the one baked table ([ViewLut]); one that isn't yet is asked for. */
+    private fun bakedNow(): Boolean {
+        pendingBaked?.let { (key, lut) ->
+            pendingBaked = null
+            bakedTex = uploadLutTexture(lut, bakedTex)
+            bakedSize = lut.size
+            bakedKey = key
+        }
+        val key = currentViewKey()?.takeIf { bakeViewLut } ?: return false
+        if (key == bakedKey) return true
+        requestBake(key)
+        return false
+    }
+
     /** [again]: the frame the screen shows, drawn once more for new glass shapes ([redrawGlass]): nothing of it is made anew. */
     private fun drawToScreen(again: Boolean = false) {
         // The (possibly rotated) image letterboxed into the view, or its recorded frame filling it.
@@ -2243,14 +2519,20 @@ class Renderer(
         val place = place(imgAspect, frameCrop, bandAcross = !quarter, viewW, viewH, viewFill)
         val crop = place.crop(quarter, zoom)
         val target = developTarget()
-        val fromLog = viewFromLog()
+        // The short way's own image of the frame; zoomed with the look baked in, the clip's (sharper).
+        if (quadFrame && !again) {
+            quadShows = !(quadWhole && recording?.bakeLut == true)
+            if (quadShows && knockNow and 64 == 0) quadViewSize(place, quarter).let { (sw, sh) -> quadPath!!.viewfinder(quadColour!!, quadDials, sw, sh) }
+        }
+        val quad = quadPath?.takeIf { quadFrame && quadShows }
+        val fromLog = !quadFrame && viewFromLog()
         if (fromLog && knockNow and 64 == 0 && !again) makeViewFromLog(target)
-        val texW = if (fromLog) w / 2 else target.width
-        val texH = if (fromLog) h / 2 else target.height
+        val texW = quad?.smallW ?: if (fromLog) w / 2 else target.width
+        val texH = quad?.smallH ?: if (fromLog) h / 2 else target.height
         // The dials on the viewfinder (the photo just taken: its own finished image, once; a
         // recording with the look baked in: the frame it records; recording log: none, its GPU
         // time goes to the clip).
-        val finished = photoFinish?.takeIf { photo?.done == true } ?: recFinish ?: if (again) viewFinish else if (finishOn() && recording == null && !fromLog) {
+        val finished = photoFinish?.takeIf { photo?.done == true } ?: recFinish?.takeIf { !quadFrame } ?: if (again) viewFinish else if (finishOn() && recording == null && !fromLog) {
             viewFinish?.takeIf { it.width != texW || it.height != texH }?.let { it.release(); viewFinish = null }
             val octave = kotlin.math.log2(w.toFloat() / texW).roundToInt().coerceIn(0, 2)
             (viewFinish ?: FinishTarget(texW, texH).also { viewFinish = it }).also { applyFinish(target.view, it, viewOctave = octave) }
@@ -2260,7 +2542,7 @@ class Renderer(
             null
         }
         val scene = sceneTexture()
-        val tex = if (scene != 0) scene else finished?.out ?: if (fromLog) spViewTex else target.view
+        val tex = if (scene != 0) scene else finished?.out ?: quad?.small ?: if (fromLog) spViewTex else target.view
         val letterbox = place.rect
         val rects = glassRects
         drawnRects = rects
@@ -3132,12 +3414,34 @@ class Renderer(
     private var finishProgram = 0
 
     /** Photo mode's dials on [view] into [t] ([viewOctave]: 0 the full photo, 1 half its size). */
-    private fun applyFinish(view: Int, t: FinishTarget, viewOctave: Int) {
+    private fun applyFinish(view: Int, t: FinishTarget, viewOctave: Int, dials: QuadPath.Dials = currentDials()) {
         if (finishProgram == 0) {
             finishDownProgram = Gl.computeProgram(PipelineShaders.finishDown)
             finishUpProgram = Gl.computeProgram(PipelineShaders.finishUp)
             finishProgram = Gl.computeProgram(PipelineShaders.photoFinish)
         }
+        if (knockNow and KNOCK_PYRAMID == 0) finishPyramid(view, t, viewOctave, dials)
+        if (knockNow and KNOCK_FINISH != 0) return
+        GLES30.glUseProgram(finishProgram)
+        Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, view)
+        Gl.bindTexture(1, GLES30.GL_TEXTURE_2D, t.brightness[finishLevel(0, viewOctave)])
+        Gl.bindTexture(2, GLES30.GL_TEXTURE_2D, t.brightness[finishLevel(1, viewOctave)])
+        Gl.bindTexture(3, GLES30.GL_TEXTURE_2D, t.coarse)
+        Gl.bindTexture(4, GLES30.GL_TEXTURE_2D, t.coarseGlow)
+        GLES31.glBindImageTexture(0, t.out, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
+        GLES30.glUniform1i(Gl.uniform(finishProgram, "uB0Self"), if (viewOctave > 0) 1 else 0)
+        GLES30.glUniform1f(Gl.uniform(finishProgram, "uTexture"), dials.texture)
+        GLES30.glUniform1f(Gl.uniform(finishProgram, "uClarity"), dials.clarity)
+        GLES30.glUniform1f(Gl.uniform(finishProgram, "uDehaze"), dials.dehaze)
+        GLES31.glDispatchCompute((t.width + 15) / 16, (t.height + 15) / 16, 1)
+        GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT)
+    }
+
+    /** The level as blurred as level [n] of the full photo's, for a view [viewOctave] octaves smaller. */
+    private fun finishLevel(n: Int, viewOctave: Int) = (n - viewOctave).coerceIn(0, FINISH_LEVELS - 1)
+
+    /** [applyFinish]'s pyramids of [view], and what the last pass needs of their coarse levels. */
+    private fun finishPyramid(view: Int, t: FinishTarget, viewOctave: Int, dials: QuadPath.Dials) {
         GLES30.glUseProgram(finishDownProgram)
         for (k in 0 until FINISH_LEVELS) {
             Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, if (k == 0) view else t.brightness[k - 1])
@@ -3149,8 +3453,7 @@ class Renderer(
             GLES31.glDispatchCompute((t.levelW[k] + 15) / 16, (t.levelH[k] + 15) / 16, 1)
             GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT)
         }
-        // The level as blurred as level [n] of the full photo's, for a view [viewOctave] octaves smaller.
-        fun level(n: Int) = (n - viewOctave).coerceIn(0, FINISH_LEVELS - 1)
+        fun level(n: Int) = finishLevel(n, viewOctave)
         t.coarseAt(level(1))
         GLES30.glUseProgram(finishUpProgram)
         Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, t.brightness[level(3)])
@@ -3158,21 +3461,8 @@ class Renderer(
         (1..5).forEachIndexed { i, n -> Gl.bindTexture(2 + i, GLES30.GL_TEXTURE_2D, t.glow[level(n)]) }
         GLES31.glBindImageTexture(0, t.coarse, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
         GLES31.glBindImageTexture(1, t.coarseGlow, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
-        GLES30.glUniform1i(Gl.uniform(finishUpProgram, "uGlow"), if (photoDehaze < 0f) 1 else 0)
+        GLES30.glUniform1i(Gl.uniform(finishUpProgram, "uGlow"), if (dials.dehaze < 0f) 1 else 0)
         GLES31.glDispatchCompute((t.levelW[t.coarseLevel] + 15) / 16, (t.levelH[t.coarseLevel] + 15) / 16, 1)
-        GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT)
-        GLES30.glUseProgram(finishProgram)
-        Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, view)
-        Gl.bindTexture(1, GLES30.GL_TEXTURE_2D, t.brightness[level(0)])
-        Gl.bindTexture(2, GLES30.GL_TEXTURE_2D, t.brightness[level(1)])
-        Gl.bindTexture(3, GLES30.GL_TEXTURE_2D, t.coarse)
-        Gl.bindTexture(4, GLES30.GL_TEXTURE_2D, t.coarseGlow)
-        GLES31.glBindImageTexture(0, t.out, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
-        GLES30.glUniform1i(Gl.uniform(finishProgram, "uB0Self"), if (viewOctave > 0) 1 else 0)
-        GLES30.glUniform1f(Gl.uniform(finishProgram, "uTexture"), photoTexture)
-        GLES30.glUniform1f(Gl.uniform(finishProgram, "uClarity"), photoClarity)
-        GLES30.glUniform1f(Gl.uniform(finishProgram, "uDehaze"), photoDehaze)
-        GLES31.glDispatchCompute((t.width + 15) / 16, (t.height + 15) / 16, 1)
         GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT)
     }
 
@@ -3213,7 +3503,10 @@ class Renderer(
         val t0 = SystemClock.elapsedRealtimeNanos()
         val target = developTarget()
         // A clip with the look and the dials baked in: what it records.
-        val view = recFinish?.out ?: if (viewFromLog()) {
+        val view = if (quadFrame) {
+            quadPath!!.drawInto(viewTex, quadColour!!, view = true, quadDials)
+            viewTex
+        } else recFinish?.out ?: if (viewFromLog()) {
             // Recording log at full size: the develop pass wrote only the log.
             GLES30.glUseProgram(viewLogProgram)
             Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, target.log)
@@ -3259,6 +3552,7 @@ class Renderer(
 
     private fun deliverLogCapture(width: Int, onFrame: (Bitmap) -> Unit) {
         val height = width * h / w
+        if (quadFrame) quadPath!!.drawInto(logTex, quadColour!!, view = false, null)
         val tex = Gl.texture2D(GLES30.GL_RGBA8, width, height, linear = true)
         val fbo = IntArray(1).also { GLES30.glGenFramebuffers(1, it, 0) }[0]
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
@@ -3287,8 +3581,13 @@ class Renderer(
         updateShading(gains)
     }
 
+    /** The highest gain of each channel in the shading map (R, G_even, G_odd, B). */
+    private val shadingMost = FloatArray(4) { 1f }
+
     private fun updateShading(gains: FloatArray) {
         val (cols, rows) = shadingDims
+        shadingMost.fill(0f)
+        for (i in gains.indices) if (gains[i] > shadingMost[i and 3]) shadingMost[i and 3] = gains[i]
         val buf = ByteBuffer.allocateDirect(gains.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().put(gains)
         buf.rewind()
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadingTex)
@@ -3388,6 +3687,14 @@ class Renderer(
         // whole pipeline lets the clock drop, and busy % × MHz then overstates it by about a third.
         private val KNOCK_ORDER = intArrayOf(0, 18, 22, 26, 50, 0, 36, 38, 52, 100, 4, 20, 0, 63, 191, 0)
         private const val KNOCK_NS = 6_000_000_000L
+        /** [knock]'s bits for a clip with the dials, and the one that sends a step the long way. */
+        private const val KNOCK_PYRAMID = 512
+        private const val KNOCK_FINISH = 1024
+        private const val KNOCK_LONG_WAY = 2048
+        /** [compareWays] reads the pictures back this many rows at a time. */
+        private const val COMPARE_ROWS = 256
+        /** What [tryQuads] found on this phone, across starts of the app (the activity sets it). */
+        @Volatile var quadStore: android.content.SharedPreferences? = null
         /** Frames taken from the reader at most (it has 10; the camera needs some): preview, recording. */
         private const val MAX_PENDING = 4
         private const val MAX_PENDING_RECORDING = 8

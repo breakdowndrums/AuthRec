@@ -18,7 +18,7 @@ go --ez photo false --ez simple false --ez bake false --ez superpixel false --es
 go --ez pipetiming false --ez knockcycle true ${ORDER:+--es} ${ORDER:+knockorder} $ORDER; sleep 2
 $ADB logcat -c; go --es cmd rec; sleep $((STEPS*6+4))
 go --es cmd stop; sleep 4
-$ADB logcat -d -s AuthRec | grep "knock " | sed -E 's/.*AuthRec *: //' > $K/$L.steps.txt
+$ADB logcat -d -s AuthRec | grep "knock \|knocked " | sed -E 's/.*AuthRec *: //' > $K/$L.steps.txt
 wait
 $ADB pull /data/misc/perfetto-traces/knock-$L $K/$L.trace > /dev/null 2>&1 || $ADB shell "cat /data/misc/perfetto-traces/knock-$L" > $K/$L.trace
-echo "$L: $(wc -l < $K/$L.steps.txt | tr -d ' ') steps, $(wc -l < $K/$L.busy.txt | tr -d ' ') busy samples"
+echo "$L: $(grep -c "^knock " $K/$L.steps.txt) steps, $(wc -l < $K/$L.busy.txt | tr -d ' ') busy samples"
