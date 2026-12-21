@@ -45,9 +45,11 @@ import android.widget.ScrollView
 import android.widget.TextView
 import com.authrec.record.SoftwareTranscoder
 import com.authrec.record.Transcoder
+import com.authrec.ui.DateRail
 import com.authrec.ui.Glass
 import com.authrec.ui.GlassDialog
 import com.authrec.ui.GlassDrawable
+import com.authrec.ui.PageSlider
 import com.authrec.ui.PhotoCell
 import com.authrec.ui.PhotoGrid
 import com.authrec.ui.PhotoView
@@ -61,7 +63,8 @@ import kotlin.math.abs
 
 /**
  * The gallery: the clips in Movies/AuthRec (Videos, the first tab) and the photos in
- * Pictures/AuthRec (Pictures), newest first ([GalleryMedia]). Opened from the camera's gallery
+ * Pictures/AuthRec (Pictures), newest first ([GalleryMedia]), side by side: a sideways swipe or a
+ * tap on the tabs slides from one to the other ([PageSlider]). Opened from the camera's gallery
  * button (on the tab of the newest item) and from Settings → App → Gallery in either layout; the
  * camera is closed meanwhile.
  *
@@ -70,6 +73,7 @@ import kotlin.math.abs
  * Pictures: a grid, pinched to see many small ones or a few large ([PhotoGrid]); a tap opens the
  * photo full screen (pinch or double-tap to zoom, swipe for the next, pinched small: back) with share, delete and "Open with…" (the phone's own viewer or editor). A DNG beside a
  * JPEG is one photo marked RAW: delete removes both, share asks which.
+ * Both have their dates up the left margin ([DateRail]).
  *
  * Lists the clips this install made; with READ_MEDIA_VIDEO (asked once) also older ones, e.g.
  * from before a debug ⇄ release reinstall. Photos: this install's only (no permission is asked).
@@ -92,7 +96,6 @@ class RecordingsActivity : Activity() {
     private lateinit var kit: UiKit
     private lateinit var list: ListView
     private lateinit var noClips: TextView
-    private lateinit var summary: TextView
     private val main = Handler(Looper.getMainLooper())
     private val thumbnails = Executors.newSingleThreadExecutor()
     private var clips = emptyList<Clip>()
@@ -113,18 +116,21 @@ class RecordingsActivity : Activity() {
 
     // ---- The screen ----
     private lateinit var ambient: ImageView
-    private lateinit var content: LinearLayout
+    /** All of the screen but the viewer; it slides the two pages. */
+    private lateinit var content: PageSlider
     private lateinit var headerRow: LinearLayout
-    private lateinit var tabsView: View
-    private lateinit var markTab: (Int) -> Unit
+    /** How much there is: one text for each tab, crossfaded with the slide. */
+    private lateinit var summaryBox: FrameLayout
+    private lateinit var summaries: List<TextView>
+    private val summaryTexts = arrayOf("", "")
     private lateinit var videoPage: FrameLayout
     private lateinit var photoPage: FrameLayout
     private lateinit var photoGrid: PhotoGrid
+    /** The clips' dates, up the left margin (the pictures' are [PhotoGrid.rail]). */
+    private lateinit var clipDates: DateRail
     private lateinit var noPhotos: TextView
-    /** 0 Videos, 1 Pictures. */
-    private var tab = 0
-    private var videoSummary = ""
-    private var photoSummary = ""
+    /** 0 Videos, 1 Pictures: the one shown, or sliding in. */
+    private val tab get() = content.page
     private var photos = emptyList<GalleryMedia.Photo>()
     /** The grid's thumbnails (and the viewer's first picture), and the clips'. */
     private val photoThumbs = object : LruCache<Thumb, Bitmap>((Runtime.getRuntime().maxMemory() / 5).coerceAtMost(64L shl 20).toInt()) {
@@ -173,7 +179,7 @@ class RecordingsActivity : Activity() {
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) { back() }
         }
-        showTab(if (intent.getStringExtra(EXTRA_TAB) == TAB_PICTURES) 1 else 0, animate = false)
+        content.goTo(if (intent.getStringExtra(EXTRA_TAB) == TAB_PICTURES) 1 else 0, animate = false)
         loadAmbient()
         if (checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED ||
             getSharedPreferences("authrec", MODE_PRIVATE).getBoolean("askedVideoAccess", false)) {
@@ -185,7 +191,7 @@ class RecordingsActivity : Activity() {
         }
         intent.getIntExtra("view", -1).takeIf { it >= 0 && it < photos.size }?.let { i ->
             intent.removeExtra("view")
-            showTab(1, animate = false)
+            content.goTo(1, animate = false)
             openPhoto(i)
         }
     }
@@ -236,7 +242,7 @@ class RecordingsActivity : Activity() {
         super.onConfigurationChanged(newConfig)
         arrange()
         showVideos()
-        photoAdapter.notifyDataSetChanged()
+        photoGrid.refresh()
         if (viewing >= 0) arrangeViewer()
     }
 
@@ -278,10 +284,11 @@ class RecordingsActivity : Activity() {
             setRenderEffect(RenderEffect.createBlurEffect(dp(60).toFloat(), dp(60).toFloat(), Shader.TileMode.MIRROR))
             alpha = 0.45f
         }
-        summary = kit.label("", 12f, dim = true).apply { maxLines = 3 }
-        val (tabs, mark) = kit.track(listOf("Videos", "Pictures"), tabs = true) { showTab(it, animate = true) }
-        tabsView = tabs
-        markTab = mark
+        summaries = List(2) { kit.label("", 12f, dim = true).apply { maxLines = 3 } }
+        summaryBox = FrameLayout(this).apply {
+            summaries.forEach { addView(it, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER_VERTICAL)) }
+        }
+        val (tabs, _) = kit.track(listOf("Videos", "Pictures"), tabs = true) { content.goTo(it, animate = true) }
         headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -310,15 +317,23 @@ class RecordingsActivity : Activity() {
             clipToPadding = false
             setPadding(0, 0, 0, dp(16))
         }
+        // The dates stand in the margin, left of the page they belong to.
+        fun FrameLayout.addRail(rail: DateRail) {
+            rail.translationX = -dp(DateRail.WIDTH_DP).toFloat()
+            addView(rail, FrameLayout.LayoutParams(dp(DateRail.WIDTH_DP), MATCH_PARENT))
+        }
+        clipDates = DateRail(this, list)
         videoPage = FrameLayout(this).apply {
             addView(list, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addRail(clipDates)
             addView(noClips, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START))
         }
         photoGrid = PhotoGrid(this).apply {
             zoom = getSharedPreferences("authrec", MODE_PRIVATE).getInt(PREF_GRID, PhotoGrid.DEFAULT_ZOOM)
             onZoom = { getSharedPreferences("authrec", MODE_PRIVATE).edit().putInt(PREF_GRID, it).apply() }
-            grid.adapter = photoAdapter
-            grid.setOnItemClickListener { _, _, position, _ -> openPhoto(position) }
+            bind = ::bindPhoto
+            onOpen = ::openPhoto
+            rail = DateRail(this@RecordingsActivity, grid)
         }
         noPhotos = kit.label("No photos yet. Photo mode's pictures show here.\nOnes from before the app was reinstalled are in the phone's own gallery (Pictures/AuthRec).", 14f, dim = true).apply {
             setLineSpacing(0f, 1.2f)
@@ -327,16 +342,31 @@ class RecordingsActivity : Activity() {
         }
         photoPage = FrameLayout(this).apply {
             addView(photoGrid, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addRail(photoGrid.rail!!)
             addView(noPhotos, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START))
         }
         val pages = FrameLayout(this).apply {
-            addView(videoPage, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-            addView(photoPage, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            clipChildren = false
+            listOf(videoPage, photoPage).forEach {
+                it.visibility = View.INVISIBLE // the slider shows them
+                addView(it, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            }
         }
-        content = LinearLayout(this).apply {
+        content = PageSlider(this).apply {
             orientation = LinearLayout.VERTICAL
+            // The pages slide to the screen's edges, over the margins.
+            clipChildren = false
+            clipToPadding = false
             addView(headerRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(pages, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = dp(10) })
+            this.pages = listOf(videoPage, photoPage)
+            onMove = { at ->
+                kit.slideTrack(tabs, at)
+                // One has faded out before the other fades in: the two texts never lie over each other.
+                summaries.forEachIndexed { i, s -> s.alpha = (1f - 2f * abs(at - i)).coerceIn(0f, 1f) }
+            }
+            // A message left on the other tab has been read.
+            onRest = { summaries.forEachIndexed { i, s -> if (i != tab) s.text = summaryTexts[i] } }
         }
         buildViewer()
         val root = FrameLayout(this).apply {
@@ -348,6 +378,7 @@ class RecordingsActivity : Activity() {
             // Clear of the camera cut-out (the picture behind fills the whole screen).
             setOnApplyWindowInsetsListener { _, insets ->
                 cutout = insets.getInsets(WindowInsets.Type.displayCutout())
+                content.edges = insets.getInsetsIgnoringVisibility(WindowInsets.Type.systemGestures())
                 arrange()
                 if (viewing >= 0) arrangeViewer()
                 insets
@@ -367,39 +398,25 @@ class RecordingsActivity : Activity() {
      */
     private fun arrange() {
         val side = dp(if (upright) 14 else 24)
-        content.setPadding(side + cutout.left, dp(14) + cutout.top, side + cutout.right, cutout.bottom)
+        // (Left at least as wide as the dates written there.)
+        content.setPadding(maxOf(side, dp(DateRail.WIDTH_DP + 2)) + cutout.left, dp(14) + cutout.top, side + cutout.right, cutout.bottom)
         if (arrangedUpright != upright) {
             arrangedUpright = upright
-            (summary.parent as? ViewGroup)?.removeView(summary)
-            if (upright) {
-                summary.gravity = Gravity.START
-                content.addView(summary, 1, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
-            } else {
-                summary.gravity = Gravity.END
-                headerRow.addView(summary, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(16) })
-            }
+            (summaryBox.parent as? ViewGroup)?.removeView(summaryBox)
+            summaries.forEach { it.gravity = if (upright) Gravity.START else Gravity.END }
+            if (upright) content.addView(summaryBox, 1, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+            else headerRow.addView(summaryBox, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(16) })
         }
     }
 
-    private fun showTab(i: Int, animate: Boolean) {
-        tab = i
-        markTab(i)
-        listOf(videoPage, photoPage).forEachIndexed { k, p ->
-            p.animate().cancel()
-            if (k == i) {
-                p.visibility = View.VISIBLE
-                if (animate) {
-                    p.alpha = 0f
-                    p.animate().alpha(1f).setDuration(180).start()
-                } else p.alpha = 1f
-            } else p.visibility = View.INVISIBLE
-        }
-        summary.text = if (i == 0) videoSummary else photoSummary
+    private fun summarise(tab: Int, text: String) {
+        summaryTexts[tab] = text
+        summaries[tab].text = text
     }
 
     /** A message in the summary's place (it goes when the tab changes). */
     private fun say(text: String) {
-        summary.text = text
+        summaries[tab].text = text
     }
 
     /** The newest clip or photo behind everything, blurred (nothing: black). */
@@ -476,8 +493,7 @@ class RecordingsActivity : Activity() {
     private fun loadVideos() {
         clips = query()
         val total = clips.sumOf { it.bytes }
-        videoSummary = "${clips.size} ${if (clips.size == 1) "clip" else "clips"} · ${mb(total)}"
-        if (tab == 0) summary.text = videoSummary
+        summarise(0, "${clips.size} ${if (clips.size == 1) "clip" else "clips"} · ${mb(total)}")
         showVideos()
         intent.getStringExtra("compress")?.let { name ->
             intent.removeExtra("compress")
@@ -517,6 +533,12 @@ class RecordingsActivity : Activity() {
         rowUpdaters.clear()
         noClips.visibility = if (clips.isEmpty()) View.VISIBLE else View.GONE
         clipAdapter.notifyDataSetChanged()
+        clipDates.set(clips.days { it.addedS }, 1, DateRail.Level.DAY)
+    }
+
+    private fun <T> List<T>.days(added: (T) -> Long): IntArray {
+        val zone = java.time.ZoneId.systemDefault()
+        return IntArray(size) { DateRail.dayOf(added(this[it]), zone) }
     }
 
     /**
@@ -691,28 +713,18 @@ class RecordingsActivity : Activity() {
     private fun loadPhotos() {
         photos = GalleryMedia.photos(this)
         val raws = photos.count { it.dng != null }
-        photoSummary = "${photos.size} ${if (photos.size == 1) "photo" else "photos"}" +
-            (if (raws > 0) " · $raws with RAW" else "") + " · ${mb(photos.sumOf { it.bytes })}"
-        if (tab == 1) summary.text = photoSummary
+        summarise(1, "${photos.size} ${if (photos.size == 1) "photo" else "photos"}" +
+            (if (raws > 0) " · $raws with RAW" else "") + " · ${mb(photos.sumOf { it.bytes })}")
         noPhotos.visibility = if (photos.isEmpty()) View.VISIBLE else View.GONE
-        photoAdapter.notifyDataSetChanged()
+        photoGrid.setPhotos(photos.days { it.addedS })
     }
 
-    private val photoAdapter = object : BaseAdapter() {
-        override fun getCount() = photos.size
-        override fun getItem(position: Int) = photos[position]
-        override fun getItemId(position: Int) = position.toLong()
-
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val cell = convertView as? PhotoCell ?: PhotoCell(this@RecordingsActivity)
-            PhotoGrid.still(cell)
-            val p = photos[position]
-            cell.raw = p.dng != null
-            cell.corner = photoGrid.cornerPx
-            cell.contentDescription = p.name + if (p.dng != null) ", with RAW" else ""
-            bindThumb(cell, p.uri, thumbPx(photoGrid.cellPx))
-            return cell
-        }
+    private fun bindPhoto(cell: PhotoCell, i: Int) {
+        val p = photos[i]
+        cell.raw = p.dng != null
+        cell.corner = photoGrid.cornerPx
+        cell.contentDescription = p.name + if (p.dng != null) ", with RAW" else ""
+        bindThumb(cell, p.uri, thumbPx(photoGrid.cellPx))
     }
 
     /** A thumbnail in the cache: zoomed out, hundreds of small ones show at once, so there are sizes. */
@@ -1193,8 +1205,8 @@ class RecordingsActivity : Activity() {
                 if (isDestroyed) return@post
                 load()
                 // Not String.format: the "%" of the share would be read as a format specifier.
-                summary.text = r.error?.let { "Compress: $it" }
-                    ?: "Saved ${mb(r.bytes)} (${(r.bytes * 100 / c.bytes.coerceAtLeast(1)).toInt()} % of ${c.name}) in ${r.seconds.toInt()} s"
+                say(r.error?.let { "Compress: $it" }
+                    ?: "Saved ${mb(r.bytes)} (${(r.bytes * 100 / c.bytes.coerceAtLeast(1)).toInt()} % of ${c.name}) in ${r.seconds.toInt()} s")
             }
         }, "compress").start()
     }
@@ -1221,8 +1233,8 @@ class RecordingsActivity : Activity() {
                 if (isDestroyed) return@post
                 load()
                 // Not String.format: the "%" of the share would be read as a format specifier.
-                summary.text = r.error?.let { "Compress: $it" }
-                    ?: "Saved ${mb(r.bytes)} (${(r.bytes * 100 / c.bytes.coerceAtLeast(1)).toInt()} % of ${c.name}) in ${r.seconds.toInt()} s"
+                say(r.error?.let { "Compress: $it" }
+                    ?: "Saved ${mb(r.bytes)} (${(r.bytes * 100 / c.bytes.coerceAtLeast(1)).toInt()} % of ${c.name}) in ${r.seconds.toInt()} s")
             }
         }, "compress").start()
     }

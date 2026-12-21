@@ -14,8 +14,10 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.animation.DecelerateInterpolator
+import android.widget.BaseAdapter
 import android.widget.FrameLayout
 import android.widget.GridView
 import kotlin.math.abs
@@ -29,6 +31,10 @@ import kotlin.math.roundToInt
  * the fingers; when the cells reach the next size the columns change around the picture between
  * the fingers and the others glide from where they were to their new places. The pinch is read
  * here, outside the grid, which is scaled meanwhile (its own touch coordinates move with it).
+ *
+ * Smaller than the usual size the photos are grouped by date (owner: "grouped in some dates, but
+ * only when you zoom out a bit"): each date starts a new row, by day, or by month or year where
+ * days would leave the rows too empty or the cells are too small to name them. The dates themselves stand in the margin ([DateRail]).
  */
 internal class PhotoGrid(context: Context) : FrameLayout(context) {
     /** The size chosen, an index into [STEPS]; kept by the caller ([onZoom]). */
@@ -38,6 +44,21 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
             requestLayout()
         }
     var onZoom: (Int) -> Unit = {}
+    /** Fills a cell with photo i. */
+    var bind: (PhotoCell, Int) -> Unit = { _, _ -> }
+    /** Photo i was tapped. */
+    var onOpen: (Int) -> Unit = {}
+    /** The dates beside the grid. */
+    var rail: DateRail? = null
+
+    /** The photos' days ([DateRail.dayOf]), newest first. */
+    private var days = IntArray(0)
+    /** The photo at each place of the grid; -1: left empty, so the next date starts a new row. */
+    private var places = IntArray(0)
+    private var placeOf = IntArray(0)
+    /** For each row whether a date ends with it (a wider gap follows). */
+    private var lastRow = BooleanArray(0)
+    private var arranged = false
 
     val grid: GridView = object : GridView(context) {
         // Fades out under the header, runs off the screen's foot.
@@ -67,7 +88,29 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
     /** The cells' corners: rounder while they're large. */
     val cornerPx: Float get() = dp(if (cellPx >= dp(100)) 10 else if (cellPx >= dp(60)) 7 else 4).toFloat()
 
+    private val adapter = object : BaseAdapter() {
+        override fun getCount() = places.size
+        override fun getItem(position: Int) = places[position]
+        override fun getItemId(position: Int) = position.toLong()
+        override fun areAllItemsEnabled() = false
+        override fun isEnabled(position: Int) = places.getOrElse(position) { -1 } >= 0
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val cell = convertView as? PhotoCell ?: PhotoCell(context)
+            still(cell)
+            val i = places[position]
+            cell.foot = if (lastRow.getOrElse(position / grid.numColumns.coerceAtLeast(1)) { false }) dp(GROUP_GAP_DP) else 0
+            cell.vacant = i < 0
+            // Measured anew: a GridView keeps a used cell's size, which was another before a pinch.
+            cell.forceLayout()
+            if (i >= 0) bind(cell, i)
+            return cell
+        }
+    }
+
     init {
+        grid.adapter = adapter
+        grid.setOnItemClickListener { _, _, position, _ -> places.getOrElse(position) { -1 }.takeIf { it >= 0 }?.let { onOpen(it) } }
         addView(grid, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 
@@ -86,16 +129,84 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
 
     private fun applyColumns() {
         val g = gap(zoom)
-        if (grid.numColumns != columns(zoom)) grid.numColumns = columns(zoom)
+        val n = columns(zoom)
+        if (grid.numColumns != n || !arranged) {
+            arrange(n)
+            // In this order: new columns drop the grid's rows and with them the place it would
+            // keep after a change of data (which would win over placeAt's).
+            adapter.notifyDataSetChanged()
+            if (grid.numColumns != n) grid.numColumns = n
+        }
         grid.horizontalSpacing = g
         grid.verticalSpacing = g
     }
 
+    /** Which photo goes where in [n] columns: one after the other, or each date from a new row. */
+    private fun arrange(n: Int) {
+        arranged = true
+        val plain = (days.size + n - 1) / n
+        fun rows(level: DateRail.Level): Int {
+            var rows = 0
+            var i = 0
+            while (i < days.size) {
+                val k = DateRail.key(days[i], level)
+                var j = i
+                while (j < days.size && DateRail.key(days[j], level) == k) j++
+                rows += (j - i + n - 1) / n
+                i = j
+            }
+            return rows
+        }
+        val level: DateRail.Level
+        if (zoom > DEFAULT_ZOOM) {
+            // By day only while "21 Nov" fits beside a single row.
+            level = DateRail.Level.entries.firstOrNull { (it != DateRail.Level.DAY || cellPx >= dp(DAY_CELL_DP)) && rows(it) <= plain * FULLNESS + 1 }
+                ?: DateRail.Level.YEAR
+            val at = ArrayList<Int>(days.size * 2)
+            val ends = ArrayList<Boolean>()
+            for (i in days.indices) {
+                if (i > 0 && DateRail.key(days[i], level) != DateRail.key(days[i - 1], level)) {
+                    while (at.size % n != 0) at.add(-1)
+                    while (ends.size < at.size / n) ends.add(false)
+                    ends[ends.lastIndex] = true
+                }
+                at.add(i)
+            }
+            places = at.toIntArray()
+            lastRow = ends.toBooleanArray()
+        } else {
+            // A row may hold several days here, so its date is about right; by month (or year)
+            // where days change faster than rows.
+            level = DateRail.Level.entries.firstOrNull { l -> days.map { DateRail.key(it, l) }.distinct().size <= plain * ROUGHLY } ?: DateRail.Level.YEAR
+            places = IntArray(days.size) { it }
+            lastRow = BooleanArray(0)
+        }
+        placeOf = IntArray(days.size)
+        places.forEachIndexed { at, i -> if (i >= 0) placeOf[i] = at }
+        rail?.set(IntArray((places.size + n - 1) / n) { days[places[it * n]] }, n, level)
+    }
+
+    /** The photos anew ([days]: each one's, newest first), or the same ones with changed details. */
+    fun setPhotos(days: IntArray) {
+        this.days = days
+        arranged = false
+        if (inner > 0) applyColumns()
+    }
+
+    /** Binds the cells in view again. */
+    fun refresh() = adapter.notifyDataSetChanged()
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val before = inner
         inner = MeasureSpec.getSize(widthMeasureSpec)
+        // Turned: the photo at the top stays there (new columns start the grid at its top).
+        val top = if (before > 0 && before != inner && grid.firstVisiblePosition > 0) photoAt(grid.firstVisiblePosition) else -1
         applyColumns()
+        if (top >= 0) placeAt(top, 0)
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
+
+    private fun photoAt(place: Int) = places.getOrElse(place) { -1 }
 
     /**
      * Two fingers down are a pinch until all are up. Read straight from the fingers' distance:
@@ -136,6 +247,7 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
 
     private fun begin(x: Float, y: Float) {
         settle?.cancel()
+        rail?.quiet(true)
         want = cellPx * grid.scaleX
         anchor = itemAt(x, y)
         grid.pivotX = x
@@ -150,6 +262,7 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
 
     private fun end() {
         settle?.cancel()
+        rail?.quiet(false)
         settle = ValueAnimator.ofFloat(grid.scaleX, 1f).apply {
             duration = 200
             interpolator = DecelerateInterpolator(1.6f)
@@ -165,13 +278,13 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
 
     /** The picture at a point of this view, or the nearest one. */
     private fun itemAt(x: Float, y: Float): Int {
-        val i = (0 until grid.childCount).minBy { i ->
+        val i = (0 until grid.childCount).filter { photoAt(grid.firstVisiblePosition + it) >= 0 }.minByOrNull { i ->
             val c = grid.getChildAt(i)
             val dx = c.left + c.width / 2f - x
-            val dy = c.top + c.height / 2f - y
+            val dy = c.top + c.width / 2f - y
             dx * dx + dy * dy
-        }
-        return grid.firstVisiblePosition + i
+        } ?: return 0
+        return photoAt(grid.firstVisiblePosition + i)
     }
 
     /** To the cells of size [z], the pictures gliding from where they show now. */
@@ -184,7 +297,8 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
             val c = grid.getChildAt(i)
             val l = px + (c.x - px) * s0
             val t = py + (c.y - py) * s0
-            before[grid.firstVisiblePosition + i] = RectF(l, t, l + c.width * c.scaleX * s0, t + c.height * c.scaleY * s0)
+            val photo = photoAt(grid.firstVisiblePosition + i)
+            if (photo >= 0) before[photo] = RectF(l, t, l + c.width * c.scaleX * s0, t + c.width * c.scaleY * s0)
         }
         gliding?.cancel()
         zoom = z
@@ -195,7 +309,7 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
         placeAt(anchor, (py - cellPx / 2f).toInt()) {
             glide(List(grid.childCount) { i ->
                 val c = grid.getChildAt(i)
-                val from = before[grid.firstVisiblePosition + i]
+                val from = before[photoAt(grid.firstVisiblePosition + i)]
                 c.pivotX = 0f
                 c.pivotY = 0f
                 if (from == null || c.width == 0) Move(c, 0f, 0f, 1f, 0f)
@@ -227,13 +341,14 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
     }
 
     /**
-     * Lays the grid out with picture [i]'s row at [top], as near as the list's ends allow, then
+     * Lays the grid out with photo [i]'s row at [top], as near as the list's ends allow, then
      * runs [then], all before the next frame is drawn. In two steps: setSelection brings the row
      * into view and the list is scrolled the rest once laid out. (setSelectionFromTop is ignored
      * by a GridView in touch mode, and new columns make it drop its rows and its position.)
      */
     private fun placeAt(i: Int, top: Int, then: () -> Unit = {}) {
-        grid.setSelection(i)
+        val at = placeOf.getOrElse(i) { return }
+        grid.setSelection(at)
         pendingMove?.let { grid.viewTreeObserver.removeOnPreDrawListener(it) }
         pendingMove = object : ViewTreeObserver.OnPreDrawListener {
             override fun onPreDraw(): Boolean {
@@ -241,7 +356,8 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
                 pendingMove = null
                 val first = grid.getChildAt(0) ?: return true
                 val n = grid.numColumns.coerceAtLeast(1)
-                val now = first.top + (i / n - grid.firstVisiblePosition / n) * (first.height + grid.verticalSpacing)
+                val now = grid.getChildAt(at - grid.firstVisiblePosition)?.top
+                    ?: (first.top + (at / n - grid.firstVisiblePosition / n) * (first.height + grid.verticalSpacing))
                 if (now != top) grid.scrollListBy(now - top)
                 then()
                 return true
@@ -252,8 +368,8 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
 
     /** Scrolls to picture [i] if it isn't in view (back from the viewer, which was swiped on). */
     fun reveal(i: Int) {
-        if (i !in 0 until grid.count) return
-        if (i < grid.firstVisiblePosition || i > grid.lastVisiblePosition) placeAt(i, (height - cellPx) / 2)
+        val at = placeOf.getOrElse(i) { return }
+        if (at < grid.firstVisiblePosition || at > grid.lastVisiblePosition) placeAt(i, (height - cellPx) / 2)
     }
 
     companion object {
@@ -262,9 +378,16 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
         const val DEFAULT_ZOOM = 2
         private const val BASE_DP = 116
         private const val MOVE_MS = 200L
+        /** The extra gap after a date, zoomed out. */
+        private const val GROUP_GAP_DP = 10
+        /** Grouped by date the grid may be this many times as long as without, else a coarser date is used. */
+        private const val FULLNESS = 2f
+        private const val DAY_CELL_DP = 42
+        /** Not grouped: up to this many dates to a row are still named by the row's first photo. */
+        private const val ROUGHLY = 1.5f
 
-        /** A recycled cell without what a move left on it (call when binding). */
-        fun still(cell: View) {
+        /** A recycled cell without what a move left on it. */
+        private fun still(cell: View) {
             cell.translationX = 0f
             cell.translationY = 0f
             cell.scaleX = 1f
@@ -293,6 +416,21 @@ internal class PhotoCell(context: Context) : View(context) {
     var key: Any? = null
     var raw = false
     var corner = 0f
+    /** Holds no photo (the rest of a date's last row): draws nothing. */
+    var vacant = false
+        set(v) {
+            if (field == v) return
+            field = v
+            importantForAccessibility = if (v) IMPORTANT_FOR_ACCESSIBILITY_NO else IMPORTANT_FOR_ACCESSIBILITY_AUTO
+            if (v) {
+                key = null
+                contentDescription = null
+                set(null)
+            }
+            invalidate()
+        }
+    /** Room under the picture, in px (after a date's last row); set before it's measured. */
+    var foot = 0
 
     var bitmap: Bitmap? = null
         private set
@@ -315,7 +453,7 @@ internal class PhotoCell(context: Context) : View(context) {
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec)
-        setMeasuredDimension(w, w)
+        setMeasuredDimension(w, w + foot)
     }
 
     /** Gives a little when pressed, as the other controls do. */
@@ -332,8 +470,9 @@ internal class PhotoCell(context: Context) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
+        if (vacant) return
         val w = width.toFloat()
-        val h = height.toFloat()
+        val h = w
         if (small != 1f) canvas.scale(small, small, w / 2, h / 2)
         val b = bitmap
         val s = shader
