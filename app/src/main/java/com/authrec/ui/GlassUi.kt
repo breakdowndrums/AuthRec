@@ -214,11 +214,23 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     private val hintCloseBox = FrameLayout(a).apply {
         contentDescription = "Close"
         setOnClickListener { closeHint() }
-        addView(kit.button("✕") { }.apply {
+        val cross = kit.button("✕") { }.apply {
             isClickable = false
             isFocusable = false
             isDuplicateParentStateEnabled = true
-        }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
+            // Its own press animation would see the finger come down and never go up (the box
+            // takes the touch), and leave it shrunk: the box animates it instead.
+            setOnTouchListener(null)
+        }
+        addView(cross, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
+        setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> cross.animate().scaleX(0.94f).scaleY(0.94f).setDuration(70).start()
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL ->
+                    cross.animate().scaleX(1f).scaleY(1f).setDuration(140).start()
+            }
+            false
+        }
     }
     private val hintRow = LinearLayout(a).apply {
         orientation = LinearLayout.HORIZONTAL
