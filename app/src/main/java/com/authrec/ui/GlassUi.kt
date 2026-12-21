@@ -145,6 +145,25 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         foreground = TorchIcon(this, a.dp(2).toFloat()) { a.capture.torch }
         contentDescription = "Torch"
     }
+    /**
+     * The gallery, above flip: between clips in the place Snap has during one (never both), so it
+     * stays clear of the lens track and the zoom ruler above the record button and of flip / pause.
+     * Its face is the newest clip or photo; it opens on that one's tab.
+     */
+    private val galleryThumb = GalleryThumb(a.dp(3.5f).toFloat(), a.dp(2).toFloat())
+    private var galleryPictures = false
+    private val galleryWatcher = com.authrec.GalleryMedia.Watcher(a, a.dp(46)) { latest, thumb ->
+        galleryPictures = latest?.video == false
+        galleryThumb.set(thumb, animate = true)
+    }
+    private val galleryButton = roundChip("") { a.openGallery(pictures = galleryPictures) }.apply {
+        foreground = galleryThumb
+        contentDescription = "Gallery"
+        addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) = galleryWatcher.start()
+            override fun onViewDetachedFromWindow(v: View) = galleryWatcher.stop()
+        })
+    }
     private var lensKeys = emptyList<String>()
     /** Which of [fakeLensLabels] is "in use" (their chips are keyed -1, -2, …). */
     private var fakeLens = -2
@@ -710,7 +729,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         // The hint after the EV slider: the slider's view reaches 130 px left of its capsule (room
         // for its number) and takes touches from 40 px left of it, which is where the hint's ✕ is.
         listOf(a.info, recPill, modeBox, leftColumn, settingsChip, a.exposureSlider, hint, zoomRuler, recordButton, lensColumn,
-            flipButton, pauseButton, snapButton, mirrorButton, torchButton, proBarScroll,
+            flipButton, pauseButton, snapButton, galleryButton, mirrorButton, torchButton, proBarScroll,
             aePanel, isoPanel, shutterPanel, wbPanel, fpsPanel, a.focusBar, a.priorityPanel, adjustPanel, settingsSheet, lookSheet,
         ).forEach { controls.addView(it) }
         listOf(aePanel, isoPanel, shutterPanel, wbPanel, fpsPanel).forEach { it.visibility = View.GONE }
@@ -812,6 +831,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         place(flipButton, a.dp(46), a.dp(46), bottom or end, right = roundRight, bottom = a.dp(18))
         place(pauseButton, a.dp(46), a.dp(46), bottom or end, right = roundRight, bottom = a.dp(18))
         place(snapButton, a.dp(46), a.dp(46), bottom or end, right = roundRight, bottom = a.dp(18 + 46 + 14))
+        place(galleryButton, a.dp(46), a.dp(46), bottom or end, right = roundRight, bottom = a.dp(18 + 46 + 14))
         // Under the EV slider (which ends 17 % of the height above the bottom), level with flip.
         place(mirrorButton, a.dp(40), a.dp(40), bottom or end, right = rightColumnW + (sliderW - a.dp(40)) / 2, bottom = a.dp(21))
         place(torchButton, a.dp(40), a.dp(40), bottom or end, right = rightColumnW + (sliderW - a.dp(40)) / 2, bottom = a.dp(21))
@@ -882,6 +902,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         place(flipButton, a.dp(46), a.dp(46), top or start, left = roundLeft, top = recCentre - a.dp(23))
         place(pauseButton, a.dp(46), a.dp(46), top or start, left = roundLeft, top = recCentre - a.dp(23))
         place(snapButton, a.dp(46), a.dp(46), top or start, left = roundLeft, top = recCentre - a.dp(23 + 46 + 14))
+        place(galleryButton, a.dp(46), a.dp(46), top or start, left = roundLeft, top = recCentre - a.dp(23 + 46 + 14))
         val smallLeft = (w / 2 - recSize / 2 - a.dp(40)) / 2
         place(mirrorButton, a.dp(40), a.dp(40), top or start, left = smallLeft, top = recCentre - a.dp(20))
         place(torchButton, a.dp(40), a.dp(40), top or start, left = smallLeft, top = recCentre - a.dp(20))
@@ -1271,7 +1292,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         choice("Haptics", false, listOf("On" to true, "Off" to false), { a.haptics }) { a.setHaptics(it) }
         choice("Layout", false, listOf("Glass" to false, "Classic" to true), { a.classicUi }) { a.setClassicUi(it) }
         divider(false)
-        action(false, "Recordings") { a.openRecordings() }
+        action(false, "Gallery") { a.openGallery() }
         action(false, "Lenses") { a.showLensMenu(settingsChip) }
         divider(false)
         action(false, "Rescan lenses") { toggle(settingsSheet); a.rescanLenses() }
@@ -1457,7 +1478,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             if (pro) proSettings += r
         }
         buttons(true, "Import .cube LUT…" to { a.pickLut() }, "Edit look / make LUT…" to { a.openLookEditor() })
-        buttons(false, "Recordings…" to { a.openRecordings() }, "About & licences" to { com.authrec.About.show(a, kit, heldTurn) })
+        buttons(false, "Gallery…" to { a.openGallery() }, "About & licences" to { com.authrec.About.show(a, kit, heldTurn) })
         buttons(false, "Lenses…" to { a.showLensMenu(settingsChip) }, "Rescan lenses" to { toggle(settingsSheet); a.rescanLenses() })
         // On its own row: as a third button it wrapped onto two lines in the upright sheet (QA, 2026-11-13).
         buttons(false, "Send diagnostics…" to { a.sendDiagnostics() })
@@ -1706,8 +1727,13 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         }
         val trackW = cols * cellW + 2 * pad
-        if (upright) place(lensColumn, WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = imgBottom + a.dp(10))
-        else place(lensColumn, WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END, right = (rightColumnW - trackW) / 2, top = lensTop)
+        if (upright) {
+            place(lensColumn, WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = imgBottom + a.dp(10))
+            // The gallery / Snap button stands level with the track, over flip: a wide track (four
+            // lenses, 15 Ultra) reached it, so there it moves outwards.
+            val clear = minOf(screenH / 2 + trackW / 2 + a.dp(12), screenH - a.dp(46 + 10))
+            for (b in listOf(galleryButton, snapButton)) (b.layoutParams as FrameLayout.LayoutParams).apply { if (leftMargin < clear) leftMargin = clear }
+        } else place(lensColumn, WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END, right = (rightColumnW - trackW) / 2, top = lensTop)
 
         // The zoom ruler, against the track on the side the thumb isn't: upright a row over it (on
         // the image's foot, where the Pro bar steps back), its mark over the track's middle; in
@@ -1799,6 +1825,10 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         snapButton.isEnabled = !a.snapBusy && !a.stopping
         snapButton.alpha = if (snapButton.isEnabled) 1f else 0.5f
         flipButton.isEnabled = !busy && !a.scanning
+        // Snap has its place during a clip. (Not dimmed for a photo's burst: it would blink at every shot.)
+        galleryButton.visibility = if (recording) View.GONE else View.VISIBLE
+        galleryButton.isEnabled = !busy && !a.scanning
+        galleryButton.alpha = if (galleryButton.isEnabled || a.photoBusy) 1f else 0.5f
         mirrorButton.visibility = if (current?.front == true) View.VISIBLE else View.GONE
         kit.setOn(mirrorButton, a.mirrorFront)
         mirrorButton.isEnabled = !busy

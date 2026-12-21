@@ -5,7 +5,7 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- The short tap when recording starts / stops / pauses and when a photo is taken. -->
     <uses-permission android:name="android.permission.VIBRATE" />
-    <!-- The recordings list: clips an earlier install made (this install's own need nothing). -->
+    <!-- The gallery: clips an earlier install made (this install's own clips and photos need nothing). -->
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <!-- Only for fetching the look model on request (lookgen.ModelStore, through the system's
          DownloadManager, which needs it): the owner's choice of one tap over browser + import
@@ -62,7 +62,7 @@
         <activity
             android:name=".RecordingsActivity"
             android:exported="true"
-            android:label="AuthRec Recordings"
+            android:label="AuthRec Gallery"
             android:screenOrientation="landscape"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
         <!-- The ISP source as a prototype (HLG from the camera's ISP + the look), adb only: see IspLabActivity. -->
