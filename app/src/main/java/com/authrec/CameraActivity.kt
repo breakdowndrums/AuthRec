@@ -223,6 +223,14 @@ class CameraActivity : Activity() {
     }
     internal var aspect = FrameAspect.OPEN_GATE
         private set
+    /**
+     * Viewfinder Fill: the recorded frame as large as the screen allows, the controls over it
+     * (owner, 2026-12-21: "fill the screen (recording) ie 16:9 etc or stay like it is now
+     * (default)"); Fit (false): the whole 4:3 image, as before. Only the viewfinder changes
+     * (Renderer.place): what is recorded and photographed is the same either way.
+     */
+    internal var viewFill = false
+        private set
 
     /** The original layout instead of Glass (Settings → Interface). */
     internal var classicUi = false
@@ -455,6 +463,7 @@ class CameraActivity : Activity() {
         photoDehaze = prefs.getInt("photoDehaze", 0)
         classicUi = prefs.getString("uiStyle", "glass") == "classic"
         aspect = runCatching { FrameAspect.valueOf(prefs.getString("aspect", null)!!) }.getOrDefault(FrameAspect.OPEN_GATE)
+        viewFill = prefs.getBoolean("viewFill", false)
         profile = runCatching { LogProfile.valueOf(prefs.getString("profile", null)!!) }.getOrDefault(LogProfile.APPLE_LOG)
         codec = runCatching { VideoCodec.valueOf(prefs.getString("codec", null)!!) }.getOrDefault(VideoCodec.HEVC_10)
         source = runCatching { Source.valueOf(prefs.getString("source", null)!!) }.getOrDefault(Source.RAW)
@@ -509,6 +518,7 @@ class CameraActivity : Activity() {
             .putInt("photoDehaze", photoDehaze)
             .putString("uiStyle", if (classicUi) "classic" else "glass")
             .putString("aspect", aspect.name)
+            .putBoolean("viewFill", viewFill)
             .putString("profile", profile.name)
             .putString("codec", codec.name)
             .putString("source", source.name)
@@ -1001,6 +1011,7 @@ class CameraActivity : Activity() {
         val s = com.authrec.gl.SceneStage(path)
         s.glassRects = glassRects
         stage = s
+        applyAspect()
         stageReady = false
         // A renderer still starting up (seconds on the emulator, longer than release() waits) has
         // the surface's attach waiting on its thread; had the stage taken the surface by then, that
@@ -1212,8 +1223,18 @@ class CameraActivity : Activity() {
         settingsChanged()
     }
 
+    internal fun setViewFill(on: Boolean) {
+        viewFill = on
+        applyAspect()
+        settingsChanged()
+    }
+
     private fun applyAspect() {
         syncResolution()
+        renderer?.viewFill = viewFill
+        ispRenderer?.viewFill = viewFill
+        // The stage's picture is cut 4:3 (no sensor to round to).
+        stage?.let { it.frameKeep = (FrameAspect.OPEN_GATE.ratio / aspect.ratio).coerceAtMost(1f); it.viewFill = viewFill }
         ispCamera?.let { ispRenderer?.frameCrop = ispFrame(it).third }
         val cam = camera ?: return
         renderer?.frameCrop = frameSize(cam).third
@@ -1296,19 +1317,21 @@ class CameraActivity : Activity() {
         val (_, vw, vh) = surface ?: return
         val cam = camera ?: return
         if (capture.af == AfMode.MANUAL && !simple) return
-        // Undo the preview letterboxing, then the display rotation, to get image coordinates.
+        // Undo the preview's placement (letterboxed, or the frame filling the screen: the
+        // renderer's own sums), then the display rotation, to get image coordinates.
         val w = cam.info.size.width.toFloat()
         val h = cam.info.size.height.toFloat()
         val quarter = displayQuarterTurns % 2 == 1
         val imgAspect = if (quarter) h / w else w / h
-        val (iw, ih) = if (vw.toFloat() / vh > imgAspect) vh * imgAspect to vh.toFloat() else vw.toFloat() to vw / imgAspect
-        var u = (x - (vw - iw) / 2) / iw
-        var v = (y - (vh - ih) / 2) / ih
+        val place = Renderer.place(imgAspect, frameSize(cam).third, bandAcross = !quarter, vw, vh, viewFill)
+        // Its rectangle is in GL pixels, counted from the bottom.
+        var u = (x - place.x) / place.w
+        var v = (y - (vh - place.y - place.h)) / place.h
         if (u !in 0f..1f || v !in 0f..1f) return
-        // Zoomed, the screen shows the image's middle 1/zoom.
+        // The screen shows the image's middle showX × showY (Fill), and of that the middle 1/zoom.
         val z = renderer?.zoom?.coerceAtLeast(1f) ?: 1f
-        u = 0.5f + (u - 0.5f) / z
-        v = 0.5f + (v - 0.5f) / z
+        u = 0.5f + (u - 0.5f) * place.showX / z
+        v = 0.5f + (v - 0.5f) * place.showY / z
         if (mirrored()) u = 1 - u
         repeat(displayQuarterTurns) { val t = u; u = v; v = 1 - t }
 
@@ -3905,7 +3928,8 @@ class CameraActivity : Activity() {
      * wbwarm / wbtint = -100..100 (white balance trim), mirror = true (front camera as a mirror image),
      * ui = glass | classic (rebuilds the screen),
      * edrhint = reset (the one-time eDR suggestion may come again) | show (show it now),
-     * aspect = 4:3 | 16:9 | 2:1 | 2.39:1 (recorded frame), glasstiming = true (log the backdrop's GPU time),
+     * aspect = 4:3 | 16:9 | 2:1 | 2.39:1 (recorded frame), viewfinder = fit | fill (the whole image | the recorded frame
+     * as large as the screen allows), glasstiming = true (log the backdrop's GPU time),
      * glassrim = 0..3 (`--ei`: the Glass rim: the old hairline | sheen | sheen + the scene's light (default) | that stronger),
      * glasslit = 1..5 (`--ei`: lit shapes' fill, see GlassBackdrop.litStyle; 2 ships), glassgrid = N (`--ei`: squares a side the glass shapes are drawn with),
      * scene = <image file> | off (a picture in the camera image's place, to look at the controls over any scene;
@@ -4097,6 +4121,7 @@ class CameraActivity : Activity() {
         savePrefs()
         updateUi()
         extras.getString("aspect")?.let { v -> FrameAspect.entries.firstOrNull { it.label == v || it.name == v }?.let { setAspect(it) } }
+        extras.getString("viewfinder")?.let { setViewFill(it == "fill") }
         extras.getString("ui")?.let { setClassicUi(it == "classic") }
         if (extras.containsKey("recscale")) debugRecScale = extras.getInt("recscale")
         if (extras.containsKey("recsize")) debugRecSize = extras.getString("recsize")?.split("x")?.mapNotNull { it.toIntOrNull() }

@@ -558,6 +558,8 @@ class Renderer(
      * preview darkens the rest so the framing shows while what's coming in stays visible.
      */
     @Volatile var frameCrop: Float = 1f
+    /** The viewfinder fills the screen with the recorded frame instead of fitting the whole image ([place]). */
+    @Volatile var viewFill = false
     /**
      * Digital zoom, 1 = the whole frame: the middle 1/zoom of the developed image, shown, recorded
      * and photographed alike (a crop scaled to the output: past the point where the crop has fewer
@@ -2180,11 +2182,11 @@ class Renderer(
     }
 
     private fun drawToScreen() {
-        // Letterbox the (possibly rotated) image into the view.
+        // The (possibly rotated) image letterboxed into the view, or its recorded frame filling it.
         val quarter = rotation % 2 == 1
         val imgAspect = if (quarter) h.toFloat() / w else w.toFloat() / h
-        val viewAspect = viewW.toFloat() / viewH
-        val (vw, vh) = if (viewAspect > imgAspect) (viewH * imgAspect).toInt() to viewH else viewW to (viewW / imgAspect).toInt()
+        val place = place(imgAspect, frameCrop, bandAcross = !quarter, viewW, viewH, viewFill)
+        val crop = place.crop(quarter, zoom)
         val target = developTarget()
         val fromLog = viewFromLog()
         if (fromLog && knockNow and 64 == 0) makeViewFromLog(target)
@@ -2204,7 +2206,7 @@ class Renderer(
         }
         val scene = sceneTexture()
         val tex = if (scene != 0) scene else finished?.out ?: if (fromLog) spViewTex else target.view
-        val letterbox = intArrayOf((viewW - vw) / 2, (viewH - vh) / 2, vw, vh)
+        val letterbox = place.rect
         val rects = glassRects
         val glass = if (rects.isNotEmpty()) (backdrop ?: GlassBackdrop().also { backdrop = it }) else null
         val timingStart = if (glassTiming && glass == null) { GLES30.glFinish(); SystemClock.elapsedRealtimeNanos() } else 0L
@@ -2218,18 +2220,19 @@ class Renderer(
             val now = SystemClock.elapsedRealtimeNanos()
             val refresh = now - lastGlassNs >= if (recording == null) GLASS_REFRESH_IDLE_NS else GLASS_REFRESH_RECORDING_NS
             if (refresh) lastGlassNs = now
-            it.prepare(tex, texW, texH, rotation, mirror, letterbox, viewW, viewH, frameCrop, refresh = refresh, zoom = zoom)
+            it.prepare(tex, texW, texH, rotation, mirror, letterbox, viewW, viewH, place.keep, refresh = refresh, crop = crop)
         }
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glViewport(0, 0, viewW, viewH)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
-        GLES30.glViewport(letterbox[0], letterbox[1], vw, vh)
-        val across = if (quarter) texH else texW
-        drawTexture(tex, rotation, peakingTexel = if (peaking) w.toFloat() / texW else 0f, crop = zoomed(null),
-            smooth = beatsWithNoise(across.toFloat() / zoom / vw), mirror = mirror)
-        drawFrameMask(letterbox[0], letterbox[1], vw, vh)
+        GLES30.glViewport(place.x, place.y, place.w, place.h)
+        // Source pixels per screen pixel: the shown share of the texture across the screen's width.
+        val across = (if (quarter) texH else texW) * (crop?.let { if (quarter) it[3] else it[2] } ?: 1f)
+        drawTexture(tex, rotation, peakingTexel = if (peaking) w.toFloat() / texW else 0f, crop = crop,
+            smooth = beatsWithNoise(across / place.w), mirror = mirror)
+        drawFrameMask(place)
         glass?.drawShapes(rects, viewW, viewH, density)
         if (timingStart > 0) {
             GLES30.glFinish()
@@ -2299,42 +2302,10 @@ class Renderer(
 
     private var maskProgram = 0
 
-    /**
-     * Darkens what a cropped frame leaves out (above and below its band of the image at
-     * x, y, w, h on screen) and draws thin frame lines at its edges.
-     */
-    private fun drawFrameMask(x: Int, y: Int, w: Int, h: Int) {
-        val keep = frameCrop
-        if (keep >= 0.999f) return
+    private fun drawFrameMask(place: Placement) {
+        if (place.keep >= 0.999f) return
         if (maskProgram == 0) maskProgram = Gl.renderProgram(PipelineShaders.displayVertex, PipelineShaders.solidFragment)
-        // The band runs along the screen's long side unless the image is shown turned a quarter.
-        val horizontal = rotation % 2 == 0
-        val span = if (horizontal) h else w
-        val bar = ((1f - keep) / 2f * span).roundToInt()
-        GLES30.glUseProgram(maskProgram)
-        GLES30.glEnable(GLES30.GL_BLEND)
-        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
-        GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
-        val color = Gl.uniform(maskProgram, "uColor")
-        fun fill(sx: Int, sy: Int, sw: Int, sh: Int, r: Float, g: Float, b: Float, a: Float) {
-            GLES30.glScissor(sx, sy, sw, sh)
-            GLES30.glUniform4f(color, r, g, b, a)
-            GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
-        }
-        val line = 3
-        if (horizontal) {
-            fill(x, y, w, bar, 0f, 0f, 0f, 0.62f)
-            fill(x, y + h - bar, w, bar, 0f, 0f, 0f, 0.62f)
-            fill(x, y + bar, w, line, 1f, 1f, 1f, 0.55f)
-            fill(x, y + h - bar - line, w, line, 1f, 1f, 1f, 0.55f)
-        } else {
-            fill(x, y, bar, h, 0f, 0f, 0f, 0.62f)
-            fill(x + w - bar, y, bar, h, 0f, 0f, 0f, 0.62f)
-            fill(x + bar, y, line, h, 1f, 1f, 1f, 0.55f)
-            fill(x + w - bar - line, y, line, h, 1f, 1f, 1f, 0.55f)
-        }
-        GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
-        GLES30.glDisable(GLES30.GL_BLEND)
+        frameMask(maskProgram, place)
     }
 
     /** Debug (Recorder.debugBars): red, green, blue, white, 50 % grey across the top third of a [w]×[h] frame. */
@@ -3423,6 +3394,107 @@ class Renderer(
         private const val MERGE_RESOLVE = 3
         private const val HIST_BINS = 64
         private val FULL_FRAME = floatArrayOf(0f, 0f, 1f, 1f)
+
+        /**
+         * Where the viewfinder puts the image on a [viewW]×[viewH] screen. [imageAspect]: the
+         * image's width over its height as the screen shows it (turned or not); the recorded frame
+         * is its middle [keep] across the band, which runs along the screen's width when
+         * [bandAcross] (the image not turned: 16:9 keeps a band of its height) or down it.
+         *
+         * Fit (the viewfinder as it always was): the whole image as large as the screen allows,
+         * letterboxed; the frame's band inside it. Fill (owner, 2026-12-21: "fill the screen
+         * (recording) ie 16:9"): the recorded frame as large as the screen allows, never cut, the
+         * rest of the image beyond it as far as the screen goes (dimmed, as in Fit). On a
+         * 2670×1200 screen 16:9 is 2133×1200 instead of 1600×900, 2.39:1 the full width. 4:3
+         * already touches the screen's short sides, so Fill shows it as Fit does: the only way
+         * to make it bigger is to cut off part of what is recorded, which a viewfinder mustn't.
+         * Turned upright, the same rule: a 16:9 frame (9:16 on screen) 1200×2133.
+         */
+        fun place(imageAspect: Float, keep: Float, bandAcross: Boolean, viewW: Int, viewH: Int, fill: Boolean): Placement {
+            val k = keep.coerceIn(0.05f, 1f)
+            val viewAspect = viewW.toFloat() / viewH
+            if (!fill || k >= 0.999f) {
+                // Exactly as the letterbox always was, so Fit draws pixel for pixel what it did.
+                val (vw, vh) = if (viewAspect > imageAspect) (viewH * imageAspect).toInt() to viewH else viewW to (viewW / imageAspect).toInt()
+                return Placement((viewW - vw) / 2, (viewH - vh) / 2, vw, vh, 1f, 1f, k, bandAcross)
+            }
+            val frameAspect = if (bandAcross) imageAspect / k else imageAspect * k
+            val (fw, fh) = if (viewAspect > frameAspect) viewH * frameAspect to viewH.toFloat() else viewW.toFloat() to viewW / frameAspect
+            // The whole image at that scale (past the screen across the band) and what of it the screen holds.
+            val iw = if (bandAcross) fw else fw / k
+            val ih = if (bandAcross) fh / k else fh
+            val vw = minOf(iw.roundToInt(), viewW)
+            val vh = minOf(ih.roundToInt(), viewH)
+            val keepShown = ((if (bandAcross) fh / vh else fw / vw)).coerceAtMost(1f)
+            return Placement((viewW - vw) / 2, (viewH - vh) / 2, vw, vh, (vw / iw).coerceAtMost(1f), (vh / ih).coerceAtMost(1f), keepShown, bandAcross)
+        }
+
+        /**
+         * Darkens what a cropped frame leaves out (either side of its band of the image as [place]
+         * shows it) and draws thin frame lines at its edges; nothing where the frame fills it.
+         * [program]: displayVertex + solidFragment, made on the caller's context.
+         */
+        internal fun frameMask(program: Int, place: Placement) {
+            val keep = place.keep
+            if (keep >= 0.999f) return
+            val x = place.x
+            val y = place.y
+            val w = place.w
+            val h = place.h
+            // The band runs along the screen's long side unless the image is shown turned a quarter.
+            val horizontal = place.bandAcross
+            val span = if (horizontal) h else w
+            val bar = ((1f - keep) / 2f * span).roundToInt()
+            GLES30.glUseProgram(program)
+            GLES30.glEnable(GLES30.GL_BLEND)
+            GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+            GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
+            val color = Gl.uniform(program, "uColor")
+            fun fill(sx: Int, sy: Int, sw: Int, sh: Int, r: Float, g: Float, b: Float, a: Float) {
+                GLES30.glScissor(sx, sy, sw, sh)
+                GLES30.glUniform4f(color, r, g, b, a)
+                GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+            }
+            val line = 3
+            if (horizontal) {
+                fill(x, y, w, bar, 0f, 0f, 0f, 0.62f)
+                fill(x, y + h - bar, w, bar, 0f, 0f, 0f, 0.62f)
+                fill(x, y + bar, w, line, 1f, 1f, 1f, 0.55f)
+                fill(x, y + h - bar - line, w, line, 1f, 1f, 1f, 0.55f)
+            } else {
+                fill(x, y, bar, h, 0f, 0f, 0f, 0.62f)
+                fill(x + w - bar, y, bar, h, 0f, 0f, 0f, 0.62f)
+                fill(x + bar, y, line, h, 1f, 1f, 1f, 0.55f)
+                fill(x + w - bar - line, y, line, h, 1f, 1f, 1f, 0.55f)
+            }
+            GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+            GLES30.glDisable(GLES30.GL_BLEND)
+        }
+    }
+
+    /**
+     * The image on screen ([Renderer.place]): the rectangle [x], [y], [w], [h] (GL pixels, origin
+     * bottom left, never past the screen) shows the middle [showX] × [showY] of the image (shares
+     * of its width and height as the screen shows it: Fill can reach past the screen); the
+     * recorded frame keeps [keep] of the rectangle across the band, which runs along the screen's
+     * width when [bandAcross]. Taps, the frame mask and the glass all go by this.
+     */
+    class Placement(val x: Int, val y: Int, val w: Int, val h: Int, val showX: Float, val showY: Float, val keep: Float, val bandAcross: Boolean) {
+        val rect get() = intArrayOf(x, y, w, h)
+
+        /**
+         * What the display shader samples ([PipelineShaders.displayVertex]'s uCrop: x, y, width,
+         * height in the image's own axes; null = all): the shown middle, the axes swapped where the
+         * image is drawn turned a quarter ([quarter]), and of that the middle 1/[zoom] (the
+         * digital zoom). Centred, so a mirror changes nothing. Fit unzoomed: null, as always.
+         */
+        fun crop(quarter: Boolean, zoom: Float): FloatArray? {
+            val z = if (zoom <= 1.0005f) 1f else zoom
+            val cx = (if (quarter) showY else showX) / z
+            val cy = (if (quarter) showX else showY) / z
+            if (cx >= 0.9999f && cy >= 0.9999f) return null
+            return floatArrayOf((1f - cx) / 2f, (1f - cy) / 2f, cx, cy)
+        }
     }
 
     private fun EglCore.swapWindow() = EGL14.eglSwapBuffers(display, windowSurface)

@@ -957,6 +957,13 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         }
     }
 
+    /** Under Viewfinder: why Fill changes nothing with a 4:3 frame (Renderer.place). */
+    private fun viewFillNote(note: TextView) {
+        note.text = if (a.viewFill && a.aspect == CameraActivity.FrameAspect.OPEN_GATE)
+            "A 4:3 frame already reaches the screen's edges: Fill shows it as Fit does." else ""
+        note.visibility = if (note.text.isEmpty()) View.GONE else View.VISIBLE
+    }
+
     /**
      * The settings sheet (owner, 2026-12-19, of the flat list: "so cluttered and just looks
      * confusing"): three tabs, each short enough to show whole in landscape. The first is the
@@ -1028,7 +1035,11 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             into.addView(r)
             if (pro) proSettings += r
         }
-        fun frame() = choice("Frame", false, CameraActivity.FrameAspect.entries.map { it.label to it }, { a.aspect }) { a.setAspect(it) }
+        fun frame() {
+            choice("Frame", false, CameraActivity.FrameAspect.entries.map { it.label to it }, { a.aspect }) { a.setAspect(it) }
+            val note = kit.label("", 11f, dim = true)
+            choice("Viewfinder", false, listOf("Fit" to false, "Fill" to true), { viewFillNote(note); a.viewFill }, note = note) { a.setViewFill(it) }
+        }
 
         // Video.
         val resNote = kit.label("", 11f, dim = true)
@@ -1234,6 +1245,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             a.source
         }, usable = { it == CameraActivity.Source.RAW || a.ispOffered() }, note = sourceNote) { a.setSource(it) }
         choice("Frame", false, CameraActivity.FrameAspect.entries.map { it.label to it }, { a.aspect }) { a.setAspect(it) }
+        val viewNote = kit.label("", 11f, dim = true)
+        choice("Viewfinder", false, listOf("Fit" to false, "Fill" to true), { viewFillNote(viewNote); a.viewFill }, note = viewNote) { a.setViewFill(it) }
         videoRows += choice("Frame rate", false, listOf("24" to 24, "25" to 25, "30" to 30), { a.capture.fps }) { a.setFps(it) }
         val codecNote = kit.label("", 11f, dim = true)
         videoRows += codecNote

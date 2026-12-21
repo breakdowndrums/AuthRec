@@ -352,6 +352,8 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
         menu.menu.add(0, 7, 5, if (a.haptics) "Haptics: on" else "Haptics: off")
         menu.menu.add(0, 8, 5, if (a.lutSoften) "Hard looks: softened" else "Hard looks: as made")
         menu.menu.add(0, 9, 5, if (a.zoomLens) "Zoom changes lens: on" else "Zoom changes lens: off")
+        // The recorded frame as large as the screen allows, or the whole image (Glass: Settings → Viewfinder).
+        menu.menu.add(0, 10, 5, if (a.viewFill) "Viewfinder: fill" else "Viewfinder: fit")
         menu.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 0 -> a.setClassicUi(false)
@@ -364,6 +366,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
                 7 -> a.setHaptics(!a.haptics)
                 8 -> a.setLutSoften(!a.lutSoften)
                 9 -> a.setZoomLens(!a.zoomLens)
+                10 -> a.setViewFill(!a.viewFill)
             }
             true
         }
