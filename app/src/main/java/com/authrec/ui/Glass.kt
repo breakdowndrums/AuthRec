@@ -451,6 +451,69 @@ internal class SelectionLayout(context: Context) : LinearLayout(context) {
 }
 
 /**
+ * A sheet's scrolling rows, dissolving towards its top and bottom while there is more that way
+ * (owner, 2026-12-21: "the elements can be 'cut' off", of a half row under the Looks sheet's
+ * tabs). Android's own fading edge fades in a straight line, which leaves a row half way into it
+ * at half strength: plainly there, plainly cut. This one eases in ([FADE_POWER]): a row is all
+ * but gone over the outer half and whole where the fade ends. The glass behind the rows fades the
+ * same way (`GlassUi.collectGlass`).
+ */
+internal class FadingScroll(context: Context) : android.widget.ScrollView(context) {
+    /**
+     * How far each fade reaches in at its fullest. The bottom's is as long as the sheet's corner
+     * is round (rows poked past the corners under a shorter one). The top's, under the sheet's
+     * header, is shorter than a row is tall: with one row whole under it, what shows of the row
+     * above is its last few dp, where the fade has all but taken it.
+     */
+    var fade = (28 * context.resources.displayMetrics.density).toInt()
+    var fadeAbove = (12 * context.resources.displayMetrics.density).toInt()
+    private val paint = Paint().apply { xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN) }
+    private val topShade = Matrix()
+
+    init {
+        // One gradient a pixel tall, stretched to each fade's length: transparent at the edge.
+        val steps = 9
+        paint.shader = LinearGradient(0f, 0f, 0f, 1f,
+            IntArray(steps) { Color.argb((255 * Math.pow(it / (steps - 1.0), FADE_POWER.toDouble())).toInt(), 0, 0, 0) },
+            FloatArray(steps) { it / (steps - 1f) }, Shader.TileMode.CLAMP)
+    }
+
+    /** As far as it's scrolled from that end, up to [fade]: nothing fades at the list's own start and end. */
+    val fadeTop: Int get() = scrollY.coerceIn(0, fadeAbove.coerceAtMost(height / 2))
+    val fadeBottom: Int
+        get() = ((getChildAt(0)?.bottom ?: 0) - scrollY - (height - paddingBottom)).coerceIn(0, fade.coerceAtMost(height / 2))
+
+    override fun dispatchDraw(canvas: Canvas) {
+        val top = fadeTop
+        val bottom = fadeBottom
+        if (top == 0 && bottom == 0) return super.dispatchDraw(canvas)
+        // (The canvas is in the rows' coordinates: what shows starts at scrollY.)
+        val y0 = scrollY.toFloat()
+        val y1 = y0 + height
+        val layer = canvas.saveLayer(0f, y0, width.toFloat(), y1, null)
+        super.dispatchDraw(canvas)
+        if (top > 0) {
+            topShade.setScale(1f, top.toFloat())
+            topShade.postTranslate(0f, y0)
+            paint.shader.setLocalMatrix(topShade)
+            canvas.drawRect(0f, y0, width.toFloat(), y0 + top, paint)
+        }
+        if (bottom > 0) {
+            topShade.setScale(1f, -bottom.toFloat())
+            topShade.postTranslate(0f, y1)
+            paint.shader.setLocalMatrix(topShade)
+            canvas.drawRect(0f, y1 - bottom, width.toFloat(), y1, paint)
+        }
+        canvas.restoreToCount(layer)
+    }
+
+    companion object {
+        /** Strength = (share of the way in) to this power. */
+        const val FADE_POWER = 3f
+    }
+}
+
+/**
  * The pages of a tabbed sheet, one showing. A change of page cross-fades with a short slide in
  * the direction of travel, and the pager's height goes from the old page's to the new one's with
  * it (the sheet around it wraps it, so the sheet, and the frosted glass behind, follow). The pill

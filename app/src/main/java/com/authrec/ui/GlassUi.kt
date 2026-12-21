@@ -459,10 +459,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     // In place of the system's grey pop-up list (owner: "the scroll for LUTs/looks looks a bit
     // ehhh", 2026-11-08). Stays open while looks are tried, so they can be compared on the image.
     private val lookRows = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
-    private val lookScroll = ScrollView(a).apply {
+    private val lookScroll = FadingScroll(a).apply {
         isVerticalScrollBarEnabled = false
-        isVerticalFadingEdgeEnabled = true
-        setFadingEdgeLength(a.dp(28))
         addView(lookRows)
     }
     // Two tabs (owner, 2026-12-21: "it is a lot of scrolling … another tab where one's luts are +
@@ -471,10 +469,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     // just made or imported shows up without having to be starred first, and the list gets
     // shorter by putting away what isn't used.
     private val shelfRows = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
-    private val shelfScroll = ScrollView(a).apply {
+    private val shelfScroll = FadingScroll(a).apply {
         isVerticalScrollBarEnabled = false
-        isVerticalFadingEdgeEnabled = true
-        setFadingEdgeLength(a.dp(28))
         visibility = View.GONE
         addView(shelfRows)
     }
@@ -634,14 +630,27 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
                 lookScroll.viewTreeObserver.removeOnGlobalLayoutListener(this)
                 val current = lookMarks.lastOrNull { (b, isCurrent) -> b.parent === lookRows && isCurrent() }?.first
                 if (showCurrent && current != null) {
-                    // The look in use a third of the way down; but all the way to an end where that's
-                    // nearly there (it stopped with the last row, "Edit look…", cut in half).
+                    // The look in use about a third of the way down; but all the way to an end where
+                    // that's nearly there (it stopped with the last row, "Edit look…", cut in half).
+                    // In between, a whole row first, starting where the top's fade ends (owner,
+                    // 2026-12-21: a sliver of a row under the tabs): the row above is then at most
+                    // half way into the fade, where it's all but gone. Not a row straight under a
+                    // heading or a note, though: that line first, or the list starts without it.
+                    // The nearest such start that keeps the look in use in view.
+                    val fade = lookScroll.fadeAbove
                     val want = current.top - lookScroll.height / 3
+                    val rows = (0 until lookRows.childCount).map { lookRows.getChildAt(it) }
+                    fun text(row: View) = row is TextView && row !is Button
+                    fun start(i: Int) = rows[i].top + (if (text(rows[i])) rows[i].paddingTop else 0) - fade
+                    val inView = (current.bottom + lookScroll.fade - lookScroll.height)..(current.top - fade)
+                    val clean = rows.indices.filter { i -> start(i) in inView && (i == 0 || !text(rows[i - 1])) }
+                        .minByOrNull { kotlin.math.abs(start(it) - want) }?.let { start(it) }
+                        ?: rows.indices.lastOrNull { start(it) <= want }?.let { start(it) } ?: want
                     val end = (lookRows.height - lookScroll.height).coerceAtLeast(0)
                     lookScroll.scrollTo(0, when {
-                        want < a.dp(60) -> 0
-                        want > end - a.dp(60) -> end
-                        else -> want
+                        clean < a.dp(60) -> 0
+                        clean > end - a.dp(60) -> end
+                        else -> clean
                     })
                 } else lookScroll.scrollTo(0, scrollY)
             }
@@ -925,10 +934,14 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         curveBox.layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { bottomMargin = a.dp(10) }
         place(adjustPanel, WRAP_CONTENT, WRAP_CONTENT, bottom or centreH, bottom = aboveBar)
         // Both sheets over the image only: across the bands they covered the controls there.
-        if (tabbed) place(settingsSheet, w - a.dp(24), WRAP_CONTENT, top or centreH, top = imgTop, bottom = below)
-        else place(settingsSheet, w - a.dp(24), imageW, top or centreH, top = imgTop)
-        fitSettingsLines(w - a.dp(24))
-        place(lookSheet, w - a.dp(24), imageW, top or centreH, top = imgTop)
+        // Inside it by the same 12 dp as at the sides (and in landscape): flush with the image's top
+        // and bottom their rims ran along the border to the black bands and looked sliced off there
+        // (owner, 2026-12-21: "the elements can be 'cut' off").
+        val edge = a.dp(12)
+        if (tabbed) place(settingsSheet, w - 2 * edge, WRAP_CONTENT, top or centreH, top = imgTop + edge, bottom = below + edge)
+        else place(settingsSheet, w - 2 * edge, imageW - 2 * edge, top or centreH, top = imgTop + edge)
+        fitSettingsLines(w - 2 * edge)
+        place(lookSheet, w - 2 * edge, imageW - 2 * edge, top or centreH, top = imgTop + edge)
     }
 
     // ---- Backdrop blur ----
@@ -955,12 +968,12 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         screenToSurface.reset()
         a.surfaceView.transformMatrixToGlobal(screenToSurface)
         screenToSurface.invert(screenToSurface)
-        collectGlass(root, 1f, RectF(-1e6f, -1e6f, 1e6f, 1e6f), false, out)
+        collectGlass(root, 1f, RectF(-1e6f, -1e6f, 1e6f, 1e6f), RectF(-1e6f, -1e6f, 1e6f, 1e6f), 1f, false, out)
         val same = out.size == publishedGlass.size && out.indices.all { i ->
             val p = out[i]
             val q = publishedGlass[i]
             p.left == q.left && p.top == q.top && p.right == q.right && p.bottom == q.bottom && p.alpha == q.alpha &&
-                p.clip == q.clip && (p.pane == null) == (q.pane == null)
+                p.clip == q.clip && p.solid == q.solid && p.fadePower == q.fadePower && (p.pane == null) == (q.pane == null)
         }
         if (same) return
         publishedGlass = out
@@ -972,9 +985,14 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
      * the GL backdrop has to be told, or a settings row scrolled past the sheet's top still drew
      * its glass over the image. [onGlass]: an ancestor is glass already; its buttons sit on that
      * pane as tinted shapes instead of each opening its own clear window through the frost (owner:
-     * the settings pills showed the scene sharper than the sheet around them).
+     * the settings pills showed the scene sharper than the sheet around them). [solid]: the part of
+     * [clip] where it shows in full; towards [clip]'s edges a scrolling list fades its rows out
+     * (strength = the share of the way in, to [power]), and their glass has to fade with them
+     * (owner, 2026-12-21, of the Looks sheet: "the elements can be 'cut' off": a pill's glass and
+     * rim ended at a straight line under the tabs while its label faded).
      */
-    private fun collectGlass(v: View, parentAlpha: Float, clip: RectF, onGlass: Boolean, out: MutableList<GlassRect>, pane: GlassRect? = null) {
+    private fun collectGlass(v: View, parentAlpha: Float, clip: RectF, solid: RectF, power: Float, onGlass: Boolean,
+                             out: MutableList<GlassRect>, pane: GlassRect? = null) {
         if (v.visibility != View.VISIBLE) return
         val alpha = parentAlpha * v.alpha
         if (alpha < 0.02f) return
@@ -992,7 +1010,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         var own: GlassRect? = null
         if (box != null && v.width > 0 && (!onGlass || lens)) {
             val b = toSurface(v, box)
-            val r = GlassRect(b.left, b.top, b.right, b.bottom, toScreen.mapRadius(radius), alpha, clip, if (lens) pane else null)
+            val r = GlassRect(b.left, b.top, b.right, b.bottom, toScreen.mapRadius(radius), alpha, clip, solid, power, if (lens) pane else null)
             if (r.right > clip.left && r.left < clip.right && r.bottom > clip.top && r.top < clip.bottom) out += r
             if (!onGlass) own = r
         }
@@ -1004,7 +1022,39 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
                 (v.width - if (pad) v.paddingRight else 0).toFloat(), (v.height - if (pad) v.paddingBottom else 0).toFloat()))
             if (!inner.intersect(clip)) return
         }
-        for (i in 0 until v.childCount) collectGlass(v.getChildAt(i), alpha, inner, onGlass || box != null, out, own ?: pane)
+        var full = solid
+        var curve = power
+        fadingEdges(v)?.let { f ->
+            full = toSurface(v, RectF(f[0], f[1], v.width - f[2], v.height - f[3]))
+            // (Nothing of it left: an empty rectangle at its middle, everything fades.)
+            if (!full.intersect(solid)) full = RectF(inner.centerX(), inner.centerY(), inner.centerX(), inner.centerY())
+            curve = if (v is FadingScroll) FadingScroll.FADE_POWER else 1f
+        }
+        for (i in 0 until v.childCount) collectGlass(v.getChildAt(i), alpha, inner, full, curve, onGlass || box != null, out, own ?: pane)
+    }
+
+    /**
+     * How far a scrolling list's fading edges reach into it right now (left, top, right, bottom,
+     * in its own pixels): a sheet's [FadingScroll], or Android's own fading edge as it draws it
+     * (the full length once it's scrolled that far from an end, less nearer to it, nothing at the
+     * end). Null for any other view.
+     */
+    private fun fadingEdges(v: View): FloatArray? {
+        val content = (v as? android.view.ViewGroup)?.takeIf { it.childCount > 0 }?.getChildAt(0) ?: return null
+        return when {
+            v is FadingScroll -> floatArrayOf(0f, v.fadeTop.toFloat(), 0f, v.fadeBottom.toFloat())
+            v is ScrollView && v.isVerticalFadingEdgeEnabled -> {
+                val length = v.verticalFadingEdgeLength.toFloat().coerceAtMost(v.height / 2f)
+                val below = content.bottom - v.scrollY - (v.height - v.paddingBottom)
+                floatArrayOf(0f, v.scrollY.toFloat().coerceIn(0f, length), 0f, below.toFloat().coerceIn(0f, length))
+            }
+            v is android.widget.HorizontalScrollView && v.isHorizontalFadingEdgeEnabled -> {
+                val length = v.horizontalFadingEdgeLength.toFloat().coerceAtMost(v.width / 2f)
+                val after = content.right - v.scrollX - (v.width - v.paddingRight)
+                floatArrayOf(v.scrollX.toFloat().coerceIn(0f, length), 0f, after.toFloat().coerceIn(0f, length), 0f)
+            }
+            else -> null
+        }
     }
 
     // ---- Building blocks ----
@@ -1155,10 +1205,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         class Page {
             val content = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
             /** Scrolls only where a screen is too short for the tab (fading at the edges, as the old sheet). */
-            val scroll = ScrollView(a).apply {
+            val scroll = FadingScroll(a).apply {
                 isVerticalScrollBarEnabled = false
-                isVerticalFadingEdgeEnabled = true
-                setFadingEdgeLength(a.dp(28))
                 visibility = View.GONE
                 addView(content)
             }
@@ -1493,10 +1541,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         })
         // Rows fade out towards the sheet's edges instead of being cut by a straight line just
         // under its rounded rim (owner: scrolled rows looked clipped, poking past the corners).
-        val rows = ScrollView(a).apply {
+        val rows = FadingScroll(a).apply {
             isVerticalScrollBarEnabled = false
-            isVerticalFadingEdgeEnabled = true
-            setFadingEdgeLength(a.dp(28))
             addView(content)
         }
         settingsScroll = rows
@@ -1850,6 +1896,12 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         // The info line sits behind the sheet's rows and showed through its glass.
         // (Upright, Adjust reaches the top of the image, where the stats line is.)
         a.info.visibility = if (sheetOpen || (upright && adjustPanel.visibility == View.VISIBLE)) View.INVISIBLE else View.VISIBLE
+        // So did a hint that was up, and in landscape it stuck out from under the Looks sheet: it
+        // waits out of sight (its time still running) and is back when the sheet closes.
+        if (hint.visibility != View.GONE && (hint.visibility == View.INVISIBLE) != sheetOpen) {
+            hint.visibility = if (sheetOpen) View.INVISIBLE else View.VISIBLE
+            if (!sheetOpen) hint.post { settleHint(fresh = false) }
+        }
         // The focus bar sits where the panels open, and showed through them (QA, 2026-11-13): it
         // waits while one is open. ([CameraActivity.updateUi] shows it; this runs after, and on its own.)
         a.focusBar.visibility = if (a.manualFocus && panels.none { it.visibility == View.VISIBLE }) View.VISIBLE else View.GONE
@@ -2061,7 +2113,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         }
         settleHint(fresh = true)
         hint.alpha = 0f
-        hint.visibility = View.VISIBLE
+        hint.visibility = if (settingsSheet.visibility == View.VISIBLE || lookSheet.visibility == View.VISIBLE) View.INVISIBLE else View.VISIBLE
         hint.animate().alpha(1f).setDuration(250).start()
         hint.removeCallbacks(autoClose)
         hint.postDelayed(autoClose, 15_000)
@@ -2071,7 +2123,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
 
     private fun closeHint() {
         hint.removeCallbacks(autoClose)
-        if (hint.visibility != View.VISIBLE) return
+        if (hint.visibility == View.GONE) return
         hint.animate().alpha(0f).setDuration(200).withEndAction { hint.visibility = View.GONE }.start()
         hintClose?.invoke()
         hintClose = null

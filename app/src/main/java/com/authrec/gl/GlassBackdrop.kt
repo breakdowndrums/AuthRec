@@ -8,6 +8,14 @@ import android.util.Log
 class GlassRect(val left: Float, val top: Float, val right: Float, val bottom: Float, val radius: Float, val alpha: Float,
                 val clip: android.graphics.RectF? = null,
                 /**
+                 * The part of [clip] where it shows in full: between the two it fades out, as the
+                 * rows of a scrolling list do towards the list's edge (the views fade themselves
+                 * there; a row's glass, cut by a straight line while its label faded, looked cut off).
+                 */
+                val solid: android.graphics.RectF? = null,
+                /** That fade's curve: strength = the share of the way from [clip]'s edge to [solid]'s, to this power. */
+                val fadePower: Float = 1f,
+                /**
                  * For a control on a glass pane, drawn as a lens in it (`GlassBackdrop.bendStyle`):
                  * that pane. The lens shows what the pane shows, bent once more, clear or frosted
                  * as the pane is.
@@ -214,6 +222,9 @@ internal class GlassBackdrop {
         val paneRadiusLoc = Gl.uniform(glassProgram, "uPaneRadius")
         val bend = bendStyle
         val overLoc = Gl.uniform(glassProgram, "uOver")
+        val clipLoc = Gl.uniform(glassProgram, "uClip")
+        val solidLoc = Gl.uniform(glassProgram, "uSolid")
+        val fadeLoc = Gl.uniform(glassProgram, "uFadePower")
         val gl = glass
         GLES30.glUniform4f(Gl.uniform(glassProgram, "uGlass"), gl[0], gl[1], gl[2], gl[3])
         GLES30.glUniform2f(Gl.uniform(glassProgram, "uGlassCap"), gl[4], 0f)
@@ -231,6 +242,15 @@ internal class GlassBackdrop {
             GLES30.glUniform4f(rectLoc, r.left, bottom, r.right, top)
             GLES30.glUniform1f(radiusLoc, r.radius)
             GLES30.glUniform1f(alphaLoc, r.alpha)
+            val s = r.solid
+            GLES30.glUniform1f(fadeLoc, r.fadePower)
+            if (c != null && s != null) {
+                GLES30.glUniform4f(clipLoc, c.left, viewH - c.bottom, c.right, viewH - c.top)
+                GLES30.glUniform4f(solidLoc, s.left, viewH - s.bottom, s.right, viewH - s.top)
+            } else {
+                GLES30.glUniform4f(clipLoc, -1e6f, -1e6f, 1e6f, 1e6f)
+                GLES30.glUniform4f(solidLoc, -1e6f, -1e6f, 1e6f, 1e6f)
+            }
             // Where its brightness is judged: the middle of what lies over the image. A chip half
             // on the margin (a filling 16:9 viewfinder) has its own middle on the image's edge,
             // where the blur is half black: over a bright scene it stayed clear, its label unreadable.
@@ -493,6 +513,9 @@ internal class GlassBackdrop {
             uniform vec4 uRect;          // left, bottom, right, top in GL pixels
             uniform float uRadius;
             uniform float uAlpha;
+            uniform vec4 uClip;          // what its ancestors let it show, as uRect
+            uniform vec4 uSolid;         // the part of that where it shows in full; it fades out between the two
+            uniform float uFadePower;    // that fade's curve
             uniform vec2 uOver;          // the middle of its part over the image (GL pixels)
             uniform float uFrost;        // 0 = clear (buttons), 1 = frosted (panels holding text)
             uniform vec2 uBend;          // x: 1 = ends domed like a drop's, 2 = refraction worked out; y: 1 = a control on a pane, a lens in it
@@ -622,6 +645,11 @@ internal class GlassBackdrop {
                 vec2 q = abs(rel) - (hs - r);
                 float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
                 float a = clamp(0.5 - d, 0.0, 1.0) * uAlpha;
+                // A scrolling list's rows fade out towards its edges: their glass with them.
+                vec2 fadeLo = clamp((p - uClip.xy) / max(uSolid.xy - uClip.xy, vec2(0.01)), 0.0, 1.0);
+                vec2 fadeHi = clamp((uClip.zw - p) / max(uClip.zw - uSolid.zw, vec2(0.01)), 0.0, 1.0);
+                float fade = fadeLo.x * fadeLo.y * fadeHi.x * fadeHi.y;
+                if (fade < 1.0) a *= pow(fade, uFadePower);
 
                 bool frosted = uFrost > 0.5;
                 bool lens = uBend.y > 0.5;
