@@ -40,6 +40,7 @@ import android.widget.BaseAdapter
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
 import com.authrec.record.SoftwareTranscoder
@@ -47,6 +48,7 @@ import com.authrec.record.Transcoder
 import com.authrec.ui.Glass
 import com.authrec.ui.GlassDialog
 import com.authrec.ui.GlassDrawable
+import com.authrec.ui.PhotoCell
 import com.authrec.ui.PhotoGrid
 import com.authrec.ui.PhotoView
 import com.authrec.ui.UiKit
@@ -88,7 +90,8 @@ class RecordingsActivity : Activity() {
                             val width: Int, val height: Int, val addedS: Long)
 
     private lateinit var kit: UiKit
-    private lateinit var list: LinearLayout
+    private lateinit var list: ListView
+    private lateinit var noClips: TextView
     private lateinit var summary: TextView
     private val main = Handler(Looper.getMainLooper())
     private val thumbnails = Executors.newSingleThreadExecutor()
@@ -114,7 +117,7 @@ class RecordingsActivity : Activity() {
     private lateinit var headerRow: LinearLayout
     private lateinit var tabsView: View
     private lateinit var markTab: (Int) -> Unit
-    private lateinit var videoPage: ScrollView
+    private lateinit var videoPage: FrameLayout
     private lateinit var photoPage: FrameLayout
     private lateinit var photoGrid: PhotoGrid
     private lateinit var noPhotos: TextView
@@ -123,7 +126,7 @@ class RecordingsActivity : Activity() {
     private var videoSummary = ""
     private var photoSummary = ""
     private var photos = emptyList<GalleryMedia.Photo>()
-    /** The grid's thumbnails (and the viewer's first picture). */
+    /** The grid's thumbnails (and the viewer's first picture), and the clips'. */
     private val photoThumbs = object : LruCache<Thumb, Bitmap>((Runtime.getRuntime().maxMemory() / 5).coerceAtMost(64L shl 20).toInt()) {
         override fun sizeOf(key: Thumb, value: Bitmap) = value.allocationByteCount
     }
@@ -289,18 +292,27 @@ class RecordingsActivity : Activity() {
             addView(tabs, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(12) })
         }
 
-        list = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, 0, dp(8))
+        noClips = kit.label("No recordings yet.", 14f, dim = true).apply {
+            setPadding(0, dp(24), 0, 0)
+            visibility = View.GONE
         }
-        // Both lists fade out under the header and run off the screen's foot.
-        videoPage = object : ScrollView(this) {
+        list = object : ListView(this) {
+            // Fades out under the header, runs off the screen's foot.
             override fun getBottomFadingEdgeStrength() = 0f
         }.apply {
+            adapter = clipAdapter
+            divider = null
+            dividerHeight = dp(8)
+            selector = ColorDrawable(Color.TRANSPARENT)
             isVerticalFadingEdgeEnabled = true
             setFadingEdgeLength(dp(24))
             isVerticalScrollBarEnabled = false
-            addView(list)
+            clipToPadding = false
+            setPadding(0, 0, 0, dp(16))
+        }
+        videoPage = FrameLayout(this).apply {
+            addView(list, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(noClips, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START))
         }
         photoGrid = PhotoGrid(this).apply {
             zoom = getSharedPreferences("authrec", MODE_PRIVATE).getInt(PREF_GRID, PhotoGrid.DEFAULT_ZOOM)
@@ -502,12 +514,21 @@ class RecordingsActivity : Activity() {
 
     /** The clips as rows (again after a turn: the rows are laid out for the screen's shape). */
     private fun showVideos() {
-        list.removeAllViews()
         rowUpdaters.clear()
-        if (clips.isEmpty()) list.addView(kit.label("No recordings yet.", 14f, dim = true).apply { setPadding(0, dp(24), 0, 0) })
-        clips.forEach {
-            list.addView(row(it), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
-        }
+        noClips.visibility = if (clips.isEmpty()) View.VISIBLE else View.GONE
+        clipAdapter.notifyDataSetChanged()
+    }
+
+    /**
+     * Rows are made as they scroll in and not reused: each is wired to its clip (hundreds made at
+     * once took a second to open: 366 clips, X14, 2026-12-21).
+     */
+    private val clipAdapter = object : BaseAdapter() {
+        override fun getCount() = clips.size
+        override fun getItem(position: Int) = clips[position]
+        override fun getItemId(position: Int) = position.toLong()
+        override fun getItemViewType(position: Int) = IGNORE_ITEM_VIEW_TYPE
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup) = row(clips[position])
     }
 
     private fun query(): List<Clip> = runCatching {
@@ -546,8 +567,9 @@ class RecordingsActivity : Activity() {
             setBackgroundColor(0xFF1A1D22.toInt())
             rounded(10)
         }
-        thumbnails.execute {
-            runCatching { contentResolver.loadThumbnail(clip.uri, Size(320, 180), null) }
+        val key = Thumb(clip.uri, CLIP_THUMB_PX)
+        photoThumbs.get(key)?.let { thumb.setImageBitmap(it) } ?: thumbnails.execute {
+            runCatching { photoThumbs.get(key) ?: contentResolver.loadThumbnail(clip.uri, Size(CLIP_THUMB_PX, 180), null).also { photoThumbs.put(key, it) } }
                 .onSuccess { bmp -> main.post { thumb.setImageBitmap(bmp) } }
         }
         val thumbBox = FrameLayout(this).apply {
@@ -676,57 +698,21 @@ class RecordingsActivity : Activity() {
         photoAdapter.notifyDataSetChanged()
     }
 
-    /** What a grid cell holds (its view's tag). */
-    private class Cell(val image: ImageView, val raw: View)
-
     private val photoAdapter = object : BaseAdapter() {
         override fun getCount() = photos.size
         override fun getItem(position: Int) = photos[position]
         override fun getItemId(position: Int) = position.toLong()
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val view = convertView ?: newCell()
-            PhotoGrid.still(view)
-            val cell = view.tag as Cell
+            val cell = convertView as? PhotoCell ?: PhotoCell(this@RecordingsActivity)
+            PhotoGrid.still(cell)
             val p = photos[position]
-            val px = photoGrid.cellPx
-            // Zoomed far out the mark would cover the picture.
-            cell.raw.visibility = if (p.dng != null && px >= dp(64)) View.VISIBLE else View.GONE
-            cell.image.invalidateOutline() // the corners go with the cells' size
-            view.contentDescription = p.name + if (p.dng != null) ", with RAW" else ""
-            bindThumb(cell.image, p.uri, thumbPx(px))
-            return view
+            cell.raw = p.dng != null
+            cell.corner = photoGrid.cornerPx
+            cell.contentDescription = p.name + if (p.dng != null) ", with RAW" else ""
+            bindThumb(cell, p.uri, thumbPx(photoGrid.cellPx))
+            return cell
         }
-    }
-
-    private fun newCell(): View = PhotoGrid.Companion.Cell(this).apply {
-        val image = ImageView(context).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            setBackgroundColor(0xFF1A1D22.toInt())
-            outlineProvider = object : ViewOutlineProvider() {
-                override fun getOutline(view: View, outline: Outline) = outline.setRoundRect(0, 0, view.width, view.height, photoGrid.cornerPx)
-            }
-            clipToOutline = true
-        }
-        val raw = rawMark()
-        // Gives a little when pressed. The grid presses its cells (they aren't clickable, so a touch
-        // listener would see the finger go down and never up); one layer in, as the cell itself is
-        // moved about by the grid's zoom.
-        addView(FrameLayout(context).apply {
-            isDuplicateParentStateEnabled = true
-            stateListAnimator = android.animation.StateListAnimator().apply {
-                fun scale(to: Float, ms: Long) = android.animation.ObjectAnimator.ofPropertyValuesHolder(null as View?,
-                    android.animation.PropertyValuesHolder.ofFloat(View.SCALE_X, to),
-                    android.animation.PropertyValuesHolder.ofFloat(View.SCALE_Y, to)).setDuration(ms)
-                addState(intArrayOf(android.R.attr.state_pressed), scale(0.94f, 70))
-                addState(intArrayOf(), scale(1f, 140))
-            }
-            addView(image, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-            addView(raw, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START).apply {
-                setMargins(dp(6), 0, 0, dp(6))
-            })
-        }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        tag = Cell(image, raw)
     }
 
     /** A thumbnail in the cache: zoomed out, hundreds of small ones show at once, so there are sizes. */
@@ -738,30 +724,20 @@ class RecordingsActivity : Activity() {
     /** The largest thumbnail of [uri] at hand. */
     private fun cachedThumb(uri: Uri): Bitmap? = THUMB_SIZES.reversed().firstNotNullOfOrNull { photoThumbs.get(Thumb(uri, it)) }
 
-    /** [uri]'s thumbnail into [image], from the cache or loaded behind (dropped if the cell has moved on meanwhile). */
-    private fun bindThumb(image: ImageView, uri: Uri, px: Int) {
+    /** [uri]'s thumbnail into [cell], from the cache or loaded behind (dropped if the cell has moved on meanwhile). */
+    private fun bindThumb(cell: PhotoCell, uri: Uri, px: Int) {
         val key = Thumb(uri, px)
-        val same = (image.tag as? Thumb)?.uri == uri && image.drawable != null
-        image.tag = key
-        image.animate().cancel()
-        image.alpha = 1f
-        photoThumbs.get(key)?.let { return image.setImageBitmap(it) }
+        val same = (cell.key as? Thumb)?.uri == uri
+        cell.key = key
+        photoThumbs.get(key)?.let { return cell.set(it) }
         // Another size of it serves until this one is in (or for good, where it's larger).
         val other = cachedThumb(uri)
-        if (other != null) image.setImageBitmap(other) else if (!same) image.setImageDrawable(null)
+        if (other != null) cell.set(other) else if (!same) cell.set(null)
         if (other != null && maxOf(other.width, other.height) >= px) return
         photoLoader.execute {
-            if (image.tag != key) return@execute // scrolled past before its turn
+            if (cell.key != key) return@execute // scrolled past before its turn
             val bmp = photoThumbs.get(key) ?: GalleryMedia.thumbnail(this, uri, px)?.also { photoThumbs.put(key, it) } ?: return@execute
-            main.post {
-                if (image.tag != key) return@post
-                val empty = image.drawable == null
-                image.setImageBitmap(bmp)
-                if (empty) {
-                    image.alpha = 0f
-                    image.animate().alpha(1f).setDuration(120).start()
-                }
-            }
+            main.post { if (cell.key == key) cell.set(bmp, fade = cell.bitmap == null) }
         }
     }
 
@@ -1289,6 +1265,7 @@ class RecordingsActivity : Activity() {
         private const val BAR = 0xCC101418.toInt()
         /** How far the pictures grid is zoomed ([PhotoGrid.zoom]). */
         private const val PREF_GRID = "galleryZoom"
+        private const val CLIP_THUMB_PX = 320
         /** Thumbnails' longest sides in px (MediaStore keeps ones of about the last). */
         private val THUMB_SIZES = listOf(160, 256, 512)
         /** The viewer decodes photos up to this many px a side (a 12 MP photo whole). */

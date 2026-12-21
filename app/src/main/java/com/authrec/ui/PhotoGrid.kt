@@ -2,14 +2,20 @@ package com.authrec.ui
 
 import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapShader
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewTreeObserver
 import android.view.animation.DecelerateInterpolator
-import android.widget.AbsListView
 import android.widget.FrameLayout
 import android.widget.GridView
 import kotlin.math.abs
@@ -53,6 +59,7 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
     /** The fingers' distance at the last move (0: measure anew). */
     private var span = 0f
     private var settle: ValueAnimator? = null
+    private var gliding: ValueAnimator? = null
     private var pendingMove: ViewTreeObserver.OnPreDrawListener? = null
 
     /** A cell's side in px as the grid is laid out now. */
@@ -179,28 +186,43 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
             val t = py + (c.y - py) * s0
             before[grid.firstVisiblePosition + i] = RectF(l, t, l + c.width * c.scaleX * s0, t + c.height * c.scaleY * s0)
         }
+        gliding?.cancel()
         zoom = z
         applyColumns()
         val s1 = want / cellPx
         setGridScale(s1)
         onZoom(z)
         placeAt(anchor, (py - cellPx / 2f).toInt()) {
-            for (i in 0 until grid.childCount) {
+            glide(List(grid.childCount) { i ->
                 val c = grid.getChildAt(i)
                 val from = before[grid.firstVisiblePosition + i]
                 c.pivotX = 0f
                 c.pivotY = 0f
-                if (from != null && c.width > 0) {
-                    c.translationX = px + (from.left - px) / s1 - c.left
-                    c.translationY = py + (from.top - py) / s1 - c.top
-                    c.scaleX = from.width() / s1 / c.width
-                    c.scaleY = c.scaleX
-                } else {
-                    c.alpha = 0f
-                }
-                c.animate().translationX(0f).translationY(0f).scaleX(1f).scaleY(1f).alpha(1f)
-                    .setDuration(MOVE_MS).setInterpolator(DecelerateInterpolator(1.6f)).start()
-            }
+                if (from == null || c.width == 0) Move(c, 0f, 0f, 1f, 0f)
+                else Move(c, px + (from.left - px) / s1 - c.left, py + (from.top - py) / s1 - c.top, from.width() / s1 / c.width, 1f)
+            })
+        }
+    }
+
+    /** Where a cell starts from: offset, scale, opacity (new in view: fades in). */
+    private class Move(val cell: View, val x: Float, val y: Float, val scale: Float, val alpha: Float)
+
+    /** All the cells to their places with one animator (one each is hundreds, zoomed far out). */
+    private fun glide(moves: List<Move>) {
+        gliding?.cancel()
+        fun step(f: Float) = moves.forEach { m ->
+            m.cell.translationX = m.x * (1f - f)
+            m.cell.translationY = m.y * (1f - f)
+            m.cell.scaleX = m.scale + (1f - m.scale) * f
+            m.cell.scaleY = m.cell.scaleX
+            m.cell.alpha = m.alpha + (1f - m.alpha) * f
+        }
+        step(0f)
+        gliding = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = MOVE_MS
+            interpolator = DecelerateInterpolator(1.6f)
+            addUpdateListener { step(it.animatedValue as Float) }
+            start()
         }
     }
 
@@ -243,21 +265,114 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
 
         /** A recycled cell without what a move left on it (call when binding). */
         fun still(cell: View) {
-            cell.animate().cancel()
             cell.translationX = 0f
             cell.translationY = 0f
             cell.scaleX = 1f
             cell.scaleY = 1f
             cell.alpha = 1f
         }
+    }
+}
 
-        /** A square cell for the grid's adapter. */
-        class Cell(context: Context) : FrameLayout(context) {
-            init {
-                layoutParams = AbsListView.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
-            }
+/**
+ * One photo in the [PhotoGrid]: its thumbnail cropped to a rounded square, with a RAW mark. One
+ * plain view that draws all of it: zoomed out there are some 250 on screen, made anew at every
+ * change of columns (GridView drops its rows then), and four nested views each took 350 ms on
+ * the Xiaomi 14.
+ */
+internal class PhotoCell(context: Context) : View(context) {
+    private val photo = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val place = Matrix()
+    private var shader: BitmapShader? = null
+    private var appear: ValueAnimator? = null
+    private var shown = 1f
+    private var press: ValueAnimator? = null
+    private var small = 1f
 
-            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) = super.onMeasure(widthMeasureSpec, widthMeasureSpec)
+    /** What it shows or waits for (the caller's; a load that finishes late looks here). */
+    var key: Any? = null
+    var raw = false
+    var corner = 0f
+
+    var bitmap: Bitmap? = null
+        private set
+
+    /** Shows [b] (null: an empty tile); [fade]: it was loaded just now. */
+    fun set(b: Bitmap?, fade: Boolean = false) {
+        appear?.cancel()
+        shown = 1f
+        if (b !== bitmap) {
+            bitmap = b
+            shader = b?.let { BitmapShader(it, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP) }
+        }
+        if (fade) appear = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 120
+            addUpdateListener { shown = it.animatedValue as Float; invalidate() }
+            start()
+        }
+        invalidate()
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val w = MeasureSpec.getSize(widthMeasureSpec)
+        setMeasuredDimension(w, w)
+    }
+
+    /** Gives a little when pressed, as the other controls do. */
+    override fun drawableStateChanged() {
+        super.drawableStateChanged()
+        val to = if (isPressed) 0.94f else 1f
+        if (small == to && press?.isRunning != true) return
+        press?.cancel()
+        press = ValueAnimator.ofFloat(small, to).apply {
+            duration = if (to < 1f) 70 else 140
+            addUpdateListener { small = it.animatedValue as Float; invalidate() }
+            start()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (small != 1f) canvas.scale(small, small, w / 2, h / 2)
+        val b = bitmap
+        val s = shader
+        if (b == null || s == null || shown < 1f) canvas.drawRoundRect(0f, 0f, w, h, corner, corner, EMPTY)
+        if (b != null && s != null) {
+            val k = maxOf(w / b.width, h / b.height)
+            place.setScale(k, k)
+            place.postTranslate((w - b.width * k) / 2, (h - b.height * k) / 2)
+            s.setLocalMatrix(place)
+            photo.shader = s
+            photo.alpha = (255 * shown).toInt()
+            canvas.drawRoundRect(0f, 0f, w, h, corner, corner, photo)
+        }
+        // Zoomed far out the mark would cover the picture.
+        if (raw && width >= dp(64)) drawRaw(canvas, h)
+    }
+
+    /** RAW in small capitals on a dark pill, at the foot (the viewer's mark looks the same). */
+    private fun drawRaw(canvas: Canvas, h: Float) {
+        MARK.textSize = 9.5f * resources.displayMetrics.scaledDensity
+        val m = dp(6).toFloat()
+        val tw = MARK.measureText("RAW")
+        val th = dp(16).toFloat()
+        val top = h - m - th
+        val right = m + tw + dp(10)
+        canvas.drawRoundRect(m, top, right, h - m, dp(5).toFloat(), dp(5).toFloat(), PILL)
+        RIM.strokeWidth = dp(1).toFloat()
+        canvas.drawRoundRect(m, top, right, h - m, dp(5).toFloat(), dp(5).toFloat(), RIM)
+        canvas.drawText("RAW", m + dp(5), top + th / 2 - (MARK.ascent() + MARK.descent()) / 2, MARK)
+    }
+
+    private companion object {
+        val EMPTY = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF1A1D22.toInt() }
+        val PILL = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x99000000.toInt() }
+        val RIM = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x59FFFFFF; style = Paint.Style.STROKE }
+        val MARK = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Glass.TEXT
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            letterSpacing = 0.08f
         }
     }
 }

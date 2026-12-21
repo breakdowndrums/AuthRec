@@ -35,7 +35,7 @@ internal object GalleryMedia {
     }
 
     /** The newest clip or photo: what the camera's gallery button shows. */
-    class Latest(val uri: Uri, val video: Boolean, val changedS: Long)
+    class Latest(val uri: Uri, val video: Boolean, val takenS: Long)
 
     /** Every photo in Pictures/AuthRec, newest first. Empty if MediaStore says no. */
     fun photos(context: Context): List<Photo> = runCatching {
@@ -71,12 +71,11 @@ internal object GalleryMedia {
     }
 
     /**
-     * The newest published clip or photo, by when its file was last written (a clip's row is made
-     * when it starts, so a photo snapped during it is "added" later but finished sooner).
+     * The newest published clip or photo, in the order the gallery lists them. A clip counts from
+     * its end: its row is made when it starts, so a photo snapped during it was "added" later.
      */
     fun latest(context: Context): Latest? {
         fun newest(collection: Uri, folder: String, video: Boolean): Latest? = runCatching {
-            val modified = MediaStore.MediaColumns.DATE_MODIFIED
             val added = MediaStore.MediaColumns.DATE_ADDED
             val args = Bundle().apply {
                 putString(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION,
@@ -84,18 +83,19 @@ internal object GalleryMedia {
                         // A DNG's thumbnail is the sensor's plain image: the JPEG beside it is the photo.
                         if (video) "" else " AND ${MediaStore.MediaColumns.MIME_TYPE} = 'image/jpeg'")
                 putStringArray(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, arrayOf("$folder%"))
-                putStringArray(android.content.ContentResolver.QUERY_ARG_SORT_COLUMNS, arrayOf(modified, added))
-                putInt(android.content.ContentResolver.QUERY_ARG_SORT_DIRECTION, android.content.ContentResolver.QUERY_SORT_DIRECTION_DESCENDING)
+                // (Spelt out: QUERY_ARG_SORT_DIRECTION goes to the last of several columns only, and
+                // the button showed the oldest photo.)
+                putString(android.content.ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "$added DESC, ${MediaStore.MediaColumns.DISPLAY_NAME} DESC")
                 putInt(android.content.ContentResolver.QUERY_ARG_LIMIT, 1)
             }
-            context.contentResolver.query(collection, arrayOf(MediaStore.MediaColumns._ID, modified, added), args, null)?.use { c ->
+            context.contentResolver.query(collection, arrayOf(MediaStore.MediaColumns._ID, added, MediaStore.MediaColumns.DURATION), args, null)?.use { c ->
                 if (!c.moveToFirst()) null
-                else Latest(ContentUris.withAppendedId(collection, c.getLong(0)), video, maxOf(c.getLong(1), c.getLong(2)))
+                else Latest(ContentUris.withAppendedId(collection, c.getLong(0)), video, c.getLong(1) + if (video) c.getLong(2) / 1000 else 0)
             }
         }.onFailure { Log.w(TAG, "newest in $folder", it) }.getOrNull()
         val clip = newest(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, VIDEO_FOLDER, true)
         val photo = newest(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, PICTURE_FOLDER, false)
-        return listOfNotNull(clip, photo).maxByOrNull { it.changedS }
+        return listOfNotNull(clip, photo).maxByOrNull { it.takenS }
     }
 
     /** MediaStore's thumbnail of [uri] within [px] (turned upright), or null. */
@@ -150,7 +150,7 @@ internal object GalleryMedia {
             val gen = ++generation
             worker.execute {
                 val latest = latest(context)
-                val key = latest?.let { it.uri to it.changedS }
+                val key = latest?.let { it.uri to it.takenS }
                 if (key != null && key == shown) return@execute
                 val bitmap = latest?.let { thumbnail(context, it.uri, px) }
                 main.post {
