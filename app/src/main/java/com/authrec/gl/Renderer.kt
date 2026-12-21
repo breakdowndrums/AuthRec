@@ -1591,7 +1591,11 @@ class Renderer(
      * them and held this thread 200–500 ms, which starved the camera: 2026-10-18/19.) Counting 2 lost frames there switched NR
      * off in nearly every X14 4K clip (2026-10-18), where it otherwise runs without losses.
      */
+    /** What a recorded frame has taken lately (ms), eased over about ten frames. */
+    private var recordedMs = 0.0
+
     private fun watchBudget(rec: Recording, ms: Double) {
+        recordedMs += (ms - recordedMs) * 0.1
         if (rec.nrShed || activeCleanup() < 2 || rec.preroll) return
         rec.recentMs[rec.timedFrames % BUDGET_WINDOW] = ms
         rec.timedFrames++
@@ -2270,10 +2274,12 @@ class Renderer(
             // frame between recordings (half of its ~1 ms), twice a second while recording, where
             // every millisecond of a viewfinder frame comes out of the encoder's budget. A frosted
             // panel shows the blur itself, though, and at half rate its background visibly stuttered
-            // beside the image (owner, 2026-12-21): every frame while one is open, recording too
-            // (panels are open for moments there).
+            // beside the image (owner, 2026-12-21): every frame while one is open. In a clip only
+            // while frames take under half their time: on a hot phone with a look baked at 4K
+            // nothing is left over for it, and a frame lost there is worse than a slow blur.
             val now = SystemClock.elapsedRealtimeNanos()
-            val refresh = !again && (rects.any { r -> GlassBackdrop.frosted(r, viewH) } ||
+            val spare = recording?.let { rec -> recordedMs < 0.5 * rec.frameNs / 1e6 } ?: true
+            val refresh = !again && (spare && rects.any { r -> GlassBackdrop.frosted(r, viewH) } ||
                 now - lastGlassNs >= if (recording == null) GLASS_REFRESH_IDLE_NS else GLASS_REFRESH_RECORDING_NS)
             if (refresh) lastGlassNs = now
             it.prepare(tex, texW, texH, rotation, mirror, letterbox, viewW, viewH, place.keep, refresh = refresh, crop = crop)

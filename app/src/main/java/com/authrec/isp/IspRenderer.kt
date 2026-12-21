@@ -454,7 +454,9 @@ internal class IspRenderer(
             GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
             val glass = backdrop ?: GlassBackdrop().also { backdrop = it }
             val now = SystemClock.elapsedRealtimeNanos()
-            val refresh = !again && now - lastGlassNs >= if (recording == null) 50_000_000L else 500_000_000L
+            // Every frame behind an open frosted panel, as in Renderer (this source has the time for it in a clip too).
+            val refresh = !again && (rects.any { GlassBackdrop.frosted(it, viewH) } ||
+                now - lastGlassNs >= if (recording == null) 50_000_000L else 500_000_000L)
             if (refresh) lastGlassNs = now
             glass.prepare(viewTex, tw, th, rotation, mirror, letterbox, viewW, viewH, place.keep, refresh = refresh)
             clearScreen()

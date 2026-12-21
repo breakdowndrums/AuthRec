@@ -3759,6 +3759,7 @@ class CameraActivity : Activity() {
 
     /** Picks a file to import: a .cube LUT or a preset ([importFile] tells them apart). */
     internal fun pickLut() {
+        if (keptForClip()) return
         startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*" // .cube has no registered MIME type (and a preset may arrive as anything)
@@ -3777,6 +3778,16 @@ class CameraActivity : Activity() {
     internal fun openLookEditor() = openOnFrame(maker = false)
 
     /**
+     * True while a clip is under way: another screen would pause this one, which ends the clip
+     * ([onPause]). Said in a toast, since the info lines are hidden behind the sheet it's tapped in.
+     */
+    private fun keptForClip(): Boolean {
+        if (recorder == null && !warmingUp && !stopping) return false
+        android.widget.Toast.makeText(this, "After the clip: this would stop the recording", android.widget.Toast.LENGTH_SHORT).show()
+        return true
+    }
+
+    /**
      * Create: the editor on a new look, which starts as the current one looks (a look in use is
      * not written over: saving under its name asks first).
      */
@@ -3790,6 +3801,7 @@ class CameraActivity : Activity() {
      * source, without a frame (it only shows the look there; the editor needs one to edit on).
      */
     private fun openOnFrame(maker: Boolean, new: Boolean = false) {
+        if (keptForClip()) return
         if (ispRunning && !maker) return note("The look editor needs the RAW source")
         val sample = File(cacheDir, "look-sample.png")
         fun open(withFrame: Boolean = true) {
@@ -3893,6 +3905,7 @@ class CameraActivity : Activity() {
 
     /** Writes [p] with its look to Download/AuthRec and opens the share sheet on it. */
     internal fun shareProfile(p: Profile) {
+        if (keptForClip()) return
         val source = when (val v = views.firstOrNull { it.label == p.look }) {
             null -> return note("Can't share \"${p.name}\": its look \"${p.look}\" isn't here any more")
             ViewEntry.LogView -> Presets.LookSource.Log
