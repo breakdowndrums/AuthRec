@@ -196,6 +196,18 @@ class RecordingsActivity : Activity() {
         if (intent.getBooleanExtra(LookEditorActivity.EXTRA_FOLLOW_POSE, false) && poseListener.canDetectOrientation()) poseListener.enable()
     }
 
+    /** Back from another app (the player, an editor, the phone's own gallery): what it deleted or added there. */
+    override fun onRestart() {
+        super.onRestart()
+        if (query() != clips) loadVideos()
+        val shown = shownPhoto()?.uri
+        if (GalleryMedia.photos(this).map { it.uris } == photos.map { it.uris }) return
+        loadPhotos()
+        if (viewing < 0) return
+        val at = photos.indexOfFirst { it.uri == shown }
+        if (at >= 0) showPhoto(at, enterFrom = 0) else closePhoto()
+    }
+
     override fun onPause() {
         poseListener.disable()
         super.onPause()
@@ -296,7 +308,8 @@ class RecordingsActivity : Activity() {
             grid.adapter = photoAdapter
             grid.setOnItemClickListener { _, _, position, _ -> openPhoto(position) }
         }
-        noPhotos = kit.label("No photos yet. Photo mode saves them here (Pictures/AuthRec).", 14f, dim = true).apply {
+        noPhotos = kit.label("No photos yet. Photo mode's pictures show here.\nOnes from before the app was reinstalled are in the phone's own gallery (Pictures/AuthRec).", 14f, dim = true).apply {
+            setLineSpacing(0f, 1.2f)
             setPadding(0, dp(24), 0, 0)
             visibility = View.GONE
         }

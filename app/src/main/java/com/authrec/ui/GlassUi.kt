@@ -1526,8 +1526,13 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         }
         val trackW = cols * cellW + 2 * pad
-        if (upright) place(lensColumn, WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = imgBottom + a.dp(10))
-        else place(lensColumn, WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END, right = (rightColumnW - trackW) / 2, top = lensTop)
+        if (upright) {
+            place(lensColumn, WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = imgBottom + a.dp(10))
+            // The gallery / Snap button stands level with the track, over flip: a wide track (four
+            // lenses, 15 Ultra) reached it, so there it moves outwards.
+            val clear = minOf(screenH / 2 + trackW / 2 + a.dp(12), screenH - a.dp(46 + 10))
+            for (b in listOf(galleryButton, snapButton)) (b.layoutParams as FrameLayout.LayoutParams).apply { if (leftMargin < clear) leftMargin = clear }
+        } else place(lensColumn, WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END, right = (rightColumnW - trackW) / 2, top = lensTop)
 
         // The zoom ruler, against the track on the side the thumb isn't: upright a row over it (on
         // the image's foot, where the Pro bar steps back), its mark over the track's middle; in

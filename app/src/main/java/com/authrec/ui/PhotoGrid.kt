@@ -230,6 +230,7 @@ internal class PhotoGrid(context: Context) : FrameLayout(context) {
 
     /** Scrolls to picture [i] if it isn't in view (back from the viewer, which was swiped on). */
     fun reveal(i: Int) {
+        if (i !in 0 until grid.count) return
         if (i < grid.firstVisiblePosition || i > grid.lastVisiblePosition) placeAt(i, (height - cellPx) / 2)
     }
 
