@@ -343,13 +343,28 @@ internal class SelectionLayout(context: Context) : LinearLayout(context) {
     private var slide: ValueAnimator? = null
     private var fade: ValueAnimator? = null
     var color = Glass.ACCENT_DEEP
+    /** The pill is [partWay] from the first to the second ([between]); null: on [chosen]. */
+    private var part: Pair<View, View>? = null
+    private var partWay = 0f
 
     init {
         setWillNotDraw(false)
     }
 
+    /** Puts the pill [f] of the way from [a] to [b] (their pages are being dragged). */
+    fun between(a: View, b: View, f: Float) {
+        slide?.cancel()
+        if (part?.first !== a || part?.second !== b) part = a to b
+        partWay = f
+        chosen = if (f < 0.5f) a else b
+        snap()
+        fadeTo(1f)
+        invalidate()
+    }
+
     fun select(view: View?) {
-        if (view === chosen) return
+        if (view === chosen && part == null) return
+        part = null
         val previous = chosen
         (previous?.background as? GlassDrawable)?.clear = false
         chosen = view
@@ -391,6 +406,7 @@ internal class SelectionLayout(context: Context) : LinearLayout(context) {
         fade?.cancel()
         (chosen?.background as? GlassDrawable)?.clear = false
         chosen = null
+        part = null
         shown = 0f
         cur.setEmpty()
         invalidate()
@@ -433,6 +449,13 @@ internal class SelectionLayout(context: Context) : LinearLayout(context) {
         if (!isMine(v) || !v.isLaidOut) return
         rectOf(v, cur)
         curRadius = radiusOf(v)
+        val (a, b) = part ?: return
+        if (!isMine(a) || !isMine(b) || !a.isLaidOut || !b.isLaidOut) return
+        rectOf(a, cur)
+        rectOf(b, to)
+        fun mix(x: Float, y: Float) = x + (y - x) * partWay
+        cur.set(mix(cur.left, to.left), mix(cur.top, to.top), mix(cur.right, to.right), mix(cur.bottom, to.bottom))
+        curRadius = mix(radiusOf(a), radiusOf(b))
     }
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
@@ -673,6 +696,21 @@ internal class UiKit(val context: Context, val glass: Boolean) {
             cells.forEachIndexed { i, c -> c.setTextColor(if (i == chosen) Glass.TEXT else Glass.TEXT_DIM) }
         }
         return row to mark
+    }
+
+    /**
+     * A [track] whose pages are dragged by the finger: the pill and the words' brightness at [at]
+     * (0: the first cell, 0.5: halfway to the second).
+     */
+    fun slideTrack(track: SelectionLayout, at: Float) {
+        val p = at.coerceIn(0f, track.childCount - 1f)
+        val i = p.toInt().coerceAtMost(track.childCount - 2)
+        if (i < 0) return
+        track.between(track.getChildAt(i), track.getChildAt(i + 1), p - i)
+        for (k in 0 until track.childCount) {
+            val near = (1f - kotlin.math.abs(k - p)).coerceIn(0f, 1f)
+            (track.getChildAt(k) as? TextView)?.setTextColor(android.animation.ArgbEvaluator().evaluate(near, Glass.TEXT_DIM, Glass.TEXT) as Int)
+        }
     }
 
     /** A list row that does or opens something: its name, a chevron, a highlight while pressed. */
