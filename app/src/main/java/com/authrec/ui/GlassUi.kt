@@ -354,18 +354,92 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     }
 
     private val aeModes = listOf(AeMode.AUTO, AeMode.PRIORITY, AeMode.LOCKED, AeMode.MANUAL)
-    private val aeRow = kit.segmented(listOf("Auto", "Priority", "Locked", "Manual")) { a.setAe(aeModes[it]) }
-    private val limitsButton = kit.button("Limits…") { a.togglePriorityPanel() }
+    private val aeRow = kit.track(listOf("Auto", "Priority", "Locked", "Manual")) { a.setAe(aeModes[it]) }
+    // One panel (owner, 2026-12-21: "Priority exposure menu is a mess, button galore. Plausible to
+    // make it smoothly (Exposure element) expant northwards … revealing the options if person
+    // wants them"): Priority's limits open inside it, over the mode row, which stays where it is.
+    private val limitsButton = kit.button("") { a.togglePriorityPanel() }.apply {
+        textSize = 12f
+        setPadding(a.dp(12), a.dp(6), a.dp(12), a.dp(6))
+    }
+    private val shutterRange = kit.label("", 13f)
+    private val isoRange = kit.label("", 13f)
+    private var limitShutters = emptyList<Long>()
+    private var limitIsos = emptyList<Int>()
+    private val shutterBar: RangeBar = RangeBar(a) { lo, hi ->
+        a.setShutterLimits(limitShutters[lo], limitShutters[hi])
+        showLimitValues()
+    }
+    private val isoBar: RangeBar = RangeBar(a) { lo, hi ->
+        a.setIsoLimits(limitIsos[lo], limitIsos[hi])
+        showLimitValues()
+    }
+    private val preferRow = kit.track(listOf("Low ISO", "Fast shutter")) { a.setPreferLowIso(it == 0); showLimitValues() }
+    private val limitsBox = Reveal(a, LinearLayout(a).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(0, 0, 0, a.dp(8))
+        fun heading(name: String, value: TextView) = LinearLayout(a).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(kit.label(name, 12f, dim = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(value)
+        }
+        addView(heading("Shutter", shutterRange), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        addView(shutterBar, LinearLayout.LayoutParams(MATCH_PARENT, a.dp(40)))
+        addView(heading("ISO", isoRange), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        addView(isoBar, LinearLayout.LayoutParams(MATCH_PARENT, a.dp(40)))
+        addView(LinearLayout(a).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(kit.label("When it gets darker, keep", 12f, dim = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(preferRow.first)
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = a.dp(2) })
+    })
+
+    private fun showLimitValues() {
+        val (shutter, iso) = a.limitsText()
+        shutterRange.text = shutter
+        isoRange.text = iso
+        preferRow.second(if (a.limitPreferLowIso) 0 else 1)
+        limitsButton.text = "Limits  $shutter  ·  ISO $iso  " + if (limitsBox.open) "▾" else "▴"
+    }
+
+    /** The bars at the limits in use (the stops depend on the frame rate and the lens). */
+    private fun syncLimits() {
+        if (!shutterBar.dragging) {
+            limitShutters = a.limitShutterStops()
+            val (fast, slow) = a.limitShutter
+            fun at(ns: Long) = limitShutters.indices.minByOrNull { kotlin.math.abs(kotlin.math.ln(limitShutters[it].toDouble() / ns)) } ?: 0
+            shutterBar.set(limitShutters.size, at(fast), at(slow))
+            shutterBar.isEnabled = limitShutters.size > 1
+        }
+        if (!isoBar.dragging) {
+            limitIsos = a.isoStops()
+            val (min, max) = a.limitIso
+            fun at(iso: Int) = limitIsos.indices.minByOrNull { kotlin.math.abs(limitIsos[it] - iso) } ?: 0
+            isoBar.set(limitIsos.size, at(min), at(max))
+            isoBar.isEnabled = limitIsos.size > 1
+        }
+        showLimitValues()
+    }
+
+    // The modes' explanation folds away while the limits are open: with both, the panel reached
+    // up into the info lines in landscape.
+    private val aeNote = Reveal(a, kit.label("Auto and Locked follow the phone's metering; Priority keeps shutter and ISO inside your limits; " +
+        "Manual is yours (drag ISO or shutter).", 11f, dim = true).apply { maxWidth = a.dp(460) })
+
     private val aePanel = panel(
-        title("Exposure"),
         LinearLayout(a).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(aeRow.first)
+            addView(title("Exposure").apply { setPadding(0, 0, 0, 0) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(limitsButton)
+            minimumHeight = a.dp(34)
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
         },
-        kit.label("Auto and Locked follow the phone's metering; Priority keeps shutter and ISO inside your limits; " +
-            "Manual is yours (drag ISO or shutter).", 11f, dim = true).apply { maxWidth = a.dp(460) },
+        limitsBox.apply { layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT) },
+        aeRow.first,
+        aeNote,
     )
 
     private var isoValues = emptyList<Int>()
@@ -668,6 +742,23 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
 
     private val panels: List<View> = listOf(aePanel, isoPanel, shutterPanel, wbPanel, fpsPanel, adjustPanel, settingsSheet, lookSheet)
 
+    // The info lines step back while a panel lies over them (owner, 2026-12-21, of the Exposure
+    // panel grown over them: "when it expands imo that should fade away from the back … itd look
+    // more clean"): they showed through the frosted panel, behind its title and rows.
+    private var infoCovered = false
+    private fun fadeCoveredInfo() {
+        val info = a.info
+        val covered = (panels + a.focusBar).any {
+            it.visibility == View.VISIBLE && it.width > 0 && it.left < info.right && it.right > info.left && it.top < info.bottom && it.bottom > info.top
+        }
+        if (covered == infoCovered) return
+        infoCovered = covered
+        info.animate().alpha(if (covered) 0f else 1f).setDuration(if (covered) 120 else 200).start()
+    }
+    private val coverWatch = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fadeCoveredInfo() }.also { watch ->
+        (panels + a.focusBar + a.info).forEach { it.addOnLayoutChangeListener(watch) }
+    }
+
     override val lensAnchor: View get() = lensColumn
     override val lookAnchor: View get() = lookChip
 
@@ -863,8 +954,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
 
     /**
      * The phone upright: the image fills the width between two bands. Above it the mode switch
-     * and settings, with look / eDR / adjust in a row; below it the lens chips over the record
-     * button, flip on its right, torch / mirror on its left. The EV slider runs down the image's
+     * and settings, with look / eDR / adjust in a row; below it the lens track over the record
+     * button, flip and gallery on the side that is landscape's bottom, torch / mirror on the other. The EV slider runs down the image's
      * right edge, the Pro bar along its bottom (scrolling where it's too wide), panels above that.
      */
     private fun arrangeUpright(w: Int, h: Int) {
@@ -897,17 +988,27 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         }
         place(leftColumn, w - a.dp(32), WRAP_CONTENT, top or start, left = a.dp(16), top = (imgTop - a.dp(62)).coerceAtLeast(a.dp(100)))
 
-        val recCentre = imgBottom + below / 2 + a.dp(10)
+        // The same spots on the phone as in landscape, only turned (owner, 2026-12-21: "When
+        // switching vertical/horizontal view, the shutter button changes position (slightly)?",
+        // "Front camera switch & gallery buttons could stay in the same position vertically and
+        // horizontal, no?"). Landscape's right column is this band: the record button as far from
+        // the phone's end as there (half the column), flip / Pause 18 dp and gallery / Snap 78 dp
+        // from the long edge that is landscape's bottom. That edge is this layout's left, or its
+        // right when the phone is held the other way up (turn 270), where the band is at the
+        // phone's other end and only the long edge can match.
+        val recCentre = h - rightColumnW / 2
         place(recordButton, recSize, recSize, top or centreH, top = recCentre - recSize / 2)
-        val beside = w / 2 + recSize / 2  // right of the record button
-        val roundLeft = beside + (w - beside - a.dp(46)) / 2
-        place(flipButton, a.dp(46), a.dp(46), top or start, left = roundLeft, top = recCentre - a.dp(23))
-        place(pauseButton, a.dp(46), a.dp(46), top or start, left = roundLeft, top = recCentre - a.dp(23))
-        place(snapButton, a.dp(46), a.dp(46), top or start, left = roundLeft, top = recCentre - a.dp(23 + 46 + 14))
-        place(galleryButton, a.dp(46), a.dp(46), top or start, left = roundLeft, top = recCentre - a.dp(23 + 46 + 14))
-        val smallLeft = (w / 2 - recSize / 2 - a.dp(40)) / 2
-        place(mirrorButton, a.dp(40), a.dp(40), top or start, left = smallLeft, top = recCentre - a.dp(20))
-        place(torchButton, a.dp(40), a.dp(40), top or start, left = smallLeft, top = recCentre - a.dp(20))
+        val nearEdge = if (turn == 270) end else start
+        fun round(v: View, fromEdge: Int) = place(v, a.dp(46), a.dp(46), top or nearEdge, left = if (turn == 270) 0 else fromEdge,
+            right = if (turn == 270) fromEdge else 0, top = recCentre - a.dp(23))
+        round(flipButton, a.dp(18))
+        round(pauseButton, a.dp(18))
+        round(snapButton, a.dp(18 + 46 + 14))
+        round(galleryButton, a.dp(18 + 46 + 14))
+        // Torch / mirror on the record button's other side, in the middle of the room there.
+        val smallIn = (w / 2 - recSize / 2 - a.dp(40)) / 2
+        for (b in listOf(mirrorButton, torchButton)) place(b, a.dp(40), a.dp(40), top or (if (turn == 270) start else end),
+            left = if (turn == 270) smallIn else 0, right = if (turn == 270) 0 else smallIn, top = recCentre - a.dp(20))
 
         val sliderH = (imageW * 0.6f).toInt()
         place(a.exposureSlider, sliderW + ExposureSlider.LABEL_ROOM, sliderH, top or end, top = imgTop + (imageW - sliderH) / 2 - a.dp(30))
@@ -1735,10 +1836,6 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         val trackW = cols * cellW + 2 * pad
         if (upright) {
             place(lensColumn, WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = imgBottom + a.dp(10))
-            // The gallery / Snap button stands level with the track, over flip: a wide track (four
-            // lenses, 15 Ultra) reached it, so there it moves outwards.
-            val clear = minOf(screenH / 2 + trackW / 2 + a.dp(12), screenH - a.dp(46 + 10))
-            for (b in listOf(galleryButton, snapButton)) (b.layoutParams as FrameLayout.LayoutParams).apply { if (leftMargin < clear) leftMargin = clear }
         } else place(lensColumn, WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END, right = (rightColumnW - trackW) / 2, top = lensTop)
 
         // The zoom ruler, against the track on the side the thumb isn't: upright a row over it (on
@@ -1773,6 +1870,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     // ---- State → controls ----
 
     override fun update() {
+        // After this pass's layout: a panel that closed lays nothing out.
+        controls.post { fadeCoveredInfo() }
         val recording = a.recording
         val busy = recording || a.stopping || a.warmingUp || a.photoBusy
         recordButton.photo = a.photo
@@ -1865,7 +1964,11 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         })
         aeRow.second(aeModes.indexOf(ae))
         limitsButton.visibility = if (ae == AeMode.PRIORITY) View.VISIBLE else View.GONE
-        kit.setOn(limitsButton, a.priorityPanelOpen)
+        val limitsOpen = ae == AeMode.PRIORITY && a.priorityPanelOpen
+        limitsBox.set(limitsOpen, animate = aePanel.visibility == View.VISIBLE)
+        aeNote.set(!limitsOpen, animate = aePanel.visibility == View.VISIBLE)
+        kit.setOn(limitsButton, limitsOpen)
+        syncLimits()
         updateExposureValues()
         setCaption(wbChip, (if (a.capture.awbLock) "Locked" else "Auto") + if (a.wbWarmth != 0 || a.wbTint != 0) " ±" else "")
         wbRow.second(if (a.capture.awbLock) 1 else 0)
