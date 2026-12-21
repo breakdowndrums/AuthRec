@@ -39,7 +39,9 @@ internal class ZoomRuler(context: Context) : View(context) {
     var vertical = true
         set(v) { if (field != v) { field = v; scrim.shader = null; invalidate() } }
 
-    private var total = 1f
+    // NaN until the first [set], so even a first showing at exactly 1.0× gets its readout (it
+    // started at 1 and "1.0×" was never written: only "23 mm" showed, X14 2026-12-21).
+    private var total = Float.NaN
     private var mm: Float? = null
     private var from = 1f
     private var to = 6f
@@ -137,7 +139,7 @@ internal class ZoomRuler(context: Context) : View(context) {
 
     override fun onDraw(c: Canvas) {
         val length = (if (vertical) height else width).toFloat()
-        if (length <= 0f || to <= from) return
+        if (length <= 0f || to <= from || total.isNaN()) return
         val mid = length / 2f
         // The drum's radius: its rim meets the ruler's ends, so a quarter turn each way shows.
         val radius = mid
