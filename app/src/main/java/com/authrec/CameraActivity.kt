@@ -2283,6 +2283,21 @@ class CameraActivity : Activity() {
     /** What the gesture has asked for before the limits: it runs a little under 1 before a shorter lens takes over. */
     private var zoomWish = 1f
     private var lensHandoverMs = 0L
+    /**
+     * No lens change by zoom before this (elapsedRealtime): the first moments of a zoom drag on the
+     * Glass lens track, while the control under the zoom ruler leaves the picture's glass, which
+     * follows only with the camera's next frame (a lens change leaves the old lens's last frame on
+     * the screen for most of a second). [lensChangeDue] looks again once it has passed.
+     */
+    private var lensChangeHeldUntil = 0L
+    private val lensChangeDue = Runnable { if (resumed) setZoom(zoomWish) }
+
+    /** Holds zoom's lens changes for [ms]; the digital zoom carries on, and the change comes after if still due. */
+    internal fun holdLensChange(ms: Long) {
+        lensChangeHeldUntil = SystemClock.elapsedRealtime() + ms
+        info.removeCallbacks(lensChangeDue)
+        info.postDelayed(lensChangeDue, ms)
+    }
 
     /** The lens's own factor as its label has it ("2.6x" → 2.6; the front camera and unnumbered lenses 1). */
     internal fun lensFactor(l: Lens) = l.label.substringBefore('x').trim().toFloatOrNull()?.takeIf { it > 0f } ?: 1f
@@ -2314,7 +2329,8 @@ class CameraActivity : Activity() {
         val inClip = recorder != null
         val mayChangeLens = zoomLens && !stopping && !warmingUp && !cur.front &&
             (!inClip || (recording && !ispRunning && pendingHandover == null)) &&
-            SystemClock.elapsedRealtime() - lensHandoverMs > (if (inClip) 2000 else 900)
+            SystemClock.elapsedRealtime() - lensHandoverMs > (if (inClip) 2000 else 900) &&
+            SystemClock.elapsedRealtime() >= lensChangeHeldUntil
         if (mayChangeLens) {
             val back = lensOrder().filter { !lenses[it].front }
             val pos = back.indexOf(lensIndex)

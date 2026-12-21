@@ -39,6 +39,12 @@ private const val SHEET_PAD_DP = 18
 private const val RULER_HOLD_MS = 700L
 
 /**
+ * How long a zoom drag keeps the lens from changing as the ruler comes: time for the camera to
+ * draw a few frames without the glass of the control the ruler lies over (see [GlassUi.setRulerShown]).
+ */
+private const val RULER_GLASS_MS = 250L
+
+/**
  * The settings sheet with tabs and one track per row (the default), or the flat list of capsules
  * it replaced, to compare: adb `--ei settingssheet 0|1`. Read when the layout is built.
  */
@@ -148,6 +154,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     /** Beside the lens track while a drag along it zooms; [rulerShown] is how far it has faded in. */
     private val zoomRuler = ZoomRuler(a).apply { visibility = View.GONE }
     private var rulerShown = 0f
+    /** The ruler is coming or up (not fading out): the control it lies over stays out meanwhile. */
+    private var rulerUp = false
     private var rulerFade: ValueAnimator? = null
     private val hideRuler = Runnable { fadeRuler(false) }
     /** The back lenses' factors and names, the ruler's marks ([rebuildLenses]). */
@@ -609,6 +617,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         // The ruler steps the control it covers back while it shows; that one may change with the pose.
         rulerFade?.cancel()
         zoomRuler.removeCallbacks(hideRuler)
+        rulerUp = false
         setRulerShown(0f)
         if (upright) arrangeUpright(w, h) else arrangeLandscape()
         lensKeys = emptyList()
@@ -1395,8 +1404,18 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     /** The ruler fades in as a drag starts and out [RULER_HOLD_MS] after it ends. */
     private fun fadeRuler(show: Boolean) {
         zoomRuler.removeCallbacks(hideRuler)
+        // Upright the Looks sheet (or a tall settings tab) reaches down over the ruler's place: no
+        // ruler under it; the zoom still works and the chip under the finger shows it.
+        if (show && upright && (lookSheet.visibility == View.VISIBLE || settingsSheet.visibility == View.VISIBLE)) return
+        // The control under the ruler is about to leave: no lens change until the camera has drawn
+        // without its glass ([setRulerShown]).
+        if (show && !rulerUp) a.holdLensChange(RULER_GLASS_MS)
+        rulerUp = show
         val target = if (show) 1f else 0f
-        if (rulerShown == target && rulerFade?.isRunning != true) return
+        if (rulerShown == target && rulerFade?.isRunning != true) {
+            setRulerShown(target)
+            return
+        }
         if (show) updateRuler()
         rulerFade?.cancel()
         rulerFade = ValueAnimator.ofFloat(rulerShown, target).apply {
@@ -1407,15 +1426,21 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     }
 
     /**
-     * The ruler at [f] (0..1), and the control it lies over stepped back as much: the EV slider
-     * beside the track in landscape (the readout sits over its top), upright the Pro bar along the
-     * image's foot. Neither is in use while a finger zooms on the track.
+     * The ruler at [f] (0..1), and the control it lies over: the EV slider beside the track in
+     * landscape (the readout sits over its top), upright the Pro bar along the image's foot; neither
+     * is in use while a finger zooms on the track. That control leaves at once as the ruler comes,
+     * its glass with it, and comes back with the ruler's fade-out. Faded out alongside the ruler, it
+     * left its glass behind (owner, 2026-12-21: "the elements can overlap … reproducible when lens
+     * is switching"): the GL glass changes only with the camera's next frame, and a lens change
+     * leaves the old lens's last frame on the screen for most of a second, so a change in a drag's
+     * first moments kept the Pro bar's capsules under the ruler. Hence also [RULER_GLASS_MS].
      */
     private fun setRulerShown(f: Float) {
         rulerShown = f
         zoomRuler.alpha = f
-        a.exposureSlider.alpha = if (upright) 1f else 1f - f
-        proBarScroll.alpha = if (upright) 1f - f else 1f
+        val under = if (rulerUp) 0f else 1f - f
+        a.exposureSlider.alpha = if (upright) 1f else under
+        proBarScroll.alpha = if (upright) under else 1f
         zoomRuler.visibility = if (f > 0f) View.VISIBLE else View.GONE
     }
 
