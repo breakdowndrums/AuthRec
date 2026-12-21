@@ -47,7 +47,8 @@ balance, colour matrix, lens shading).
 **App**
 - Glass interface (or the Classic layout); Simple and Pro mode; the screen turns upright with the
   phone
-- Recordings screen with Compress (HEVC / H.264 / AV1 on the CPU, size-capped for grain)
+- Gallery, a tap from the viewfinder: videos with Compress (HEVC / H.264 / AV1 on the CPU,
+  size-capped for grain), photos in a grid you pinch, RAW beside its JPEG as one
 
 ## Status
 
