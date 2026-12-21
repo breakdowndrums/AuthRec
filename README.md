@@ -1,6 +1,6 @@
 # AuthRec
 
-![AuthRec: cinematography made easier](docs/banner.webp)
+![AuthRec: cinematography made easier](docs/authrec-p1-dec.png)
 
 Android camera app that records **log video straight from the sensor's RAW stream**. The GPU
 does demosaic → colour → log → LUT in real time; the phone's ISP only meters (exposure, white
