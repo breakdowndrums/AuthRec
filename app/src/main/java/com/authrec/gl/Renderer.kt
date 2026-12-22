@@ -543,7 +543,7 @@ class Renderer(
     @Volatile private var levelEv = 0f
     private var levelling: LevelHandover? = null
     private var onLevelMeasured: ((Float) -> Unit)? = null
-    /** The last frame that had its own capture result: its exposure and level (all gain added), its user EV and noise. */
+    /** The last frame that had its own capture result (where there are any): its exposure and level (all gain added), its user EV and noise. */
     private var leftExposure = Float.NaN
     private var leftLevel = Float.NaN
     private var leftGain = 0f
@@ -558,7 +558,7 @@ class Renderer(
     private var keepTurn = 0
     /** The same of the frame at hand, while it's being compared. */
     private val shownHere = FloatArray(GRID_COLS * GRID_ROWS)
-    /** Frames in a row without their own capture result while a brightness is handed over, and the time since the last that counted (s). */
+    /** Frames in a row without their own capture result, and the time since the last that counted for a hand-over (s). */
     private var levelWaited = 0
     private var levelDt = 0f
     /** When the last frame went through [updateLevel]. */
@@ -606,8 +606,9 @@ class Renderer(
         val burst = photo?.let { it.taken > 0 && !it.done } == true
         // A result that isn't this frame's would put its brightness off by a step; but some phones' never match.
         levelWaited = if (own) 0 else levelWaited + 1
+        val counts = own || levelWaited > 10
         if (!burst) levelDt += dt
-        if (h != null && !burst && (own || h.seconds == 0f || levelWaited > 10)) {
+        if (h != null && !burst && (counts || h.seconds == 0f)) {
             if (h.seconds == 0f && now - h.leftMs > LevelHandover.TOO_OLD_MS) levelling = null
             else {
                 val was = h.phase
@@ -624,7 +625,7 @@ class Renderer(
             levelDt = 0f
         }
         exposureRoom = if (levelling == null) Float.POSITIVE_INFINITY else max(0f, totalGainEv + log2(exposureComp))
-        if (own && !exposure.isNaN()) {
+        if (counts && !exposure.isNaN()) {
             leftExposure = exposure
             leftLevel = exposure + totalGainEv + log2(exposureComp)
             leftGain = ownGain()
