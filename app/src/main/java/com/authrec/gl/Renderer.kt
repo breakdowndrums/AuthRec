@@ -2137,7 +2137,7 @@ class Renderer(
      */
     private fun tryCameraBuffer(image: Image) {
         if (rawKey == "" || rawTried < RAW_TRIES || rawTried >= RAW_TRIES * 2 || releasing) return
-        if (!trials.begin(rawKey)) rawVerdict = false
+        if (!trials.begin(rawKey, alone = true)) rawVerdict = false
         else if (runCatching { rawBuffers?.same(image, rawTex) == true }.getOrElse { false }) rawTried++ else rawDecided(false, "not here (frame ${rawTried - RAW_TRIES + 1})")
         rawCame = 0L
     }
@@ -2617,7 +2617,7 @@ class Renderer(
                 part = needs
                 val before = trials.verdict(shaders)
                 if (before == false || before == null && !trials.begin(shaders)) {
-                    quadsOut += part
+                    quadsOut += if (trials.down) QuadPart.ALL else part
                     return
                 }
                 if (before == null) doing = shaders
@@ -2647,7 +2647,10 @@ class Renderer(
             val (kind, onLook, nr) = quadUntried() ?: return
             if (onLook == QuadLook.BAKED && !bakedNow()) return // on its way
             val name = quadName(kind, onLook, nr)
-            if (!trials.begin(name)) return
+            if (!trials.begin(name)) {
+                if (trials.down) quadsOut += QuadPart.ALL // what was found to work, too
+                return
+            }
             doing = name
             part = if (kind == QuadKind.HALF) QuadPart.HALF else if (kind.superpixel) QuadPart.SUPERPIXEL else quadPart(nr != 0)
             trying = true
