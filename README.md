@@ -1,6 +1,8 @@
 # AuthRec
 
-![AuthRec: cinematography made easier](docs/authrec-p1-dec.png)
+![AuthRec: pocket photography and cinematography](docs/banner.webp)
+
+<p align="center"><a href="docs/tour/interface.md"><img src="docs/tour/box-interface.webp" width="20%" alt="Interface"></a><a href="docs/tour/looks.md"><img src="docs/tour/box-looks.webp" width="20%" alt="Looks"></a><a href="docs/tour/words.md"><img src="docs/tour/box-words.webp" width="20%" alt="Words"></a><a href="docs/tour/photo.md"><img src="docs/tour/box-photo.webp" width="20%" alt="Photo"></a><a href="docs/tour/gallery.md"><img src="docs/tour/box-gallery.webp" width="20%" alt="Gallery"></a></p>
 
 Android camera app that records **log video straight from the sensor's RAW stream**. The GPU
 does demosaic → colour → log → LUT in real time; the phone's ISP only meters (exposure, white
