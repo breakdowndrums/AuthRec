@@ -832,14 +832,30 @@ internal class UiKit(val context: Context, val glass: Boolean) {
             setStroke(width, color)
             cornerRadius = radius
         }
+    }
+}
 
-        fun pulse(view: View): ValueAnimator = ValueAnimator.ofFloat(1f, 0.35f).apply {
-            duration = 700
-            repeatMode = ValueAnimator.REVERSE
-            repeatCount = ValueAnimator.INFINITE
-            addUpdateListener { view.alpha = it.animatedValue as Float }
-            start()
-        }
+/**
+ * The REC dot breathing: [view]'s alpha between 1 and 0.35, 0.7 s each way, until [cancel]. In steps, not
+ * with an animator: that draws at the display's rate, and this one dot kept the window, the glass's shapes
+ * and the compositor at 60 frames a second for as long as a clip ran, beside the camera's 30.
+ */
+internal class Pulse(private val view: View) : Runnable {
+    private val from = android.os.SystemClock.uptimeMillis()
+
+    init { if (ValueAnimator.areAnimatorsEnabled()) run() }
+
+    override fun run() {
+        val turns = (android.os.SystemClock.uptimeMillis() - from) / 1400.0
+        view.alpha = (1 - 0.325 * (1 - Math.cos(2 * Math.PI * turns))).toFloat()
+        view.postDelayed(this, stepMs)
+    }
+
+    fun cancel() { view.removeCallbacks(this) }
+
+    companion object {
+        /** Debug (adb pulsems): the time between steps. */
+        @Volatile var stepMs = 83L
     }
 }
 

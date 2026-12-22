@@ -92,6 +92,35 @@ internal class EglCore(preferTenBit: Boolean = false) {
 
     fun destroySurface(surface: EGLSurface) = EGL14.eglDestroySurface(display, surface)
 
+    /**
+     * A surface of [mainConfig] on its way from one EglCore to the next: destroyed and made again it would lose
+     * its buffers (at 4K the encoder has 4-6 of 50 MB, and each new one holds the GL thread ~40 ms). The display is
+     * initialized once more for it: Android counts that, and the last eglTerminate takes every surface along.
+     */
+    inner class Moving(private val surface: EGLSurface) {
+        private var here = true
+        init { EGL14.eglInitialize(display, IntArray(2), 0, IntArray(2), 1) }
+
+        /** The surface, now [by]'s; null if it doesn't take it (it's gone then, and the window free for another). */
+        fun take(by: EglCore): EGLSurface? {
+            if (!here) return null
+            val fits = by.display == display && by.mainConfig == mainConfig &&
+                EGL14.eglMakeCurrent(display, surface, surface, by.mainContext).also { by.makeCurrent(EGL14.EGL_NO_SURFACE) }
+            if (!fits) return null.also { drop() }
+            here = false
+            EGL14.eglTerminate(display)
+            return surface
+        }
+
+        /** Nobody took it. */
+        fun drop() {
+            if (!here) return
+            here = false
+            EGL14.eglDestroySurface(display, surface)
+            EGL14.eglTerminate(display)
+        }
+    }
+
     fun destroyContext(context: EGLContext) = EGL14.eglDestroyContext(display, context)
 
     fun release() {
@@ -152,6 +181,11 @@ internal object Gl {
         val ok = IntArray(1).also { GLES30.glGetProgramiv(prog, GLES30.GL_LINK_STATUS, it, 0) }[0]
         check(ok != 0) { "program link failed: ${GLES30.glGetProgramInfoLog(prog)}" }
         return prog
+    }
+
+    /** Lets go of errors from before, that nobody asked about. A few at most: a lost context has one for ever. */
+    fun clearErrors() {
+        repeat(16) { if (GLES30.glGetError() == GLES30.GL_NO_ERROR) return }
     }
 
     fun check(where: String) {

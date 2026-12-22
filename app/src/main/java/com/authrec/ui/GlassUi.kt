@@ -230,7 +230,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         addView(recTime)
         visibility = View.GONE
     }
-    private var recPulse: ValueAnimator? = null
+    private var recPulse: Pulse? = null
     private val hintText = kit.label(size = 13f).apply { maxWidth = a.dp(420) }
     private val hintAction = kit.button("") { }
     /**
@@ -2172,7 +2172,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         if (on && recPill.visibility != View.VISIBLE) {
             recPill.visibility = View.VISIBLE
             recPulse?.cancel()
-            recPulse = UiKit.pulse(recDot)
+            recPulse = Pulse(recDot)
             recPill.removeCallbacks(recTick)
             recPill.postDelayed(recTick, 500)
         } else if (!on && recPill.visibility == View.VISIBLE) {
@@ -2192,7 +2192,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
                 recDot.alpha = 0.4f
             } else if (!a.paused && recPulse == null) {
                 recDot.alpha = 1f
-                recPulse = UiKit.pulse(recDot)
+                recPulse = Pulse(recDot)
             }
         }
     }

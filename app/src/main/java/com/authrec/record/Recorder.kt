@@ -47,6 +47,8 @@ data class RecordConfig(
      * landscape screen's image, so a clip filmed with the phone upright says so here.
      */
     val orientationHint: Int = 0,
+    /** Ask the encoder for more speed than the frame rate needs ([Recorder.pace]): for a caller that tries a clip failing at its start again without. */
+    val headroom: Boolean = false,
 )
 
 /**
@@ -59,10 +61,10 @@ data class RecordConfig(
  * captured before the first video frame is dropped, so both tracks start together.
  *
  * Pre-roll: the renderer feeds the encoder from the moment REC is pressed, but nothing is kept
- * until [commit] (about a second later): the encoder's input buffers (~50 MB each at 4K) get
- * allocated on first use and froze the GL thread for 100+ ms at a time, and its rate control
- * starts with oversized frames, which together cost some clips 1–15 frames in their first
- * seconds. All of that now happens before the clip begins.
+ * until [commit] (about a second later): the encoder's input buffers (~50 MB each at 4K) got
+ * allocated on first use and froze the GL thread for 100+ ms at a time ([makeBuffers] has them
+ * made beside it), and its rate control starts with oversized frames, which together cost some
+ * clips 1–15 frames in their first seconds. All of that now happens before the clip begins.
  *
  * The file always starts on a key frame, and frames the encoder hands over in several pieces
  * (BUFFER_FLAG_PARTIAL_FRAME) are joined back into one sample. Clips from the Xiaomi 15 Ultra
@@ -75,6 +77,8 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
 
     val inputSurface: Surface
     val uri: Uri
+    /** Frames a second the encoder was asked to keep up with; 0: it took no such setting. */
+    val pace: Int
 
     private val resolver = context.contentResolver
     /** Video encoder callbacks and all muxer access run on this thread. */
@@ -130,6 +134,8 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
 
     /** The video encoder has put out something (config or a frame) since it started. */
     val producedOutput get() = outputsSeen > 0
+    /** The renderer has drawn at least one frame for the encoder. */
+    val gotFrames get() = firstVideoNs >= 0
     private val firstOutputs = StringBuilder()
     private var outputCapacity = 0
     private var framesJoined = 0
@@ -194,24 +200,7 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
         codecName = info.name
         videoCodec = MediaCodec.createByCodecName(info.name)
         videoCodec.setCallback(videoCallback, handler)
-        // Realtime, at the frame rate: Qualcomm's encoders set their clocks from these, and without
-        // them a heavy frame (4096×3072 10-bit with grain) could leave it behind the camera, the
-        // GL thread blocked on its input and the camera's buffers running out (2026-10-15 crashes).
-        // An encoder that refuses them gets the plain settings.
-        val realtime = MediaFormat(format).apply {
-            setInteger(MediaFormat.KEY_PRIORITY, 0)
-            setInteger(MediaFormat.KEY_OPERATING_RATE, config.fps)
-        }
-        try {
-            videoCodec.configure(realtime, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        } catch (e: Exception) {
-            Log.w(TAG, "encoder refused realtime priority, configuring without", e)
-            videoCodec.reset()
-            videoCodec.setCallback(videoCallback, handler)
-            videoCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        }
-        inputSurface = videoCodec.createInputSurface()
-
+        // Before the encoder starts: its callbacks ask whether there will be a sound track.
         audio = if (config.audio) {
             runCatching { AudioCapture() }
                 .onFailure { Log.w(TAG, "audio unavailable, recording video only", it) }
@@ -221,11 +210,67 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
         }
         if (audio == null) audioDone = true
 
-        videoCodec.start()
+        // Realtime, and at a pace: Qualcomm's encoders set their clocks from these, and without
+        // them a heavy frame (4096×3072 10-bit with grain) could leave it behind the camera, the
+        // GL thread blocked on its input and the camera's buffers running out (2026-10-15 crashes).
+        // An encoder that doesn't take the pace, or doesn't start at it, gets the frame rate's own,
+        // then the plain settings.
+        var surface: Surface? = null
+        var asked = 0
+        for (rate in listOf(paceFor(info, config, width, height), config.fps, 0).distinct()) {
+            val f = if (rate == 0) format else MediaFormat(format).apply {
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setInteger(MediaFormat.KEY_OPERATING_RATE, rate)
+            }
+            try {
+                videoCodec.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                surface = videoCodec.createInputSurface()
+                videoCodec.start()
+                asked = rate
+                break
+            } catch (e: Exception) {
+                if (rate == 0) { // not at all: nothing of it stays behind, the next clip may go another way
+                    runCatching { videoCodec.release() }
+                    audio?.release()
+                    runCatching { muxer.release() }
+                    pfd.close()
+                    runCatching { resolver.delete(uri, null, null) }
+                    thread.quitSafely()
+                    throw e
+                }
+                EventLog.log("The encoder didn't start in realtime at $rate fps: trying with less", e)
+                surface?.release()
+                videoCodec.reset()
+                videoCodec.setCallback(videoCallback, handler)
+                handler.post { failure = null } // an error it reported on the way isn't the next try's
+            }
+        }
+        pace = asked
+        inputSurface = surface!!
         audio?.start()
         Log.i(TAG, "Recording ${config.codec.label} ${width}x$height @ ${config.fps} fps, ${config.bitrateMbps} Mbps " +
-            "with ${info.name}, audio ${if (audio != null) "on" else "off"} → $name")
+            "with ${info.name} paced for $pace fps, audio ${if (audio != null) "on" else "off"} → $name")
     }
+
+    /**
+     * Has all the encoder's input buffers made now, on a thread of their own: 8 to 10, at 4K of
+     * 50 MB each. The first draws into [inputSurface] used to make them one by one, 80–110 ms each:
+     * the viewfinder stood still for most of the pre-roll, and one more inside the clip cost frames
+     * (X14, 2026-12-22; together they take half a second). For the renderer, once its GL surface is
+     * on [inputSurface]: that says what kind of buffer. Android calls it a hint: where a phone
+     * doesn't take it, they come with the draws as before.
+     */
+    fun makeBuffers() {
+        if (!buffersAhead) return
+        thread(name = "encoder buffers") {
+            runCatching {
+                System.loadLibrary("authrec_raw")
+                allocate(inputSurface)
+            }.onFailure { Log.w(TAG, "encoder buffers not made ahead", it) }
+        }
+    }
+
+    private external fun allocate(surface: Surface)
 
     /** The renderer calls this with the sensor timestamp of the first frame it encodes. */
     fun onFirstVideoFrame(timestampNs: Long) {
@@ -583,6 +628,26 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
                 setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
             }
 
+        /**
+         * The pace a clip asks its encoder for: twice the frame rate, to 60 at most and as far as
+         * the encoder is declared for that at this size. What comes out is the same to the byte
+         * (X14, the same frames encoded at both paces), it only gets through a frame sooner. At the
+         * frame rate itself the X14's took 32–33 ms for each of the 0.6x's and 2.6x's grainier
+         * frames on a warm phone, so what piled up at a clip's start (frames of 3–4 MB) never went
+         * away: all its input buffers stayed inside, and the GL thread waited ~20 ms a frame for
+         * one to come back, for the whole clip (30–35 ms a frame, up to 10 lost in 7 s; at twice
+         * the pace 11–14 ms). Only Qualcomm's, where that is known.
+         */
+        private fun paceFor(info: MediaCodecInfo, config: RecordConfig, w: Int, h: Int): Int {
+            if (!config.headroom) return config.fps
+            if (debugPace > 0) return debugPace
+            if (!info.name.startsWith("c2.qti.") && !info.name.startsWith("OMX.qcom.")) return config.fps
+            val most = runCatching {
+                info.getCapabilitiesForType(config.codec.mime).videoCapabilities.getSupportedFrameRatesFor(w, h).upper.toInt()
+            }.getOrDefault(config.fps)
+            return minOf(config.fps * 2, 60, most).coerceAtLeast(config.fps)
+        }
+
         /** The phone's hardware encoder for [mime] (the one recordings use). */
         fun hardwareEncoder(mime: String): MediaCodecInfo? = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull {
             it.isEncoder && it.isHardwareAccelerated && !it.isAlias && mime in it.supportedTypes
@@ -619,6 +684,11 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
         @Volatile var debugSplitFrames = false
         /** Debug (adb recdebug=dropkey): lose the first key frame, as a broken encoder start would. */
         @Volatile var debugDropFirstKey = false
+        /** Debug (adb encpace=fps): the pace asked of the encoder; 30 = the frame rate's, as before 2026-12-22; 0 = [paceFor]'s. */
+        @Volatile var debugPace = 0
+
+        /** Debug (adb encbuffers=false): the encoder's buffers come with the first draws, as before 2026-12-22 ([makeBuffers]). */
+        @Volatile var buffersAhead = true
         /**
          * Debug (adb recdebug=bars): pure red, green, blue, white and a mid grey drawn over the top
          * of every recorded frame, to read back which RGB → Y'CbCr matrix the encoder input applies.

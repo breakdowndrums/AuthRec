@@ -18,6 +18,8 @@ import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.ImageReader
 import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.util.Range
@@ -28,6 +30,7 @@ import com.authrec.color.ColorCalibration
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 /** Static facts about the RAW stream the pipeline needs to interpret frames. */
@@ -140,12 +143,19 @@ class RawCamera(
      * processed output report placeholder exposure; never used on zoom routes, which need it).
      */
     val variant: Int = 0,
+    /** This lens takes over a running clip (see [RawMark]). */
+    inClip: Boolean = false,
     /** Called on the camera thread when the camera fails or disconnects; the device is closed by then. */
     private val onFailure: (String) -> Unit,
 ) {
     val info: SensorInfo
     val reader: ImageReader
     private val metering: ImageReader?
+
+    private val rawMark: RawMark
+
+    /** The session failed before its first frame. True if its RAW stream had the GPU's mark: the next try goes without. */
+    fun markFailed() = rawMark.fails()
 
     /** Most conservative [variant] this lens can use. */
     val lastVariant get() = if (zoomRouted || lens?.logicalStream == true) 1 else 2
@@ -175,6 +185,7 @@ class RawCamera(
         if (metaLookups < 90) {
             metaLookups++
             if (exact != null) metaMatched++
+            if (metaLookups == 90) rawMark.works()
             if (metaLookups == 90) EventLog.log("${lens?.key ?: info.cameraId}: $metaMatched of 90 frames matched their metadata by timestamp")
         }
         return exact ?: latestMeta
@@ -293,9 +304,18 @@ class RawCamera(
         // held back for its capture result, the camera ran out and failed captures in bursts;
         // the 0.6x once stopped delivering altogether after one (2026-10-19). 10, not 6: a
         // recording lets up to 8 frames wait (Renderer.MAX_PENDING_RECORDING) before it skips
-        // any, and they must come out of the reader's share, not the camera's. Buffers are only
+        // any, and they must come out of the reader's share, not the camera's. 12: beside those and
+        // one coming in, up to 3 the GPU is still reading (RawBuffers). Buffers are only
         // allocated when a backlog needs them (25 MB each at 4K).
-        reader = ImageReader.newInstance(size.width, size.height, ImageFormat.RAW_SENSOR, 10)
+        rawMark = RawMark(context, lens?.key ?: id, wanted = variant == 0, inClip = inClip)
+        reader = try {
+            ImageReader.newInstance(size.width, size.height, ImageFormat.RAW_SENSOR, 12, rawMark.usage)
+        } catch (e: RuntimeException) { // Android promises only the CPU's use for RAW
+            if (!rawMark.used) throw e
+            rawMark.fails()
+            rawMark.used = false
+            ImageReader.newInstance(size.width, size.height, ImageFormat.RAW_SENSOR, 12)
+        }
 
         // A small processed stream nobody looks at: on some lenses (Xiaomi's front and hidden
         // telephoto) the ISP only runs auto exposure / white balance while it has processed
@@ -330,6 +350,7 @@ class RawCamera(
     private fun openNow() {
         val gen = ++generation
         opened = true
+        layoutTried = false
         resultsSeen = 0
         metaLookups = 0
         metaMatched = 0
@@ -391,7 +412,7 @@ class RawCamera(
             output(reader.surface),
             metering?.let { if (zoomRouted || lens?.logicalStream == true) OutputConfiguration(it.surface) else output(it.surface) },
         )
-        val layout = "RAW ${info.size.width}x${info.size.height}${lens?.physicalId?.let { " (physical $it)" } ?: ""}" +
+        val layout = "RAW ${info.size.width}x${info.size.height}${lens?.physicalId?.let { " (physical $it)" } ?: ""}${if (rawMark.used) " (also the GPU's)" else ""}" +
             (metering?.let { " + YUV ${it.width}x${it.height}" } ?: " only")
         // Some lens routes are rejected by the HAL with an exception rather than onConfigureFailed.
         try {
@@ -420,8 +441,13 @@ class RawCamera(
     /** Applies [settings] to the running stream (or remembers them until the session is up). */
     fun update(settings: CaptureSettings) {
         this.settings = settings
-        handler.post { applySettings(triggerAf = false) }
+        // One waiting is enough, it sends the latest: a drag on the focus bar asks faster than the camera service answers.
+        if (updateWaiting.compareAndSet(false, true)) handler.post {
+            updateWaiting.set(false)
+            applySettings(triggerAf = false)
+        }
     }
+    private val updateWaiting = AtomicBoolean(false)
 
     /** Focuses once at [CaptureSettings.focusPoint] (TAP) and holds; call again to refocus there. */
     fun tapToFocus(settings: CaptureSettings) {
@@ -729,6 +755,7 @@ class RawCamera(
         closeNow()
         reader.close()
         metering?.close()
+        frameThread.quitSafely()
     }
 
     private fun closeNow() {
@@ -796,9 +823,9 @@ class RawCamera(
                     latestMeta = meta
                     synchronized(recentMeta) {
                         recentMeta.addLast(meta)
-                        while (recentMeta.size > 12) recentMeta.removeFirst()
+                        while (recentMeta.size > RESULTS_KEPT) recentMeta.removeFirst()
                         recentResults.addLast(physical ?: result)
-                        while (recentResults.size > 12) recentResults.removeFirst()
+                        while (recentResults.size > RESULTS_KEPT) recentResults.removeFirst()
                         if (meta.timestamp == keptTimestamp && keptResult == null) keptResult = physical ?: result
                     }
                     onResult?.invoke()
@@ -871,12 +898,21 @@ class RawCamera(
     private var loggedSources = false
     private val calibration = ColorCalibration.from(characteristics)
 
+    /**
+     * For [reader]'s listener alone: the RAW stream lets only its newest frame wait ([RawMark]), so one is lost
+     * whenever its thread is a frame late, and the camera thread waits for the camera service. Made last: a
+     * constructor that throws leaves no thread behind.
+     */
+    val frameThread = HandlerThread("raw frames", Process.THREAD_PRIORITY_VIDEO).apply { start() }
+
     companion object {
         private const val TAG = "AuthRec"
         /** Debug: this many upcoming opens fail right after opening (exercises the retry ladder). */
         @Volatile var debugFailOpens = 0
         /** Photo mode's longest manual shutter: a few frames of it still fit a ~2 s burst. */
         const val PHOTO_LONGEST_NS = 500_000_000L
+        /** Capture results remembered: after a stall of the GL thread the reader holds its oldest 12 frames, not the newest. */
+        private const val RESULTS_KEPT = 40
         const val OPEN_GATE_W = 4096
         const val OPEN_GATE_H = 3072
         private val IDENTITY = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)

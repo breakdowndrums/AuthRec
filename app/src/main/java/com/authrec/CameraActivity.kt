@@ -397,6 +397,7 @@ class CameraActivity : Activity() {
         EventLog.log("App ${packageManager.getPackageInfo(packageName, 0).versionName} started on ${android.os.Build.MODEL}")
         getSystemService(android.hardware.camera2.CameraManager::class.java).registerAvailabilityCallback(availabilityCallback, Handler(mainLooper))
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        com.authrec.gl.Renderer.quadStore = getSharedPreferences("gpu", MODE_PRIVATE)
         loadPrefs()
         installBundledLuts()
         installBundledPresets()
@@ -2570,7 +2571,7 @@ class CameraActivity : Activity() {
             val from = lenses.getOrNull(lensIndex)
             if (!recording || stopping || l.front || from == null || from.front || index == lensIndex) return
             if (ispRunning) return note("Changing lens while recording needs the RAW source")
-            pendingHandover = renderer?.detachRecording() ?: return
+            pendingHandover = renderer?.detachRecording() ?: return EventLog.log("Recording: no lens change, the clip couldn't be taken off ${from.label}")
             EventLog.log("Recording: lens change ${from.label} → ${l.label}")
         }
         EventLog.log("Switching to ${l.label} (${l.key})")
@@ -2586,6 +2587,7 @@ class CameraActivity : Activity() {
         restartPipeline()
         // The lens didn't come up (no camera, no renderer): the clip ends with what it has.
         pendingHandover?.let {
+            it.drop()
             pendingHandover = null
             endRecordingWithoutRenderer("Stopped: the ${l.label} lens couldn't be opened")
         }
@@ -2729,6 +2731,18 @@ class CameraActivity : Activity() {
         cam.close()
         stopRecording("Stopped: camera problem ($reason)") // also cancels a warm-up
         if (!resumed) return // onResume reopens
+        val noFrames = (renderer?.frameCounter ?: 0L) == 0L
+        // Refused with the GPU's mark on the RAW stream, perhaps because of it: the same lens and layout
+        // without it (camera.RawMark) before this counts against either. (Frames that landed but that a
+        // slow phone hasn't drawn yet are frames.)
+        if (renderer?.frameLanded != true && cam.layoutTried && cam.markFailed()) {
+            EventLog.log("Lens ${lenses.getOrNull(lensIndex)?.key}: once more without the mark ($reason)")
+            info.text = "Camera problem: $reason. Retrying…"
+            retryPending = true
+            retryWaitStartMs = SystemClock.elapsedRealtime() + 600
+            info.postDelayed(retryCamera, 600)
+            return
+        }
         // A zoom route that had been delivering for seconds isn't a broken route: the failure is
         // more likely the camera service's (its HAL died 130 s into the X14's 2.6x, and the backup
         // lens wasn't there either until it had restarted). It gets one more go, once a minute;
@@ -2741,7 +2755,6 @@ class CameraActivity : Activity() {
             secondGoMs = now
         } else if (fallBackToBackup(reason)) return
         val lens = lenses.getOrNull(lensIndex)
-        val noFrames = (renderer?.frameCounter ?: 0L) == 0L
         cameraFailures++
         // Only failures where this layout was actually tried count against it: an open refused
         // while the camera service restarts (IN_USE, disconnected: realme GT ME after its HAL
@@ -2795,7 +2808,7 @@ class CameraActivity : Activity() {
         lateinit var cam: RawCamera
         cam = try {
             if (SystemClock.elapsedRealtime() < debugGoneUntilMs) throw IllegalArgumentException("unknown device (camgone test)")
-            RawCamera(this, cameraHandler, lenses.getOrNull(lensIndex), sessionVariant) { reason ->
+            RawCamera(this, cameraHandler, lenses.getOrNull(lensIndex), sessionVariant, inClip = pendingHandover != null) { reason ->
                 runOnUiThread { onCameraFailure(cam, reason) }
             }
         } catch (e: Exception) {
@@ -2828,7 +2841,7 @@ class CameraActivity : Activity() {
         r.pacingLabel = rendererLens
         r.jumpZoom(zoom)
         r.seedAutoGain(rendererLens?.let { prefs.getFloat(autoGainKey(it), Float.NaN) } ?: Float.NaN)
-        cam.reader.setOnImageAvailableListener({ r.onFrameAvailable() }, cameraHandler)
+        cam.reader.setOnImageAvailableListener({ r.onFrameAvailable() }, Handler(cam.frameThread.looper))
         cam.onResult = { r.onFrameAvailable() } // a frame waiting for its capture result
         r.profile = profile
         r.superpixel = superpixel // made effective once the camera is set (applyAspect)
@@ -2997,7 +3010,7 @@ class CameraActivity : Activity() {
     /** Forgets what the check (and failed recordings) found and checks again. */
     internal fun recheckRecording() {
         RecordingCheck.clear(this)
-        prefs.edit().remove(encoderBoxKey()).apply()
+        prefs.edit().apply { remove(encoderBoxKey()); VideoCodec.entries.forEach { remove(encoderPaceKey(it)) } }.apply()
         recordingLimits = null
         encoderBox = null
         EventLog.log("Recording re-check requested")
@@ -3268,6 +3281,7 @@ class CameraActivity : Activity() {
                     info.postDelayed(this, 1000)
                     return
                 }
+                if (rec.gotFrames && retryAtFrameRate(rec, "it put out nothing at ${rec.width}x${rec.height}")) return
                 if (encoderBox == null) {
                     encoderBox = 4096 to 2160
                     prefs.edit().putBoolean(encoderBoxKey(), true).apply()
@@ -3279,6 +3293,39 @@ class CameraActivity : Activity() {
             }
             commitNow()
         }
+    }
+
+    private fun encoderPaceKey(codec: VideoCodec) = "encoderPace_${Build.MODEL}_${codec.name}"
+
+    /** The clip before failed at its start with the encoder asked for more speed than the frame rate needs: this one isn't. */
+    private var paceSuspected = false
+
+    /** Whether to ask it for that ([Recorder.pace]): not on a phone where twice in a row a clip only began without. */
+    private fun encoderHeadroom(codec: VideoCodec) = !paceSuspected && prefs.getInt(encoderPaceKey(codec), 0) < 2
+
+    /** A clip begins: with the encoder asked for more speed, or only without, after it had failed at that. */
+    private fun paceProven(rec: Recorder) {
+        val key = encoderPaceKey(rec.config.codec)
+        if (paceSuspected) {
+            prefs.edit().putInt(key, prefs.getInt(key, 0) + 1).apply()
+            EventLog.log("The clip begins with the encoder paced for ${rec.pace} fps (${prefs.getInt(key, 0)}× in a row; from the second on it isn't asked for more)")
+        } else if (rec.pace > rec.config.fps && prefs.contains(key)) {
+            prefs.edit().remove(key).apply()
+        }
+    }
+
+    /**
+     * A clip that failed before it began, its encoder asked for more speed than the frame rate
+     * needs: again without ([paceProven] keeps count). If it fails again it wasn't that, and the
+     * other ways out follow (8-bit, a smaller frame). False: it wasn't asked, or the clip is running.
+     */
+    private fun retryAtFrameRate(rec: Recorder, why: String): Boolean {
+        paceSuspected = warmingUp && rec.pace > rec.config.fps
+        if (!paceSuspected) return false
+        EventLog.log("Failed at the start with the encoder paced for ${rec.pace} fps ($why): again at ${rec.config.fps}")
+        retryAfterStop = true
+        stopRecording()
+        return true
     }
 
     /** adb recscale=N: record at N % of the size (debug). */
@@ -3298,6 +3345,8 @@ class CameraActivity : Activity() {
 
     private fun commitNow() {
         warmingUp = false
+        recorder?.takeIf { it.producedOutput && Recorder.debugPace == 0 }?.let { paceProven(it) }
+        paceSuspected = false
         renderer?.commitRecording()
         ispRenderer?.commitRecording()
         recordStartMs = SystemClock.elapsedRealtime()
@@ -3327,7 +3376,7 @@ class CameraActivity : Activity() {
         val (w, h) = debugRecSize ?: if (debugRecScale in 30..99) (boxW * debugRecScale / 100 / 16 * 16) to (boxH * debugRecScale / 100 / 16 * 16) else boxW to boxH
         preRollExtended = false
         val turn = recordingRotation()
-        val config = RecordConfig(recCodec, bitrateMbps, capture.fps, audioOn, cam.info.timestampsAreBoottime, turn)
+        val config = RecordConfig(recCodec, bitrateMbps, capture.fps, audioOn, cam.info.timestampsAreBoottime, turn, encoderHeadroom(recCodec))
         val rec = try {
             Recorder(this, config, w, h)
         } catch (e: Exception) {
@@ -3338,7 +3387,7 @@ class CameraActivity : Activity() {
         }
         rec.onFailed = { err ->
             runOnUiThread {
-                if (recorder !== rec) return@runOnUiThread
+                if (recorder !== rec || retryAtFrameRate(rec, err)) return@runOnUiThread
                 if (recCodec.tenBit && warmingUp) {
                     // The encoder took the 10-bit surface but failed on its frames: 8-bit from now on.
                     r.tenBitRecording = false
@@ -3369,11 +3418,12 @@ class CameraActivity : Activity() {
         // In simple mode the recording is what you see, so bake the look in.
         r.startRecording(rec, capture.fps, bakeLut || simple, w, h, keep) { err ->
             runOnUiThread {
+                if (recorder !== rec) return@runOnUiThread // its clip is over; another may have begun
                 if (recCodec.tenBit && !r.tenBitRecording) {
                     // Found out only now (no 10-bit surface the encoder takes): straight again in 8-bit.
                     retryAfterStop = true
                     stopRecording()
-                } else {
+                } else if (renderer !== r || !retryAtFrameRate(rec, "its surface: $err")) {
                     lastResult = "Encoder surface failed: $err"
                     stopRecording()
                 }
@@ -3415,7 +3465,7 @@ class CameraActivity : Activity() {
                         applyPose()
                         if (retryAfterStop) {
                             retryAfterStop = false
-                            startRecording()
+                            if (resumed) startRecording()
                         }
                     }
                     return@stop
@@ -3633,7 +3683,7 @@ class CameraActivity : Activity() {
         val (w, h) = encoderBox?.let { (bw, bh) -> Recorder.fitInside(fitW, fitH, bw, bh) } ?: (fitW to fitH)
         preRollExtended = false
         val turn = recordingRotation()
-        val config = RecordConfig(recCodec, bitrateMbps, capture.fps, audioOn, cam.timestampsAreBoottime, turn)
+        val config = RecordConfig(recCodec, bitrateMbps, capture.fps, audioOn, cam.timestampsAreBoottime, turn, encoderHeadroom(recCodec))
         val rec = try {
             Recorder(this, config, w, h)
         } catch (e: Exception) {
@@ -3642,7 +3692,7 @@ class CameraActivity : Activity() {
             updateUi()
             return
         }
-        rec.onFailed = { err -> runOnUiThread { if (recorder === rec) stopRecording("Stopped: the encoder failed ($err)") } }
+        rec.onFailed = { err -> runOnUiThread { if (recorder === rec && !retryAtFrameRate(rec, err)) stopRecording("Stopped: the encoder failed ($err)") } }
         recorder = rec
         warmingUp = true
         tap()
@@ -3654,6 +3704,7 @@ class CameraActivity : Activity() {
             (if (mirrored()) "mirrored, " else "") + (if (turn != 0) "turned $turn°, " else "") + "battery %.1f °C".format(batteryTempC))
         r.startRecording(rec, capture.fps, bakeLut || simple, keep) { err ->
             runOnUiThread {
+                if (recorder !== rec || (ispRenderer === r && retryAtFrameRate(rec, "its surface: $err"))) return@runOnUiThread
                 lastResult = "Encoder surface failed: $err"
                 stopRecording()
             }
@@ -4266,10 +4317,20 @@ class CameraActivity : Activity() {
      *   until the app is stopped),
      * pipetiming = true (log each pipeline stage's time, with glFinish between them; pipefinish = false: without it,
      * the GL thread's own time per stage),
+     * quads = false (full-size clips, and without colour NR the viewfinder between clips, take the longer way through
+     * the GPU of before 2026-12-22; quadsidle = false: only the viewfinder does; quadsnr = false: only clips with colour NR;
+     * quads2k = false: only 2K clips without colour NR, as those with it do;
+     * quadshalf = false: 2K clips and the viewfinder with colour NR take all of it, not only its last passes),
+     * pulsems = ms (`--ei`: the REC dot's steps; 16 = at the display's rate, as before 2026-12-22),
+     * quadcheck = true (the next viewfinder frame developed both ways; the event log says what they differ by),
+     * rawcopy = true (the camera's RAW is copied for the GPU as before 2026-12-22, not read from the camera's buffer),
+     * rawmark = false (with layout = 0: the RAW stream isn't marked as the GPU's, as before 2026-12-22: camera.RawMark),
      * nrdebug = true (log colour NR's frame-wide motion measure every 30 frames),
      * bakedview = false (view math per pixel instead of the baked view LUT, to compare),
      * recdebug = split | dropkey | bars | off (encoder output handling: deliver frames in pieces /
      * lose the first key frame; bars: colour bars in the recording; see Recorder),
+     * encpace = fps (`--ei`: the pace asked of the encoder; 30 = the frame rate's, as before 2026-12-22; 0 = the usual),
+     * encbuffers = true|false (the encoder's buffers made ahead; false = one by one in the first draws, as before 2026-12-22),
      * open = settings | adjust | ae | iso | shutter | wb | fps | recordings (open that panel or
      * screen, for screenshots on phones that refuse injected taps),
      * recscale = 30..99 (`--ei`: record at that % of the size, to time the scaled develop path; 0 = off),
@@ -4354,6 +4415,7 @@ class CameraActivity : Activity() {
         extras.getString("lens")?.let { key ->
             lenses.indexOfFirst { it.key == key }.takeIf { it >= 0 && it != lensIndex && recorder == null }?.let { switchLens(it) }
         }
+        if (extras.containsKey("rawmark")) com.authrec.camera.RawMark.off = !extras.getBoolean("rawmark")
         // Debug: force a session layout (see RawCamera.variant) on the current lens.
         if (extras.containsKey("layout") && recorder == null) {
             sessionVariant = extras.getInt("layout").coerceIn(0, 2)
@@ -4435,6 +4497,14 @@ class CameraActivity : Activity() {
         }
         if (extras.containsKey("pipetiming")) renderer?.pipeTiming = extras.getBoolean("pipetiming")
         if (extras.containsKey("pipefinish")) renderer?.pipeFinish = extras.getBoolean("pipefinish")
+        if (extras.containsKey("quads")) renderer?.quadsOn = extras.getBoolean("quads")
+        if (extras.containsKey("pulsems")) com.authrec.ui.Pulse.stepMs = extras.getInt("pulsems").toLong()
+        if (extras.containsKey("quadsidle")) renderer?.quadsIdle = extras.getBoolean("quadsidle")
+        if (extras.containsKey("quadsnr")) renderer?.quadsNr = extras.getBoolean("quadsnr")
+        if (extras.containsKey("quadshalf")) renderer?.quadsHalf = extras.getBoolean("quadshalf")
+        if (extras.containsKey("quads2k")) renderer?.quads2k = extras.getBoolean("quads2k")
+        if (extras.containsKey("quadcheck")) renderer?.quadCheck = extras.getBoolean("quadcheck")
+        if (extras.containsKey("rawcopy")) renderer?.rawCopy = extras.getBoolean("rawcopy")
         if (extras.containsKey("knock")) renderer?.knock = extras.getInt("knock")
         if (extras.containsKey("knockcycle")) renderer?.knockCycle = extras.getBoolean("knockcycle")
         extras.getString("knockorder")?.let { v -> renderer?.knockOrder = v.split(',').mapNotNull { it.trim().toIntOrNull() }.toIntArray() }
@@ -4446,6 +4516,8 @@ class CameraActivity : Activity() {
             Recorder.debugDropFirstKey = it == "dropkey"
             Recorder.debugBars = it == "bars"
         }
+        if (extras.containsKey("encpace")) Recorder.debugPace = extras.getInt("encpace")
+        if (extras.containsKey("encbuffers")) Recorder.buffersAhead = extras.getBoolean("encbuffers")
         // Debug: pretend the battery is this hot (until the next real reading), e.g. fakeheat=47.5.
         if (extras.containsKey("fakeheat")) {
             info.postDelayed({ onHeat(extras.getFloat("fakeheat"), thermalStatus) }, extras.getInt("fakeheatdelay", 500).toLong())

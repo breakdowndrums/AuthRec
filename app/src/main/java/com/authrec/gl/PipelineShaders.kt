@@ -502,6 +502,8 @@ internal object PipelineShaders {
         uniform float uWindows;      // how many windows colourChange tested
         uniform bool uStill;         // a photo's colour NR passes: the history is this same frame, nothing moved
 
+        const float TWO_PX = 2.0;    // two RAW pixels in uLinear's texels
+
         float px(ivec2 p) {
             p = clamp(p, ivec2(0), textureSize(uLinear, 0) - 1);
             return texelFetch(uLinear, p, 0).r;
@@ -526,6 +528,8 @@ internal object PipelineShaders {
      * Quality colour NR (the default): see [developBase]'s notes; the history's colour is clamped
      * to its 3×3 neighbourhood, which needs the work group's colours shared (barriers). At 4K it
      * adds ~7 ms to the develop pass on the X14 (0.5.0's per-pixel NR: ~2 ms).
+     * Full-size clips have the same maths, this and [fastNr], in [QuadShaders]' developNr: a change
+     * goes into both, or [Renderer]'s trial finds other pictures there and every phone takes the longer way.
      */
     private val qualityNr = """
         // Colour NR works on each work group (DEVELOP_GROUP²) in three steps (developA, B, C) with the
@@ -623,7 +627,7 @@ internal object PipelineShaders {
             float sigma = sqrt(max(gQuadB, 0.0) * uNoise.x + uNoise.y);
             float moved = abs(gQuadB - gHistB) / max(sigma, 1e-7);
             // The windows' colour test; their centres sit on block corners (4 px apart).
-            float windowKeep = texture(uChange, gRawUv + 2.0 / vec2(textureSize(uLinear, 0))).r;
+            float windowKeep = texture(uChange, gRawUv + TWO_PX / vec2(textureSize(uLinear, 0))).r;
             // Frame-wide excess of the windows' z² over noise's 2: ~0 when still, 1–3 in pans.
             float excess = float(motion[uSlot]) / (16.0 * uWindows) - 2.0;
             float alpha = uTnrAlpha * (1.0 - 0.7 * smoothstep(1.0, 3.0, excess));
@@ -697,7 +701,7 @@ internal object PipelineShaders {
                     // sample's noise (that difference has ~0.4 of it).
                     float sigma = sqrt(max(smoothed, 0.0) * uNoise.x + uNoise.y);
                     float moved = abs(smoothed - h.b) / max(sigma, 1e-7);
-                    float windowKeep = texture(uChange, rawUv + 2.0 / vec2(textureSize(uLinear, 0))).r;
+                    float windowKeep = texture(uChange, rawUv + TWO_PX / vec2(textureSize(uLinear, 0))).r;
                     float excess = float(motion[uSlot]) / (16.0 * uWindows) - 2.0;
                     float alpha = uTnrAlpha * (1.0 - 0.7 * smoothstep(1.0, 3.0, excess));
                     float keep = (1.0 - smoothstep(1.0, 2.0, moved)) * windowKeep;
@@ -979,6 +983,21 @@ internal object PipelineShaders {
     """.trimIndent()
 
     /**
+     * [superpixelMain] with the short way's image of quads ([QuadShaders.prep]) as uLinear: a texel
+     * is a quad's R, G, G, B. A value in it × uUnpack.x + uUnpack.y is the prep pass's.
+     */
+    private val quadsMain = """
+        uniform vec2 uUnpack;
+        void main() {
+            ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+            ivec2 size = textureSize(uLinear, 0);
+            vec4 q = texelFetch(uLinear, min(o, size - 1), 0) * uUnpack.x + uUnpack.y;
+            vec3 cam = vec3(q.x, 0.5 * (q.y + q.z), q.w);
+            developA(o, cam, 0.25 * (cam.r + 2.0 * cam.g + cam.b), (vec2(o) + 0.5) / vec2(size), o.x < size.x && o.y < size.y);$STEPS
+        }
+    """.trimIndent()
+
+    /**
      * The viewfinder's image while recording log at full size: the develop pass then writes only
      * the log (writing the full-size view as well cost 100 MB of memory traffic and the view's
      * math on 12.6 M pixels a frame, for a screen ~1600 px wide). This makes the view at half
@@ -1159,6 +1178,8 @@ internal object PipelineShaders {
     val developFast get() = variant(true, demosaicMain)
     val developSuperpixelFast get() = variant(true, superpixelMain)
     val developScaledFast get() = variant(true, scaledMain)
+    /** Half size from the short way's image of quads ([Renderer]'s quadHalf). */
+    fun developQuads(fast: Boolean) = variant(fast, quadsMain).replace("const float TWO_PX = 2.0;", "const float TWO_PX = 1.0;")
 
     /**
      * Photo mode's alignment pyramid, level 0: each 2×2 quad of the prep pass's mosaic as one
@@ -1697,7 +1718,7 @@ internal object PipelineShaders {
     """.trimIndent()
 
     /** What [finishDown] and [photoFinish] both measure per pixel. */
-    private const val FINISH_COMMON = """
+    internal const val FINISH_COMMON = """
         const vec3 W709 = vec3(0.2126, 0.7152, 0.0722);
         const float EPS = 1.0 / 64.0;   // keeps log brightness out of the deepest shadows' noise
 
@@ -1716,7 +1737,7 @@ internal object PipelineShaders {
      * A level read as a cubic B-spline: smooth where bilinear, on a level 32× smaller than the
      * photo, shows its grid as creases, a staircase along diagonal edges (owner: "jagged", 2026-11-08).
      */
-    private const val SMOOTH_READ = """
+    internal const val SMOOTH_READ = """
         /** [t] at [uv] as a cubic B-spline, in 4 bilinear taps (each pair of its 4×4 weights is one). */
         vec4 smoothRead(highp sampler2D t, vec2 uv) {
             vec2 size = vec2(textureSize(t, 0));
@@ -1776,6 +1797,47 @@ internal object PipelineShaders {
     """.trimIndent()
 
     /**
+     * The dials' maths on one pixel (see [photoFinish]), shared with a recording's shorter way
+     * ([QuadShaders]). Needs uTexture, uClarity, uDehaze and [FINISH_COMMON].
+     */
+    internal const val DIALS = """
+        /**
+         * Display colour [c] with the dials: log brightness at the pixel's own scale ([b0]), ~3 px ([b1])
+         * and ~50 px ([coarse].x), the darkest channel around it ([coarse].y), the bloom ([glow]).
+         */
+        vec3 dials(vec3 c, float b0, float b1, vec2 coarse, vec3 glow) {
+            float extraClarity = 0.0;
+            if (uDehaze > 0.0) {
+                float veil = 0.45 * uDehaze * min(coarse.y, min(min(c.r, c.g), c.b));
+                c = (c - veil) / (1.0 - veil);
+                extraClarity = 0.3 * uDehaze;
+            }
+            float detail = 1.15 * (b0 - b1);
+            float local = 0.77 * (b1 - coarse.x);
+            local /= 1.0 + 0.7 * abs(local);
+            float lc = log2(dot(c, W709) + EPS);
+            float midtones = smoothstep(-7.0, -4.5, lc) * (1.0 - smoothstep(-0.7, 0.0, lc));
+            float kTexture = uTexture * (uTexture > 0.0 ? 1.6 : 1.0);
+            float kClarity = uClarity * (uClarity > 0.0 ? 1.2 : 1.0) + extraClarity;
+            c *= exp2(kTexture * detail + kClarity * local * midtones);
+            if (uDehaze > 0.0) {
+                float y = dot(c, W709);
+                c = vec3(y) + (c - vec3(y)) * (1.0 + 0.25 * uDehaze);
+            } else if (uDehaze < 0.0) {
+                float s = -uDehaze;
+                c += (vec3(0.05 + 0.7 * exp2(coarse.x)) - c) * (0.12 * s);
+                // The bloom's strength, easing into 1 over 0.65..1.35 (quadratic knee) instead of clipping.
+                const float KNEE = 0.35;
+                vec3 x = 2.5 * s * glow;
+                vec3 over = clamp(x - (1.0 - KNEE), 0.0, 2.0 * KNEE);
+                vec3 amount = min(x - over * over / (4.0 * KNEE), 1.0);
+                c = 1.0 - (1.0 - clamp(c, 0.0, 1.0)) * (1.0 - amount);
+            }
+            return clamp(c, 0.0, 1.0);
+        }
+    """
+
+    /**
      * Step 2, on the finished view (look and all, display-referred), tuned on the owner's photos
      * (a prototype with the same pyramids, 2026-11-07; the first version barely showed: absolute
      * differences in the dark, a midtone weight that left night scenes out, a veil that only
@@ -1813,46 +1875,16 @@ internal object PipelineShaders {
         uniform float uDehaze;
         $FINISH_COMMON
         $SMOOTH_READ
-
+        $DIALS
         void main() {
             ivec2 p = ivec2(gl_GlobalInvocationID.xy);
             ivec2 size = imageSize(uOut);
             if (p.x >= size.x || p.y >= size.y) return;
             vec2 uv = (vec2(p) + 0.5) / vec2(size);
             vec3 c = clamp(texelFetch(uView, p, 0).rgb, 0.0, 1.0);
-            vec2 self = brightnessAndDark(c);
-            float b0 = uB0Self ? self.x : texture(uB0, uv).r;
-            float b1 = smoothRead(uB1, uv).r;
-            vec2 coarse = smoothRead(uCoarse, uv).rg;
-            float extraClarity = 0.0;
-            if (uDehaze > 0.0) {
-                float veil = 0.45 * uDehaze * min(coarse.y, self.y);
-                c = (c - veil) / (1.0 - veil);
-                extraClarity = 0.3 * uDehaze;
-            }
-            float detail = 1.15 * (b0 - b1);
-            float local = 0.77 * (b1 - coarse.x);
-            local /= 1.0 + 0.7 * abs(local);
-            float lc = log2(dot(c, W709) + EPS);
-            float midtones = smoothstep(-7.0, -4.5, lc) * (1.0 - smoothstep(-0.7, 0.0, lc));
-            float kTexture = uTexture * (uTexture > 0.0 ? 1.6 : 1.0);
-            float kClarity = uClarity * (uClarity > 0.0 ? 1.2 : 1.0) + extraClarity;
-            c *= exp2(kTexture * detail + kClarity * local * midtones);
-            if (uDehaze > 0.0) {
-                float y = dot(c, W709);
-                c = vec3(y) + (c - vec3(y)) * (1.0 + 0.25 * uDehaze);
-            } else if (uDehaze < 0.0) {
-                float s = -uDehaze;
-                vec3 glow = smoothRead(uGlow, uv).rgb;
-                c += (vec3(0.05 + 0.7 * exp2(coarse.x)) - c) * (0.12 * s);
-                // The bloom's strength, easing into 1 over 0.65..1.35 (quadratic knee) instead of clipping.
-                const float KNEE = 0.35;
-                vec3 x = 2.5 * s * glow;
-                vec3 over = clamp(x - (1.0 - KNEE), 0.0, 2.0 * KNEE);
-                vec3 amount = min(x - over * over / (4.0 * KNEE), 1.0);
-                c = 1.0 - (1.0 - clamp(c, 0.0, 1.0)) * (1.0 - amount);
-            }
-            imageStore(uOut, p, vec4(clamp(c, 0.0, 1.0), 1.0));
+            float b0 = uB0Self ? brightnessAndDark(c).x : texture(uB0, uv).r;
+            vec3 glow = uDehaze < 0.0 ? smoothRead(uGlow, uv).rgb : vec3(0.0);
+            imageStore(uOut, p, vec4(dials(c, b0, smoothRead(uB1, uv).r, smoothRead(uCoarse, uv).rg, glow), 1.0));
         }
     """.trimIndent()
 

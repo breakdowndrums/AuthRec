@@ -5,7 +5,8 @@
 # - x264 (third_party/x264, GPL-2.0-or-later, "stable" 2025-06-08): 8-bit H.264 High, the format
 #   everything plays; its own configure/make, run here as an external project.
 # - SVT-AV1 (third_party/svt-av1, BSD-3-Clause-Clear + AOM patent licence, v4.2.0): AV1.
-# And, in its own library, llama.cpp (third_party/llama.cpp, MIT, v1.2.0, CPU backend only) for
+# And, each in its own library: raw_image.c, our few lines between the camera's
+# buffers, the encoder's and GL; llama.cpp (third_party/llama.cpp, MIT, v1.2.0, CPU backend only) for
 # the look-from-words prototype (lookgen/, com.authrec.lookgen).
 cmake_minimum_required(VERSION 3.22)
 project(authrec_codecs C CXX)
@@ -71,6 +72,10 @@ add_library(authrec_codecs SHARED x265_jni.cpp x264_jni.cpp svtav1_jni.cpp)
 target_include_directories(authrec_codecs PRIVATE third_party/x265/source ${CMAKE_CURRENT_BINARY_DIR}/x265
     ${X264_PREFIX}/include third_party/svt-av1/Source/API)
 target_link_libraries(authrec_codecs PRIVATE x265-static x264 SvtAv1Enc log)
+
+# The camera's RAW buffers as textures (gl/RawBuffers.kt), the encoder's made ahead (record/Recorder.kt).
+add_library(authrec_raw SHARED raw_image.c)
+target_link_libraries(authrec_raw PRIVATE EGL GLESv3 android nativewindow)
 
 # llama.cpp for "Describe a look" (lookgen/): its ggml with the CPU backend only, and its llama
 # library built from our own lines here (its top-level CMakeLists pulls in tools and vendored
