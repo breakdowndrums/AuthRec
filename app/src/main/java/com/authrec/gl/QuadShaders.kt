@@ -634,7 +634,7 @@ internal object QuadShaders {
 
     /** Changes when any of these sources does, or one of the long way's they were held against: what was found out on a phone no longer counts then. */
     val revision by lazy {
-        val long = PipelineShaders.run { listOf(prepFixDefects, develop, developFast, developSuperpixel, coarseColour, colourChange, finishDown, finishUp, photoFinish) }
+        val long = PipelineShaders.run { listOf(prepFixDefects, develop, developFast, developSuperpixel, developQuads(false), developQuads(true), coarseColour, colourChange, finishDown, finishUp, photoFinish) }
         (listOf(prep, developLog, developView, developForDials(0, oneTable = true), blocks, developNr(0, oneTable = true, fast = false, onLog = false, dials = true),
             developNr(0, oneTable = true, fast = true, onLog = true, dials = false), measureQuads, down, up, finish, unpacked, unpackedView, viewfinder, pattern) + long).hashCode()
     }

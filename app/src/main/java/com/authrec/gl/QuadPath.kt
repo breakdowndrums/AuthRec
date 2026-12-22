@@ -9,8 +9,9 @@ import kotlin.math.abs
 /**
  * The shorter way through the GPU, for full-size recordings and, without colour NR, for the viewfinder
  * between recordings: the passes of [QuadShaders] and their images. [Renderer] decides per frame
- * whether it goes this way; every other case (2K clips, an encoder that takes a smaller
- * frame, photos, a GPU without 16-bit fixed-point images) keeps the passes it had. GL thread, main context.
+ * whether it goes this way. What is developed at half size (2K clips, the viewfinder with colour NR) starts
+ * with this one's first pass and keeps its others; every other case (an encoder that takes a smaller
+ * frame, photos, a GPU without 16-bit fixed-point images) keeps all the passes it had. GL thread, main context.
  */
 internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<Int, Int>) {
 
@@ -190,6 +191,12 @@ internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<
 
     /** A clip's colour NR: its [fast] variant or Quality, [onLog] or on the view; [set] binds its history and sets its numbers on a program, [colours] is what this frame left there. */
     class ColourNr(val fast: Boolean, val onLog: Boolean, val set: (Int) -> Unit, val colours: () -> Int)
+
+    /** The prepared RAW for a develop pass of [Renderer]'s own ([PipelineShaders.developQuads]), whose program is in use. */
+    fun give(program: Int) {
+        Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, quads)
+        GLES30.glUniform2f(Gl.uniform(program, "uUnpack"), 1f / scale, -low)
+    }
 
     /** Colour NR's 4×4 blocks of the RAW ([PipelineShaders.coarseColour]) into [out], for its change test. */
     fun blocks(out: Int) {
@@ -439,18 +446,25 @@ internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<
         viewB = 0
     }
 
-    /** Frees the images; the programs stay. */
-    fun release() {
-        if (framebuffer == 0) return // nothing drawn, nothing made
-        val all = intArrayOf(quads, viewA, viewB, coarse, small) + levels
+    /** Frees all but the image of quads: what isn't needed where only [prep] runs. */
+    fun releaseRest() {
+        if (viewA == 0 && coarse == 0 && small == 0 && levels[0] == 0) return
+        val all = intArrayOf(viewA, viewB, coarse, small) + levels
         GLES30.glDeleteTextures(all.size, all, 0) // 0s are ignored
-        quads = 0
         viewA = 0
         viewB = 0
         coarse = 0
         small = 0
         levels.fill(0)
-        if (framebuffer != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(framebuffer), 0)
+    }
+
+    /** Frees the images; the programs stay. */
+    fun release() {
+        if (framebuffer == 0) return // nothing drawn, nothing made
+        releaseRest()
+        GLES30.glDeleteTextures(1, intArrayOf(quads), 0)
+        quads = 0
+        GLES30.glDeleteFramebuffers(1, intArrayOf(framebuffer), 0)
         framebuffer = 0
     }
 

@@ -747,6 +747,7 @@ class Renderer(
         android.util.Log.i("AuthRec", "pipeline %s%s%s%s: CPU reads %.1f, upload %.1f, prep %.1f, change test %.1f, develop %.1f, encode %.1f (hand-over %.1f of it) ms".format(
             when (t.program) {
                 superpixelProgram, fastSuperpixelProgram -> "superpixel"
+                halfPrograms[0], halfPrograms[1] -> "superpixel from quads"
                 scaledProgram, fastScaledProgram -> "scaled ${t.width}x${t.height}"
                 else -> "full size"
             } + if (fastNr()) " (fast NR)" else "",
@@ -821,7 +822,7 @@ class Renderer(
         }
         return when {
             photoGreenTex != 0 -> DevelopTarget(photoDevelopProgram, viewTex, logTex, w, h)
-            activeSuperpixel() -> DevelopTarget(if (fast) fastSuperpixelProgram else superpixelProgram, spViewTex, spLogTex, w / 2, h / 2)
+            activeSuperpixel() -> DevelopTarget(if (quadHalf) halfProgram() else if (fast) fastSuperpixelProgram else superpixelProgram, spViewTex, spLogTex, w / 2, h / 2)
             recording?.scaled == true && scViewTex != 0 -> DevelopTarget(if (fast) fastScaledProgram else scaledProgram, scViewTex, scLogTex, scW, scH)
             else -> DevelopTarget(if (fast) fastDevelopProgram else developProgram, viewTex, logTex, w, h)
         }
@@ -1647,6 +1648,7 @@ class Renderer(
         pickKnock()
         stage(0)
         quadFrame = quadsFor(recording)
+        quadHalf = !quadFrame && quadsForHalf(recording)
         takeRaw(image)
         pendingLut?.let {
             uploadLut(it)
@@ -2060,13 +2062,13 @@ class Renderer(
 
     /**
      * The frame's RAW for the GPU; [image] is closed here, or by [rawBuffers] when the GPU is done with it.
-     * The short way reads the camera's buffer as it is; everything else gets a copy: the long way's
-     * passes read it more than once, and the GPU is what they're short of.
+     * The short way's first pass reads the camera's buffer as it is; everything else gets a copy: the long
+     * way's read it more than once, and the GPU is what they're short of.
      */
     private fun takeRaw(image: Image) {
         rawCame = System.nanoTime()
         rawSource = rawTex
-        if (quadFrame && !rawCopy && !quadCheck && knockNow and (1 or KNOCK_RAW_COPY) == 0 && readsCameraBuffers(image)) {
+        if ((quadFrame || quadHalf) && !rawCopy && !quadCheck && knockNow and (1 or KNOCK_RAW_COPY) == 0 && readsCameraBuffers(image)) {
             val tex = rawBuffers?.take(image) ?: 0
             if (tex != 0) {
                 rawSource = tex
@@ -2081,7 +2083,7 @@ class Renderer(
             photo?.takeIf { p -> p.taken == 0 && p.keepRaw }?.let { p ->
                 p.raw = runCatching { copyRaw(it) }.onFailure { e -> EventLog.log("Photo: RAW not kept", e) }.getOrNull()
             }
-            if (quadFrame && recording == null && !rawCopy && rawVerdict == null) tryCameraBuffer(it)
+            if ((quadFrame || quadHalf) && recording == null && !rawCopy && rawVerdict == null) tryCameraBuffer(it)
         }
     }
 
@@ -2155,16 +2157,18 @@ class Renderer(
         val prepWb = FloatArray(4) { wb[it] * shift[it] }
 
         if (quadFrame && runQuads(meta, prepWb, recording)) return
-        rawBuffers?.last?.takeIf { rawSource != rawTex }?.let { // the short way failed with the RAW not copied
-            uploadRaw(it)
-            rawSource = rawTex
+        quadHalf = quadHalf && prepHalf(meta, prepWb)
+        if (!quadHalf) {
+            rawBuffers?.last?.takeIf { rawSource != rawTex }?.let { // the short way failed with the RAW not copied
+                uploadRaw(it)
+                rawSource = rawTex
+            }
+            if (recording == null) quadPath?.release()
+            prepRaw(meta, prepWb)
         }
-        if (recording == null) quadPath?.release()
-
-        prepRaw(meta, prepWb)
         stage(2)
         photo?.let { burstFrame(it, meta, prepWb) }
-        if (activeCleanup() >= 2) updateColourChange(prepWb, meta)
+        if (activeCleanup() >= 2) updateColourChange(prepWb, meta, if (quadHalf) quadPath else null)
         stage(4)
         develop(meta)
     }
@@ -2202,7 +2206,7 @@ class Renderer(
         val outW = target.width
         val outH = target.height
         GLES30.glUseProgram(prog)
-        Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, linearTex)
+        if (prog in halfPrograms) quadPath!!.give(prog) else Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, linearTex)
         if (prog == photoDevelopProgram) Gl.bindTexture(PipelineShaders.PHOTO_GREEN_UNIT, GLES30.GL_TEXTURE_2D, photoGreenTex)
         GLES31.glBindImageTexture(0, target.view, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
         if (knockNow and 32 != 0) {
@@ -2223,7 +2227,8 @@ class Renderer(
         if (activeCleanup() >= 2) logColourNrMotion()
     }
 
-    // ---- The short way: a full-size clip, and without colour NR the viewfinder between clips (see QuadPath) ----
+    // ---- The short way: a full-size clip, and without colour NR the viewfinder between clips (see QuadPath);
+    // its first pass alone: 2K clips, and the viewfinder with colour NR ([quadHalf]) ----
 
     /** Debug (adb quads=false): such clips take the passes they had before 2026-12-22, to compare. */
     @Volatile var quadsOn = true
@@ -2231,11 +2236,13 @@ class Renderer(
     @Volatile var quadsIdle = true
     /** Debug (adb quadsnr=false): clips with colour NR take the passes they had before. */
     @Volatile var quadsNr = true
+    /** Debug (adb quadshalf=false): what's developed at half size starts with the passes it had before. */
+    @Volatile var quadsHalf = true
     /** Debug (adb quadcheck=true): the next viewfinder frame developed both ways at full size; the event log says what they differ by. */
     @Volatile var quadCheck = false
     private var quadPath: QuadPath? = null
-    /** What can fail on its own: all of the short way, or only the shaders and images that colour NR has there. */
-    private enum class QuadPart(val said: String) { ALL(""), NR(" with colour NR") }
+    /** What can fail on its own: all of the short way, or only what colour NR has there, or [quadHalf]. */
+    private enum class QuadPart(val said: String) { ALL(""), NR(" with colour NR"), HALF(" at half size") }
     /** What this GPU can't, or had no memory for: not looked at again by this renderer. */
     private val quadsOut = java.util.EnumSet.noneOf(QuadPart::class.java)
     private fun quadsWithNr() = quadsNr && QuadPart.NR !in quadsOut
@@ -2256,7 +2263,7 @@ class Renderer(
     private var trying = false
 
     /** What the short way is tried for: the viewfinder, and a clip's log, look, and look with dials. */
-    private enum class QuadKind { FINDER, LOG, VIEW, DIALS }
+    private enum class QuadKind { FINDER, LOG, VIEW, DIALS, HALF }
     /** The look on it: none, in its one baked table, or worked out per pixel, as while that's being baked ([bakedNow]). */
     private enum class QuadLook(val said: String) { NONE(""), BAKED(", look"), UNBAKED(", look unbaked") }
     /** [tryQuads] tries the look unbaked. */
@@ -2281,8 +2288,7 @@ class Renderer(
         if (!quadsOn || QuadPart.ALL in quadsOut || photo != null || knockNow and KNOCK_LONG_WAY != 0 || quadVerdict(QuadKind.FINDER) != true) return false
         val nr = nrNow()
         if (rec == null) {
-            // With colour NR on, the first 2.4 s on a phone (and RAW size) go without it: [tryCameraBuffer] needs them.
-            if (!quadsIdle || !activeSuperpixel() || pendingLogCapture != null || nr != 0 && (rawVerdict != null || rawCopy || !quadsWithNr())) return false
+            if (!quadsIdle || !activeSuperpixel() || pendingLogCapture != null || nr != 0) return false
         } else if (rec.failed || rec.superpixel || rec.scaled || nr != 0 && !quadsWithNr() ||
             quadVerdict(if (!rec.bakeLut) QuadKind.LOG else if (finishOn()) QuadKind.DIALS else QuadKind.VIEW, nr = nr) != true) return false
         // Usually compiled between clips; not for a clip whose log profile changes: one program a
@@ -2292,6 +2298,41 @@ class Renderer(
         } catch (e: Exception) {
             quadsFailed(e, quadPart(nr != 0))
         }
+    }
+
+    /**
+     * This frame is developed at half size from the short way's image of quads: a 2K clip, the viewfinder with
+     * colour NR. One pass draws the image, from the camera's own buffer; the mosaic takes a copy of the
+     * RAW and a pass at 32 bits a pixel. The passes after develop are the long way's.
+     */
+    private var quadHalf = false
+    /** The develop pass from it: Quality colour NR; Fast, or none (Quality's waits between threads are for nothing then). */
+    private val halfPrograms = IntArray(2)
+    private fun halfProgram(i: Int = if (nrNow() == 1) 0 else 1): Int {
+        if (halfPrograms[i] == 0) halfPrograms[i] = Gl.computeProgram(PipelineShaders.developQuads(fast = i == 1))
+        return halfPrograms[i]
+    }
+
+    /** Whether this frame can be a [quadHalf]: as [quadsFor], tried on this phone before. */
+    private fun quadsForHalf(rec: Recording?): Boolean {
+        if (!quadsOn || !quadsHalf || QuadPart.ALL in quadsOut || QuadPart.HALF in quadsOut || photo != null || !activeSuperpixel() ||
+            rec == null && !quadsIdle || knockNow and KNOCK_LONG_WAY != 0 || quadVerdict(QuadKind.HALF, nr = nrNow()) != true) return false
+        if (quadPath == null) quadPath = QuadPath(w, h, sensor.redOffset)
+        return true
+    }
+
+    /** A [quadHalf]'s first pass; false: it failed, and the frame goes the long way. */
+    private fun prepHalf(meta: FrameMeta?, prepWb: FloatArray): Boolean = try {
+        halfProgram()
+        if (recording == null) quadPath!!.releaseRest()
+        Gl.clearErrors()
+        if (knockNow and 2 == 0) quadPrep(quadPath!!, meta, prepWb)
+        Gl.check("the short way's first pass")
+        if (rawSource != rawTex) rawBuffers?.given()
+        rawHanded()
+        true
+    } catch (e: Exception) {
+        quadsFailed(e, QuadPart.HALF)
     }
 
     /** [nrNow] for [QuadPath.compileNext]. */
@@ -2407,7 +2448,7 @@ class Renderer(
     private fun quadVerdict(kind: QuadKind, look: QuadLook = quadLook(kind), nr: Int = 0) =
         quadOk[quadCase(kind, look, nr)] ?: trials.verdict(quadName(kind, look, nr))?.also { quadOk[quadCase(kind, look, nr)] = it }
     private fun quadLook(kind: QuadKind) =
-        if (kind == QuadKind.LOG || !lutEnabled) QuadLook.NONE else if (bakedNow()) QuadLook.BAKED else QuadLook.UNBAKED
+        if (kind == QuadKind.LOG || kind == QuadKind.HALF || !lutEnabled) QuadLook.NONE else if (bakedNow()) QuadLook.BAKED else QuadLook.UNBAKED
     /** [kind] and the settings that take other turns in its shaders, or other shaders: each tried when it's first used. */
     private fun quadCase(kind: QuadKind, look: QuadLook, nr: Int) =
         (((profile.shaderId * 2 + (if (activeCleanup() >= 1) 1 else 0)) * QuadLook.entries.size + look.ordinal) * QuadKind.entries.size + kind.ordinal) * 3 + nr
@@ -2415,10 +2456,11 @@ class Renderer(
         look.said + arrayOf("", ", colour NR", ", fast colour NR")[nr] + ", red at ${sensor.redOffset.first}${sensor.redOffset.second}"
     /** What there's no verdict for with the settings there are now, if anything. */
     private fun quadUntried(): Triple<QuadKind, QuadLook, Int>? {
-        val withNr = nrNow().takeIf { quadsWithNr() } ?: 0
-        for (nr in if (withNr == 0) listOf(0) else listOf(0, withNr)) for (look in QuadLook.entries) for (kind in QuadKind.entries) {
-            val has = if (kind == QuadKind.LOG) look == QuadLook.NONE else (look != QuadLook.NONE) == lutEnabled
-            if (has && !(kind == QuadKind.FINDER && nr != 0) && quadVerdict(kind, look, nr) == null) return Triple(kind, look, nr)
+        for (nr in setOf(0, nrNow())) for (look in QuadLook.entries) for (kind in QuadKind.entries) {
+            val half = kind == QuadKind.HALF
+            val asked = if (half) quadsHalf && QuadPart.HALF !in quadsOut else nr == 0 || quadsWithNr() && kind != QuadKind.FINDER
+            val has = if (kind == QuadKind.LOG || half) look == QuadLook.NONE else (look != QuadLook.NONE) == lutEnabled
+            if (asked && has && quadVerdict(kind, look, nr) == null) return Triple(kind, look, nr)
         }
         return null
     }
@@ -2463,6 +2505,17 @@ class Renderer(
                 doing = ""
                 quadsCompiled += shaders
             }
+            if (quadsHalf && QuadPart.HALF !in quadsOut) {
+                part = QuadPart.HALF
+                // Both now, rather than one in a clip whose colour NR switches itself off.
+                val i = if (halfPrograms[1] == 0 && quadVerdict(QuadKind.HALF) == true) 1
+                else if (halfPrograms[0] == 0 && nrNow() == 1 && quadVerdict(QuadKind.HALF, nr = 1) == true) 0 else -1
+                if (i >= 0) {
+                    halfProgram(i)
+                    quadCompileNs += SystemClock.elapsedRealtimeNanos() - t0
+                    return
+                }
+            }
             if (quadCompileNs > 0) {
                 android.util.Log.i("AuthRec", "short way: programs compiled in %.0f ms".format(quadCompileNs / 1e6))
                 quadCompileNs = 0
@@ -2472,7 +2525,7 @@ class Renderer(
             val name = quadName(kind, onLook, nr)
             if (!trials.begin(name)) return
             doing = name
-            part = quadPart(nr != 0)
+            part = if (kind == QuadKind.HALF) QuadPart.HALF else quadPart(nr != 0)
             trying = true
             tryingUnbaked = onLook == QuadLook.UNBAKED
             val look = lookNow()
@@ -2522,6 +2575,8 @@ class Renderer(
         val q = quadPath!!
         val nr = nrFrames > 0
         var finished: FinishTarget? = null
+        /** [QuadKind.HALF]'s view from the quads, beside the long way's in spViewTex. */
+        val halfView = IntArray(1)
         rawSource = rawTex
         comparing = true
         comparingNr = nr
@@ -2538,7 +2593,8 @@ class Renderer(
             }
         }
         try {
-            val half = kind == QuadKind.FINDER
+            val finder = kind == QuadKind.FINDER
+            val half = finder || kind == QuadKind.HALF
             val target = if (half) DevelopTarget(if (fastNr()) fastSuperpixelProgram else superpixelProgram, spViewTex, spLogTex, w / 2, h / 2)
             else DevelopTarget(if (fastNr()) fastDevelopProgram else developProgram, viewTex, logTex, w, h)
             frames {
@@ -2546,22 +2602,22 @@ class Renderer(
                 if (nr) updateColourChange(prepWb, meta)
                 develop(meta, target)
             }
-            if (half || kind == QuadKind.DIALS) finished = FinishTarget(target.width, target.height).also { applyFinish(target.view, it, viewOctave = if (half) 1 else 0, dials) }
+            if (finder || kind == QuadKind.DIALS) finished = FinishTarget(target.width, target.height).also { applyFinish(target.view, it, viewOctave = if (half) 1 else 0, dials) }
             Gl.clearErrors()
             val colour = quadColours(meta)
             val withDials = if (finished != null) dials else null
+            if (kind == QuadKind.HALF) halfView[0] = Gl.texture2D(GLES30.GL_RGBA16F, w / 2, h / 2, linear = false)
             frames {
                 quadPrep(q, meta, prepWb)
-                if (nr) {
-                    updateColourChange(prepWb, meta, q)
-                    q.developNr(colour, withDials, quadColourNr(meta, comparingLog))
-                }
+                if (nr) updateColourChange(prepWb, meta, q)
+                if (kind == QuadKind.HALF) develop(meta, DevelopTarget(halfProgram(), halfView[0], spLogTex, w / 2, h / 2))
+                else if (nr) q.developNr(colour, withDials, quadColourNr(meta, comparingLog))
             }
             if (withDials != null) {
-                if (half) q.measure(colour, dials) else if (!nr) q.developForDials(colour, dials)
+                if (finder) q.measure(colour, dials) else if (!nr) q.developForDials(colour, dials)
                 q.pyramid(dials)
             }
-            if (half) q.viewfinder(colour, dials, null, w / 2, h / 2)
+            if (finder) q.viewfinder(colour, dials, null, w / 2, h / 2)
             Gl.check("the short way")
             val difference = QuadPath.Difference()
             val image = finished?.out ?: if (kind == QuadKind.LOG) target.log else target.view
@@ -2571,7 +2627,7 @@ class Renderer(
             // with colour NR is the one thing never compared: the long way's is made another way.)
             for ((long, view) in if (nr && comparingLog) listOf(target.log to false, target.view to true) else listOf(image to (kind != QuadKind.LOG))) {
                 for (y in 0 until height step COMPARE_ROWS) {
-                    q.compare(difference, long, if (half) q.small else 0, colour, view, withDials,
+                    q.compare(difference, long, if (finder) q.small else halfView[0], colour, view, withDials,
                         (target.width - width) / 2, (target.height - height) / 2 + y, width, minOf(COMPARE_ROWS, height - y))
                 }
             }
@@ -2586,6 +2642,7 @@ class Renderer(
                 changeFresh = true
             }
             finished?.release()
+            if (halfView[0] != 0) GLES30.glDeleteTextures(1, halfView, 0)
         }
     }
 

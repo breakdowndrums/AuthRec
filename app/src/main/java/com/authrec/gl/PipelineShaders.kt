@@ -502,6 +502,8 @@ internal object PipelineShaders {
         uniform float uWindows;      // how many windows colourChange tested
         uniform bool uStill;         // a photo's colour NR passes: the history is this same frame, nothing moved
 
+        const float TWO_PX = 2.0;    // two RAW pixels in uLinear's texels
+
         float px(ivec2 p) {
             p = clamp(p, ivec2(0), textureSize(uLinear, 0) - 1);
             return texelFetch(uLinear, p, 0).r;
@@ -625,7 +627,7 @@ internal object PipelineShaders {
             float sigma = sqrt(max(gQuadB, 0.0) * uNoise.x + uNoise.y);
             float moved = abs(gQuadB - gHistB) / max(sigma, 1e-7);
             // The windows' colour test; their centres sit on block corners (4 px apart).
-            float windowKeep = texture(uChange, gRawUv + 2.0 / vec2(textureSize(uLinear, 0))).r;
+            float windowKeep = texture(uChange, gRawUv + TWO_PX / vec2(textureSize(uLinear, 0))).r;
             // Frame-wide excess of the windows' z² over noise's 2: ~0 when still, 1–3 in pans.
             float excess = float(motion[uSlot]) / (16.0 * uWindows) - 2.0;
             float alpha = uTnrAlpha * (1.0 - 0.7 * smoothstep(1.0, 3.0, excess));
@@ -699,7 +701,7 @@ internal object PipelineShaders {
                     // sample's noise (that difference has ~0.4 of it).
                     float sigma = sqrt(max(smoothed, 0.0) * uNoise.x + uNoise.y);
                     float moved = abs(smoothed - h.b) / max(sigma, 1e-7);
-                    float windowKeep = texture(uChange, rawUv + 2.0 / vec2(textureSize(uLinear, 0))).r;
+                    float windowKeep = texture(uChange, rawUv + TWO_PX / vec2(textureSize(uLinear, 0))).r;
                     float excess = float(motion[uSlot]) / (16.0 * uWindows) - 2.0;
                     float alpha = uTnrAlpha * (1.0 - 0.7 * smoothstep(1.0, 3.0, excess));
                     float keep = (1.0 - smoothstep(1.0, 2.0, moved)) * windowKeep;
@@ -981,6 +983,21 @@ internal object PipelineShaders {
     """.trimIndent()
 
     /**
+     * [superpixelMain] with the short way's image of quads ([QuadShaders.prep]) as uLinear: a texel
+     * is a quad's R, G, G, B. A value in it × uUnpack.x + uUnpack.y is the prep pass's.
+     */
+    private val quadsMain = """
+        uniform vec2 uUnpack;
+        void main() {
+            ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+            ivec2 size = textureSize(uLinear, 0);
+            vec4 q = texelFetch(uLinear, min(o, size - 1), 0) * uUnpack.x + uUnpack.y;
+            vec3 cam = vec3(q.x, 0.5 * (q.y + q.z), q.w);
+            developA(o, cam, 0.25 * (cam.r + 2.0 * cam.g + cam.b), (vec2(o) + 0.5) / vec2(size), o.x < size.x && o.y < size.y);$STEPS
+        }
+    """.trimIndent()
+
+    /**
      * The viewfinder's image while recording log at full size: the develop pass then writes only
      * the log (writing the full-size view as well cost 100 MB of memory traffic and the view's
      * math on 12.6 M pixels a frame, for a screen ~1600 px wide). This makes the view at half
@@ -1161,6 +1178,8 @@ internal object PipelineShaders {
     val developFast get() = variant(true, demosaicMain)
     val developSuperpixelFast get() = variant(true, superpixelMain)
     val developScaledFast get() = variant(true, scaledMain)
+    /** Half size from the short way's image of quads ([Renderer]'s quadHalf). */
+    fun developQuads(fast: Boolean) = variant(fast, quadsMain).replace("const float TWO_PX = 2.0;", "const float TWO_PX = 1.0;")
 
     /**
      * Photo mode's alignment pyramid, level 0: each 2×2 quad of the prep pass's mosaic as one
