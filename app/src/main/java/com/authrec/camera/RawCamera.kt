@@ -350,6 +350,7 @@ class RawCamera(
     private fun openNow() {
         val gen = ++generation
         opened = true
+        layoutTried = false
         resultsSeen = 0
         metaLookups = 0
         metaMatched = 0

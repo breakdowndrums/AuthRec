@@ -2733,9 +2733,11 @@ class CameraActivity : Activity() {
         if (!resumed) return // onResume reopens
         val noFrames = (renderer?.frameCounter ?: 0L) == 0L
         // Refused with the GPU's mark on the RAW stream, perhaps because of it: the same lens and layout
-        // without it (camera.RawMark) before this counts against either.
-        if (noFrames && cam.layoutTried && cam.markFailed()) {
+        // without it (camera.RawMark) before this counts against either. (Frames that landed but that a
+        // slow phone hasn't drawn yet are frames.)
+        if (renderer?.frameLanded != true && cam.layoutTried && cam.markFailed()) {
             EventLog.log("Lens ${lenses.getOrNull(lensIndex)?.key}: once more without the mark ($reason)")
+            info.text = "Camera problem: $reason. Retrying…"
             retryPending = true
             retryWaitStartMs = SystemClock.elapsedRealtime() + 600
             info.postDelayed(retryCamera, 600)

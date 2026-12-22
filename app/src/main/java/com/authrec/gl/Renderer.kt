@@ -1036,7 +1036,7 @@ class Renderer(
     private fun showOn(surface: Surface, tries: Int) {
         if (released || screen !== surface || windowSurface != EGL14.EGL_NO_SURFACE) return
         windowSurface = runCatching { egl.createWindowSurface(surface) }.getOrElse {
-            if (tries == 0) EventLog.log("The screen isn't free yet for the new renderer", it)
+            if (tries == 0 || tries == 50) EventLog.log("The screen isn't free yet for the new renderer${if (tries > 0) ", after 5 s" else ""}", it)
             handler.postDelayed({ showOn(surface, tries + 1) }, 100)
             return
         }
@@ -1056,9 +1056,14 @@ class Renderer(
         synchronized(arrived) {
             if (released) return
             while (true) arrived.addLast(acquireNext() ?: break)
+            if (arrived.isNotEmpty()) frameLanded = true
         }
         if (frameQueued.compareAndSet(false, true)) post { renderFrames() }
     }
+
+    /** The camera has delivered: a RAW frame has come out of the reader, drawn or not ([frameCounter]). */
+    @Volatile var frameLanded = false
+        private set
 
     /**
      * Frames out of the reader but not yet with [fillPending]: taken out as they land, not when the GL thread gets
@@ -1396,7 +1401,7 @@ class Renderer(
             // an encoder that can't keep up (Xiaomi 12 choking on 4096×3072: ~250 ms a frame) kept
             // this loop going for as long as the camera delivered, and the stop posted behind it
             // never ran. (A cap of 3 frames instead cost the X14 frames at the start of 4K clips.)
-            while (true) {
+            while (!releasing) {
                 if (SystemClock.elapsedRealtimeNanos() - t0 > PASS_BUDGET_NS) {
                     behind = pending.isNotEmpty()
                     break

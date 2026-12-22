@@ -182,15 +182,32 @@ internal class IspRenderer(
     fun attachSurface(surface: Surface, w: Int, h: Int, rotationQuarterTurns: Int) = post {
         releaseWindowSurface()
         drawnRects = null
-        windowSurface = egl.createWindowSurface(surface)
-        egl.makeCurrent(windowSurface)
-        EGL14.eglSwapInterval(egl.display, 0)
         viewW = w
         viewH = h
         rotation = rotationQuarterTurns
+        screen = surface
+        showOn(surface, 0)
     }
 
-    fun detachSurface() = post { releaseWindowSurface() }
+    /** What the viewfinder is to be shown on; null: nothing. */
+    private var screen: Surface? = null
+
+    /** The renderer before this one may still have [surface], as in gl.Renderer. */
+    private fun showOn(surface: Surface, tries: Int) {
+        if (released || screen !== surface || windowSurface != EGL14.EGL_NO_SURFACE) return
+        windowSurface = runCatching { egl.createWindowSurface(surface) }.getOrElse {
+            if (tries == 0 || tries == 50) EventLog.log("The screen isn't free yet for the ISP renderer${if (tries > 0) ", after 5 s" else ""}", it)
+            handler.postDelayed({ showOn(surface, tries + 1) }, 100)
+            return
+        }
+        egl.makeCurrent(windowSurface)
+        EGL14.eglSwapInterval(egl.display, 0)
+    }
+
+    fun detachSurface() = post {
+        screen = null
+        releaseWindowSurface()
+    }
 
     private fun releaseWindowSurface() {
         drawnRects = null
