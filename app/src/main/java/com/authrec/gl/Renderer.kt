@@ -2001,7 +2001,7 @@ class Renderer(
     private fun readsCameraBuffers(): Boolean {
         if (rawVerdict == null) quadStore?.takeIf { it.contains(rawKey()) }?.let { rawVerdict = it.getBoolean(rawKey(), false) }
         if (rawVerdict == false) return false
-        if (rawBuffers == null) rawBuffers = RawBuffers.of(w, h)
+        if (rawBuffers == null) rawBuffers = RawBuffers.of(w, h) ?: return false.also { rawVerdict = false }
         return rawVerdict == true
     }
 
