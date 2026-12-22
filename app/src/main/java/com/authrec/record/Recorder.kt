@@ -47,8 +47,8 @@ data class RecordConfig(
      * landscape screen's image, so a clip filmed with the phone upright says so here.
      */
     val orientationHint: Int = 0,
-    /** Ask the encoder for more speed than the frame rate needs ([Recorder.pace]); off on a phone where it failed at that. */
-    val headroom: Boolean = true,
+    /** Ask the encoder for more speed than the frame rate needs ([Recorder.pace]): for a caller that tries a clip failing at its start again without. */
+    val headroom: Boolean = false,
 )
 
 /**
@@ -200,30 +200,7 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
         codecName = info.name
         videoCodec = MediaCodec.createByCodecName(info.name)
         videoCodec.setCallback(videoCallback, handler)
-        // Realtime, and at a pace: Qualcomm's encoders set their clocks from these, and without
-        // them a heavy frame (4096×3072 10-bit with grain) could leave it behind the camera, the
-        // GL thread blocked on its input and the camera's buffers running out (2026-10-15 crashes).
-        // An encoder that refuses the pace gets the frame rate's own, then the plain settings.
-        var asked = 0
-        for (rate in listOf(paceFor(info, config, width, height), config.fps, 0).distinct()) {
-            val f = if (rate == 0) format else MediaFormat(format).apply {
-                setInteger(MediaFormat.KEY_PRIORITY, 0)
-                setInteger(MediaFormat.KEY_OPERATING_RATE, rate)
-            }
-            try {
-                videoCodec.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                asked = rate
-                break
-            } catch (e: Exception) {
-                if (rate == 0) throw e
-                Log.w(TAG, "encoder refused realtime priority at $rate fps, configuring with less", e)
-                videoCodec.reset()
-                videoCodec.setCallback(videoCallback, handler)
-            }
-        }
-        pace = asked
-        inputSurface = videoCodec.createInputSurface()
-
+        // Before the encoder starts: its callbacks ask whether there will be a sound track.
         audio = if (config.audio) {
             runCatching { AudioCapture() }
                 .onFailure { Log.w(TAG, "audio unavailable, recording video only", it) }
@@ -233,12 +210,43 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
         }
         if (audio == null) audioDone = true
 
-        try {
-            videoCodec.start()
-        } catch (e: Exception) {
-            runCatching { videoCodec.release() } // the caller may try again with less: the hardware has to be free
-            throw e
+        // Realtime, and at a pace: Qualcomm's encoders set their clocks from these, and without
+        // them a heavy frame (4096×3072 10-bit with grain) could leave it behind the camera, the
+        // GL thread blocked on its input and the camera's buffers running out (2026-10-15 crashes).
+        // An encoder that doesn't take the pace, or doesn't start at it, gets the frame rate's own,
+        // then the plain settings.
+        var surface: Surface? = null
+        var asked = 0
+        for (rate in listOf(paceFor(info, config, width, height), config.fps, 0).distinct()) {
+            val f = if (rate == 0) format else MediaFormat(format).apply {
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setInteger(MediaFormat.KEY_OPERATING_RATE, rate)
+            }
+            try {
+                videoCodec.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                surface = videoCodec.createInputSurface()
+                videoCodec.start()
+                asked = rate
+                break
+            } catch (e: Exception) {
+                if (rate == 0) { // not at all: nothing of it stays behind, the next clip may go another way
+                    runCatching { videoCodec.release() }
+                    audio?.release()
+                    runCatching { muxer.release() }
+                    pfd.close()
+                    runCatching { resolver.delete(uri, null, null) }
+                    thread.quitSafely()
+                    throw e
+                }
+                EventLog.log("The encoder didn't start in realtime at $rate fps: trying with less", e)
+                surface?.release()
+                videoCodec.reset()
+                videoCodec.setCallback(videoCallback, handler)
+                handler.post { failure = null } // an error it reported on the way isn't the next try's
+            }
         }
+        pace = asked
+        inputSurface = surface!!
         audio?.start()
         Log.i(TAG, "Recording ${config.codec.label} ${width}x$height @ ${config.fps} fps, ${config.bitrateMbps} Mbps " +
             "with ${info.name} paced for $pace fps, audio ${if (audio != null) "on" else "off"} → $name")
@@ -611,8 +619,9 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
          * the pace 11–14 ms). Only Qualcomm's, where that is known.
          */
         private fun paceFor(info: MediaCodecInfo, config: RecordConfig, w: Int, h: Int): Int {
+            if (!config.headroom) return config.fps
             if (debugPace > 0) return debugPace
-            if (!config.headroom || !(info.name.startsWith("c2.qti.") || info.name.startsWith("OMX.qcom."))) return config.fps
+            if (!info.name.startsWith("c2.qti.") && !info.name.startsWith("OMX.qcom.")) return config.fps
             val most = runCatching {
                 info.getCapabilitiesForType(config.codec.mime).videoCapabilities.getSupportedFrameRatesFor(w, h).upper.toInt()
             }.getOrDefault(config.fps)
