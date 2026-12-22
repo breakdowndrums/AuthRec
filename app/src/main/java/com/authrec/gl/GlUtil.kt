@@ -154,6 +154,11 @@ internal object Gl {
         return prog
     }
 
+    /** Lets go of errors from before, that nobody asked about. A few at most: a lost context has one for ever. */
+    fun clearErrors() {
+        repeat(16) { if (GLES30.glGetError() == GLES30.GL_NO_ERROR) return }
+    }
+
     fun check(where: String) {
         val err = GLES30.glGetError()
         check(err == GLES30.GL_NO_ERROR) { "GL error 0x${err.toString(16)} during $where" }

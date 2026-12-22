@@ -392,7 +392,7 @@ internal object QuadShaders {
     /**
      * A RAW with something of everything in it, for trying the short way on a GPU it hasn't run on
      * ([Renderer.tryQuads]): patches of colour, 12 stops of brightness, fine stripes at all
-     * angles, noise, clipped spots and hot pixels.
+     * angles, noise, clipped spots, hot and dead pixels (enough of them for a pixel fix that does nothing to show).
      */
     val pattern = """
         #version 310 es
@@ -413,7 +413,7 @@ internal object QuadShaders {
             float stops = -12.0 * fract(float(p.x) / 700.0 + float(p.y) / 1900.0);
             float v = exp2(stops) * share * (0.7 + 0.3 * sin(dot(c, c) * 0.02));
             v += (float(n & 255u) + float((n >> 8) & 255u) - 255.0) / 255.0 * 0.004 * sqrt(v + 0.01);
-            if ((n >> 16) % 5003u == 0u) v = float(n & 1u);
+            if ((n >> 16) % 503u == 0u) v = float(n & 1u);
             if ((field >> 24) % 11u == 0u && dot(c, c) < 900.0) v = 1.2;
             float black = uBlack[at];
             oRaw = uint(clamp(black + v * (uWhite - black) + 0.5, 0.0, uWhite));

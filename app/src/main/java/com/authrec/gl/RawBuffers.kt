@@ -34,7 +34,7 @@ internal class RawBuffers(private val w: Int, private val h: Int) {
     private fun attach(image: Image): Long {
         val egl = runCatching { image.hardwareBuffer?.use(::imageOf) }.getOrNull() ?: 0L
         if (egl == 0L) return 0L
-        while (GLES30.glGetError() != GLES30.GL_NO_ERROR) Unit // from before, not ours
+        Gl.clearErrors()
         if (texture == 0) {
             texture = IntArray(1).also { GLES30.glGenTextures(1, it, 0) }[0]
             Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, texture)
@@ -89,8 +89,12 @@ internal class RawBuffers(private val w: Int, private val h: Int) {
     }
 
     private fun done(h: Held, wait: Boolean): Boolean {
-        val said = GLES30.glClientWaitSync(h.fence, if (wait) GLES30.GL_SYNC_FLUSH_COMMANDS_BIT else 0, if (wait) WAIT_NS else 0L)
-        return wait || said == GLES30.GL_ALREADY_SIGNALED || said == GLES30.GL_CONDITION_SATISFIED
+        repeat(if (wait) WAITS else 1) {
+            val said = GLES30.glClientWaitSync(h.fence, if (wait) GLES30.GL_SYNC_FLUSH_COMMANDS_BIT else 0, if (wait) WAIT_NS else 0L)
+            if (said != GLES30.GL_TIMEOUT_EXPIRED) return true
+        }
+        if (wait) EventLog.log("The GPU hasn't read a RAW frame after ${WAITS * WAIT_NS / 1_000_000} ms: given back to the camera")
+        return wait
     }
 
     private fun close(h: Held) {
@@ -138,6 +142,7 @@ internal class RawBuffers(private val w: Int, private val h: Int) {
         /** Images held at once at most, beside the one in work: the GPU is that many frames behind only when it can't keep up anyway. */
         const val MOST = 3
         private const val WAIT_NS = 200_000_000L
+        private const val WAITS = 10
 
         /** Null when this phone has no such library (an unusual ABI): RAW is uploaded then. */
         fun of(w: Int, h: Int): RawBuffers? = try {
@@ -148,7 +153,7 @@ internal class RawBuffers(private val w: Int, private val h: Int) {
             null
         }
 
-        /** Per 16×16 block: 1 if two RAW textures hold the same in it. */
+        /** Per 16×16 block: 1 if two RAW textures hold the same in it, the first read as [QuadShaders.prep] reads it. */
         private val DIFFER = """
             #version 310 es
             precision highp float;
@@ -156,11 +161,18 @@ internal class RawBuffers(private val w: Int, private val h: Int) {
             layout(binding = 0) uniform highp usampler2D uA;
             layout(binding = 1) uniform highp usampler2D uB;
             layout(location = 0) out vec4 oSame;
+            #define COPY(at) uvec4(texelFetch(uB, (at) + ivec2(0, 1), 0).r, texelFetch(uB, (at) + ivec2(1, 1), 0).r, texelFetch(uB, (at) + ivec2(1, 0), 0).r, texelFetch(uB, at, 0).r)
             void main() {
-                ivec2 p = ivec2(gl_FragCoord.xy) * 16;
-                uint d = 0u;
-                for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) d |= texelFetch(uA, p + ivec2(x, y), 0).r ^ texelFetch(uB, p + ivec2(x, y), 0).r;
-                oSame = vec4(d == 0u ? 1.0 : 0.0);
+                vec2 texel = 1.0 / vec2(textureSize(uA, 0));
+                uvec4 d = uvec4(0u);
+                for (int y = 0; y < 16; y += 2) for (int x = 0; x < 16; x += 2) {
+                    ivec2 p = ivec2(gl_FragCoord.xy) * 16 + ivec2(x, y);
+                    vec2 uv = vec2(p + 1) * texel;
+                    d |= textureGather(uA, uv) ^ COPY(p);
+                    if (p.x >= 2) d |= textureGatherOffset(uA, uv, ivec2(-2, 0)) ^ COPY(p - ivec2(2, 0));
+                    if (p.y >= 2) d |= textureGatherOffset(uA, uv, ivec2(0, -2)) ^ COPY(p - ivec2(0, 2));
+                }
+                oSame = vec4(d == uvec4(0u) ? 1.0 : 0.0);
             }
         """.trimIndent()
     }

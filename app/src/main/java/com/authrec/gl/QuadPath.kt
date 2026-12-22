@@ -92,17 +92,9 @@ internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<
 
     /** [make]s images, and throws when the GPU has no room for them or doesn't know their format. */
     private fun images(what: String, make: () -> Unit) {
-        clearErrors()
+        Gl.clearErrors()
         make()
-        checkGl(what)
-    }
-
-    /** Errors from before, that nobody asked about, aren't ours. */
-    private fun clearErrors() { while (GLES30.glGetError() != GLES30.GL_NO_ERROR) Unit }
-
-    private fun checkGl(what: String) {
-        val error = GLES30.glGetError()
-        check(error == GLES30.GL_NO_ERROR) { "$what: GL error 0x${error.toString(16)}" }
+        Gl.check(what)
     }
 
     private fun bindTarget(tex: Int, width: Int, height: Int) {
@@ -260,9 +252,9 @@ internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<
 
     /** [drawInto], and throws if this GPU can't draw into such an image (half floats: not every one can). */
     fun tryDrawInto(tex: Int, c: Colour, view: Boolean, dials: Dials?) {
-        clearErrors()
+        Gl.clearErrors()
         drawInto(tex, c, view, dials)
-        checkGl("drawing into an image")
+        Gl.check("drawing into an image")
     }
 
     /** The viewfinder's image of the frame into [small], [width]×[height] (at most half the frame's size). */
@@ -310,10 +302,12 @@ internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<
         }
 
         /**
-         * Rounding, not another picture: the hardest input of tools/glbench gave 0.2 codes on average
-         * and next to nothing over 8 (a steep look makes more of it; a wrong shader is tens of codes off).
+         * Rounding, not another picture. A clip's: at most half a code on average and one value in 1000 more than 8
+         * off (the X14 has 0.26 and one in 2300 at most; a pixel fix that does nothing, on [QuadShaders.pattern], over twice that).
+         * The [viewfinder]'s reads the pyramid more simply, which alone puts up to 2 % over 8 there.
          */
-        val same get() = pixels > 0 && sum.max() < 2 * pixels && over8 * 50 < pixels * 3
+        fun same(viewfinder: Boolean) = pixels > 0 &&
+            if (viewfinder) sum.max() < 2 * pixels && over8 * 100 < pixels * 3 * 6 else sum.max() * 2 < pixels && over8 * 1000 < pixels * 3
         override fun toString() = "largest ${largest.joinToString("/")} codes of 1023, mean ${sum.joinToString("/") { "%.3f".format(it.toDouble() / pixels) }}, %.4f %% over 1, %.5f %% over 8"
             .format(over1 * 100.0 / 3 / pixels, over8 * 100.0 / 3 / pixels)
     }
@@ -346,7 +340,7 @@ internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<
      * what they differ by goes [into] the count. Waits for the GPU: never during a clip.
      */
     fun compare(into: Difference, other: Int, short: Int, c: Colour, view: Boolean, dials: Dials?, x: Int, y: Int, width: Int, height: Int) {
-        clearErrors()
+        Gl.clearErrors()
         val target = Gl.texture2D(GLES30.GL_RGB10_A2, width, height, linear = false)
         val map = intArrayOf(x, y, 1, 1)
         fun read(): java.nio.IntBuffer {
@@ -362,7 +356,7 @@ internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<
         val b = read()
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glDeleteTextures(1, intArrayOf(target), 0)
-        checkGl("comparing")
+        Gl.check("comparing")
         into.add(a, b, width * height)
     }
 

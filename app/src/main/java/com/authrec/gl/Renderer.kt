@@ -970,7 +970,7 @@ class Renderer(
             originNs = from.originNs
             firstTimestamp = from.firstTimestamp
             shiftNs = from.shiftNs
-            clipFrames = from.clipFrames; viewFrames = from.viewFrames
+            clipFrames = from.clipFrames; viewFrames = from.viewFrames; quadFrames = from.quadFrames
             dropped = from.dropped; droppedSettled = from.droppedSettled; skipped = from.skipped
             gaps.append(from.gaps)
             clipMs = from.clipMs; clipCpuNs = from.clipCpuNs
@@ -1112,6 +1112,7 @@ class Renderer(
     fun startRecording(recorder: Recorder, fps: Int, bakeLut: Boolean, outW: Int, outH: Int, cropHeight: Float,
                        onFailed: (String) -> Unit) = handler.post {
         if (released) return@post onFailed("camera closed")
+        trials.end() // of the camera's buffers, perhaps: it goes on after the clip
         try {
             recording = openRecording(recorder, fps, bakeLut, outW, outH, floatArrayOf(0f, (1f - cropHeight) / 2f, 1f, cropHeight), onFailed)
         } catch (e: Exception) {
@@ -1222,6 +1223,7 @@ class Renderer(
                 clockOffsetNs = from.clockOffsetNs
                 resumed = h
             }
+            compileQuads()
         } catch (e: Exception) {
             onFailed(e.message ?: e.javaClass.simpleName)
         }
@@ -1251,11 +1253,16 @@ class Renderer(
         onStopped(summary)
     }
 
+    /** [release] waits: whatever takes long on the GL thread stops ([tryQuads] can be seconds on a slow GPU). */
+    @Volatile private var releasing = false
+
     /** Blocks (briefly) until GL is torn down, so a new renderer can take over the same Surface. */
     fun release() {
         val done = java.util.concurrent.CountDownLatch(1)
+        releasing = true
         handler.post {
             released = true
+            if (trialsOnce.isInitialized()) trials.end()
             pending.forEach { it.close() }
             pending.clear()
             recording?.takeIf { !it.failed }?.let {
@@ -1581,7 +1588,10 @@ class Renderer(
         runPipeline(meta)
         if (quadCheck && meta != null) checkQuads(meta)
         recording?.let {
-            if (!quadFrame) finishForRecording(it)
+            if (!quadFrame) finishForRecording(it) else if (!knockCycle) {
+                recFinish?.release() // 180 MB at 4K, from before the clip changed over
+                recFinish = null
+            }
             encodeFrame(it, timestamp)
         }
         pendingSnap?.let { snap ->
@@ -1694,7 +1704,10 @@ class Renderer(
         // one (zoomed, another lens's size), into the long way's image, which is drawn as before.
         val quad = quadPath?.takeIf { quadFrame }
         val quadMap = if (quad != null) quadMap(rec) else null
-        if (quad != null && quadMap == null) quad.drawInto(if (rec.bakeLut) viewTex else logTex, quadColour!!, rec.bakeLut, quadDials)
+        if (quad != null && quadMap == null) {
+            quad.drawInto(if (rec.bakeLut) viewTex else logTex, quadColour!!, rec.bakeLut, quadDials)
+            if (quadsRefused(rec)) return
+        }
         quadWhole = quad != null && quadMap == null
 
         // A second context shares our textures: it waits on the GPU (not the CPU) for the compute
@@ -1718,8 +1731,10 @@ class Renderer(
         GLES30.glViewport(0, 0, rec.outW, rec.outH)
         if (knockNow and 4 != 0 && knockTex == 0) knockTex = Gl.texture2D(GLES30.GL_RGBA16F, 1, 1, linear = true)
         if (knockNow and 256 != 0) Unit
-        else if (quad != null && quadMap != null && knockNow and 4 == 0) quad.draw(quadColour!!, rec.bakeLut, quadDials, quadMap)
-        else drawTexture(
+        else if (quad != null && quadMap != null && knockNow and 4 == 0) {
+            quad.draw(quadColour!!, rec.bakeLut, quadDials, quadMap)
+            if (quadsRefused(rec)) return egl.makeCurrent(windowSurface)
+        } else drawTexture(
             if (knockNow and 4 != 0) knockTex else recFinish?.out?.takeIf { quad == null } ?: if (rec.bakeLut) target.view else target.log,
             rotationQuarterTurns = rec.quarterTurns,
             crop = shaken(zoomed(rec.crop), rec, timestamp),
@@ -1983,7 +1998,7 @@ class Renderer(
     private fun takeRaw(image: Image) {
         rawCame = System.nanoTime()
         rawSource = rawTex
-        if (quadFrame && !rawCopy && !quadCheck && knockNow and (1 or KNOCK_RAW_COPY) == 0 && readsCameraBuffers()) {
+        if (quadFrame && !rawCopy && !quadCheck && knockNow and (1 or KNOCK_RAW_COPY) == 0 && readsCameraBuffers(image)) {
             val tex = rawBuffers?.take(image) ?: 0
             if (tex != 0) {
                 rawSource = tex
@@ -2002,15 +2017,18 @@ class Renderer(
         }
     }
 
-    private fun readsCameraBuffers(): Boolean {
-        if (rawVerdict == null) quadStore?.takeIf { it.contains(rawKey()) }?.let { rawVerdict = it.getBoolean(rawKey(), false) }
+    private fun readsCameraBuffers(image: Image): Boolean {
+        if (rawKey == "") {
+            rawKey = "camera RAW ${w}x$h, use ${image.hardwareBuffer?.use { it.usage }}"
+            rawVerdict = trials.verdict(rawKey)
+        }
         if (rawVerdict == false) return false
         if (rawBuffers == null) rawBuffers = RawBuffers.of(w, h) ?: return false.also { rawVerdict = false }
         return rawVerdict ?: (recording == null && rawTried >= RAW_TRIES * 2)
     }
 
-    /** Of the driver and the lens's RAW size, like [quadKey]. */
-    private fun rawKey() = quadBuild + "camera RAW ${w}x$h"
+    /** The lens's RAW size and what its buffers are made for, in [trials]. */
+    private var rawKey = ""
 
     /**
      * Between clips on a phone (driver) that hasn't used the camera's buffers yet, for a RAW of this size: [RAW_TRIES]
@@ -2018,8 +2036,9 @@ class Renderer(
      * buffer has to hold what the copy just made of it does, as many not copied and timed ([rawHanded]).
      */
     private fun tryCameraBuffer(image: Image) {
-        if (rawTried < RAW_TRIES || rawTried >= RAW_TRIES * 2) return
-        if (runCatching { rawBuffers?.same(image, rawTex) == true }.getOrElse { false }) rawTried++ else rawDecided(false, "not here (frame ${rawTried - RAW_TRIES + 1})")
+        if (rawKey == "" || rawTried < RAW_TRIES || rawTried >= RAW_TRIES * 2 || releasing) return
+        if (!trials.begin(rawKey)) rawVerdict = false
+        else if (runCatching { rawBuffers?.same(image, rawTex) == true }.getOrElse { false }) rawTried++ else rawDecided(false, "not here (frame ${rawTried - RAW_TRIES + 1})")
         rawCame = 0L
     }
 
@@ -2028,6 +2047,8 @@ class Renderer(
         if (rawVerdict != null || recording != null || rawBuffers == null || rawCame == 0L) return
         val way = if (rawSource == rawTex) 0 else 1
         if (way == 0 && rawTried >= RAW_TRIES) return // rawcopy, quadcheck, a knock
+        val error = GLES30.glGetError() // a draw the driver refuses is the quickest of all
+        if (way == 1 && error != GLES30.GL_NO_ERROR) return rawDecided(false, "not here (GL error 0x${error.toString(16)})")
         rawTook[way] = min(rawTook[way], System.nanoTime() - rawCame)
         if (++rawTried < RAW_TRIES * 3) return
         // On a par it still pays: a copy keeps other threads busy too.
@@ -2036,7 +2057,7 @@ class Renderer(
 
     private fun rawDecided(used: Boolean, why: String) {
         rawVerdict = used
-        quadStore?.edit()?.putBoolean(rawKey(), used)?.apply()
+        trials.decided(rawKey, used)
         EventLog.log("The camera's buffers as textures (${w}x$h): $why: " + if (used) "no copies from now on" else "RAW is copied")
     }
 
@@ -2160,9 +2181,20 @@ class Renderer(
 
     /** What the short way is tried for: the viewfinder, and a clip's log, look, and look with dials. */
     private enum class QuadKind { FINDER, LOG, VIEW, DIALS }
+    /** The look on it: none, in its one baked table, or worked out per pixel, as while that's being baked ([bakedNow]). */
+    private enum class QuadLook(val said: String) { NONE(""), BAKED(", look"), UNBAKED(", look unbaked") }
+    /** [tryQuads] tries the look unbaked. */
+    private var tryingUnbaked = false
     private var quadCompileNs = 0L
-    /** Per [QuadKind], once asked: see [quadVerdict]. */
-    private val quadOk = arrayOfNulls<Boolean>(QuadKind.entries.size)
+    /** The log curve its programs are compiled for. */
+    private var quadsCompiled = -1
+    /** Per [quadCase], once asked: see [quadVerdict]. */
+    private val quadOk = HashMap<Int, Boolean>()
+    /** What was found out about this GPU, across starts of the app. */
+    private val trialsOnce = lazy {
+        GpuTrials(quadStore, "${GLES30.glGetString(GLES30.GL_RENDERER)} ${GLES30.glGetString(GLES30.GL_VERSION)} %08x ".format(QuadShaders.revision))
+    }
+    private val trials by trialsOnce
 
     /**
      * Whether this frame can go the short way: no colour NR, tried on this phone before ([tryQuads]),
@@ -2175,10 +2207,21 @@ class Renderer(
             if (!quadsIdle || !activeSuperpixel() || pendingLogCapture != null) return false
         } else if (rec.failed || rec.superpixel || rec.scaled ||
             quadVerdict(if (!rec.bakeLut) QuadKind.LOG else if (finishOn()) QuadKind.DIALS else QuadKind.VIEW) != true) return false
-        // Usually compiled between clips; not for a clip that comes from another lens, or whose log
-        // profile changes: one program a frame then (~1 ms each from the driver's cache), the frame going the long way.
+        // Usually compiled between clips; not for a clip whose log profile changes: one program a
+        // frame then (~1 ms each from the driver's cache), the frame going the long way.
         return try {
             !(quadPath ?: QuadPath(w, h, sensor.redOffset).also { quadPath = it }).compileNext(profile.shaderId)
+        } catch (e: Exception) {
+            quadsFailed(e)
+        }
+    }
+
+    /** All the short way's programs at once: for a clip coming from another lens, whose camera is still opening. */
+    private fun compileQuads() {
+        if (!quadsOn || quadsOut || quadVerdict(QuadKind.FINDER) != true) return
+        try {
+            val q = quadPath ?: QuadPath(w, h, sensor.redOffset).also { quadPath = it }
+            while (!releasing && q.compileNext(profile.shaderId)) Unit
         } catch (e: Exception) {
             quadsFailed(e)
         }
@@ -2188,12 +2231,23 @@ class Renderer(
         EventLog.log("The short way through the GPU doesn't work here: the long one from now on", e)
         quadsOut = true
         quadFrame = false
+        quadPath?.release()
         return false
+    }
+
+    /** The driver refused one of this frame's draws the short way: the frame is lost rather than recorded as whatever its buffer held. */
+    private fun quadsRefused(rec: Recording): Boolean {
+        val error = GLES30.glGetError()
+        if (error == GLES30.GL_NO_ERROR) return false
+        quadsFailed(IllegalStateException("GL error 0x${error.toString(16)} in a clip"))
+        if (!rec.preroll) rec.dropped++
+        return true
     }
 
     /** The passes of the short way up to the draws into the encoder's surface and the viewfinder's image; false (and never again) when they fail here. */
     private fun runQuads(meta: FrameMeta?, prepWb: FloatArray, rec: Recording?): Boolean = try {
         val q = quadPath!!
+        Gl.clearErrors() // see quadsRefused
         val colour = quadColours(meta)
         // Recording log: none on the viewfinder either.
         val dials = if (rec?.bakeLut != false && finishOn()) currentDials() else null
@@ -2247,24 +2301,38 @@ class Renderer(
         return intArrayOf(if (back) x + rec.outW - 1 else x, if (turned) y else y + rec.outH - 1, if (back) -1 else 1, if (turned) 1 else -1)
     }
 
-    /** What trying the short way for [kind] gave on this phone: whether the pictures were the same; null: not tried. */
-    private fun quadVerdict(kind: QuadKind) = quadOk[kind.ordinal] ?: quadKey(kind).let { key ->
-        quadStore?.takeIf { it.contains(key) }?.getBoolean(key, false)
-    }.also { quadOk[kind.ordinal] = it }
-    /** This driver and these shaders; with the sensor's Bayer order, what a verdict is good for. */
-    private val quadBuild by lazy { "${GLES30.glGetString(GLES30.GL_VERSION)} %08x ".format(QuadShaders.revision) }
-    private fun quadKey(kind: QuadKind) = quadBuild + "${sensor.redOffset.first}${sensor.redOffset.second} $kind"
+    /** What trying the short way for [kind], with the settings there are now, gave on this phone: whether the pictures were the same; null: not tried. */
+    private fun quadVerdict(kind: QuadKind, look: QuadLook = quadLook(kind)) =
+        quadOk[quadCase(kind, look)] ?: trials.verdict(quadName(kind, look))?.also { quadOk[quadCase(kind, look)] = it }
+    private fun quadLook(kind: QuadKind) =
+        if (kind == QuadKind.LOG || !lutEnabled) QuadLook.NONE else if (bakedNow()) QuadLook.BAKED else QuadLook.UNBAKED
+    /** [kind] and the settings that take other turns in its shaders, or other shaders: each tried when it's first used. */
+    private fun quadCase(kind: QuadKind, look: QuadLook) =
+        ((profile.shaderId * 2 + (if (activeCleanup() >= 1) 1 else 0)) * QuadLook.entries.size + look.ordinal) * QuadKind.entries.size + kind.ordinal
+    private fun quadName(kind: QuadKind, look: QuadLook) = "$kind of ${profile.name}" + (if (activeCleanup() >= 1) ", pixel fix" else "") +
+        look.said + ", red at ${sensor.redOffset.first}${sensor.redOffset.second}"
+    /** What there's no verdict for with the settings there are now, if anything. */
+    private fun quadUntried(): Pair<QuadKind, QuadLook>? {
+        for (look in QuadLook.entries) for (kind in QuadKind.entries) {
+            val has = if (kind == QuadKind.LOG) look == QuadLook.NONE else (look != QuadLook.NONE) == lutEnabled
+            if (has && quadVerdict(kind, look) == null) return kind to look
+        }
+        return null
+    }
+    /** All that a trial's two ways ask for on their own: if it changed in between, they needn't agree. */
+    private fun lookNow() = listOf(currentViewKey(), lutEnabled, profile, saturation, vibrance, activeCleanup() >= 1)
 
     /**
      * Between clips, a step at a time so the viewfinder hardly notices: the short way's programs
      * compiled, one a frame, and on a phone (driver, version of the shaders) it hasn't run on, the
      * way tried: a made-up RAW with something of everything in it developed both ways, and used
-     * only where the pictures are the same. Other GPUs can't all be tested on a desk, and a
+     * only where the pictures are the same ([quadVerdict]). Other GPUs can't all be tested on a desk, and a
      * shader some driver gets wrong would otherwise show up as someone's ruined clip. Before the
      * frame's own upload: it uses the same images.
      */
     private fun tryQuads(meta: FrameMeta?) {
-        if (meta == null || quadsOut || photo != null) return
+        if (meta == null || quadsOut || photo != null || releasing) return
+        var doing = ""
         val t0 = SystemClock.elapsedRealtimeNanos()
         try {
             val q = quadPath ?: if (QuadPath.possible(w, h)) QuadPath(w, h, sensor.redOffset).also { quadPath = it } else {
@@ -2272,34 +2340,50 @@ class Renderer(
                 quadsOut = true
                 return
             }
-            if (q.compileNext(profile.shaderId)) {
-                quadCompileNs += SystemClock.elapsedRealtimeNanos() - t0
-                return
+            if (quadsCompiled != profile.shaderId) {
+                val shaders = "shaders for ${profile.name}"
+                val before = trials.verdict(shaders)
+                if (before == false || before == null && !trials.begin(shaders)) {
+                    quadsOut = true
+                    return
+                }
+                if (before == null) doing = shaders
+                if (q.compileNext(profile.shaderId)) {
+                    quadCompileNs += SystemClock.elapsedRealtimeNanos() - t0
+                    return
+                }
+                if (before == null) trials.decided(shaders, true)
+                doing = ""
+                quadsCompiled = profile.shaderId
             }
             if (quadCompileNs > 0) {
                 android.util.Log.i("AuthRec", "short way: programs compiled in %.0f ms".format(quadCompileNs / 1e6))
                 quadCompileNs = 0
             }
-            val kind = QuadKind.entries.firstOrNull { quadVerdict(it) == null } ?: return
+            val (kind, onLook) = quadUntried() ?: return
+            if (onLook == QuadLook.BAKED && !bakedNow()) return // on its way
+            val name = quadName(kind, onLook)
+            if (!trials.begin(name)) return
+            doing = name
             trying = true
+            tryingUnbaked = onLook == QuadLook.UNBAKED
+            val look = lookNow()
             q.drawPattern(rawTex, meta.blackLevel, meta.whiteLevel)
             val wb = floatArrayOf(2f, 1f, 1f, 1.8f)
             // Dehaze below 0 is a bloom, other maths than above.
             val tried = (if (kind == QuadKind.DIALS || kind == QuadKind.FINDER) listOf(-0.66f, 0.5f) else listOf(0f))
-                .map { compareWays(kind, meta, wb, QuadPath.Dials(0.3f, 0.2f, it), 768, 768) }
-            val same = tried.all { it.same }
-            EventLog.log("Short way through the GPU, tried for $kind: ${tried.joinToString("; ")}: ${if (same) "used" else "NOT used"} (${(SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000} ms)")
-            quadOk[kind.ordinal] = same
-            quadStore?.let { store ->
-                val edit = store.edit()
-                store.all.keys.filter { !it.startsWith(quadBuild) }.forEach { edit.remove(it) } // an older driver's or version's
-                edit.putBoolean(quadKey(kind), same).apply()
-            }
+                .map { if (releasing) return else compareWays(kind, meta, wb, QuadPath.Dials(0.3f, 0.2f, it), 768, 768) }
+            if (lookNow() != look) return // again with the next frame
+            val same = tried.all { it.same(kind == QuadKind.FINDER) }
+            EventLog.log("Short way through the GPU, tried for $name: ${tried.joinToString("; ")}: ${if (same) "used" else "NOT used"} (${(SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000} ms)")
+            trials.decided(name, same)
         } catch (e: Exception) {
+            trials.failed(doing)
             quadsFailed(e)
         } finally {
             if (trying) quadPath?.release()
             trying = false
+            tryingUnbaked = false
         }
     }
 
@@ -2333,6 +2417,7 @@ class Renderer(
             else DevelopTarget(if (fastNr()) fastDevelopProgram else developProgram, viewTex, logTex, w, h)
             develop(meta, target)
             if (half || kind == QuadKind.DIALS) finished = FinishTarget(target.width, target.height).also { applyFinish(target.view, it, viewOctave = if (half) 1 else 0, dials) }
+            Gl.clearErrors()
             val colour = quadColours(meta)
             quadPrep(q, meta, prepWb)
             val withDials = if (finished != null) dials else null
@@ -2341,6 +2426,7 @@ class Renderer(
                 q.pyramid(dials)
             }
             if (half) q.viewfinder(colour, dials, w / 2, h / 2)
+            Gl.check("the short way")
             val difference = QuadPath.Difference()
             val image = finished?.out ?: if (kind == QuadKind.LOG) target.log else target.view
             val width = minOf(cw, target.width - 4)
@@ -2596,7 +2682,7 @@ class Renderer(
             bakedSize = lut.size
             bakedKey = key
         }
-        val key = currentViewKey()?.takeIf { bakeViewLut } ?: return false
+        val key = currentViewKey()?.takeIf { bakeViewLut && !tryingUnbaked } ?: return false
         if (key == bakedKey) return true
         requestBake(key)
         return false
