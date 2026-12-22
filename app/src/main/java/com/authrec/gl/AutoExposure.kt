@@ -139,6 +139,8 @@ class AutoExposure(private val cols: Int, private val rows: Int, /** EV this pho
         /** Half the side of the spot around a tap (as the phone's metering region has it), and its share of the whole. */
         private const val SPOT = 0.06f
         private const val SPOT_SHARE = 0.8f
+        /** Of a frame's time, how much of it the shutter may be open. */
+        private const val ROOM = 0.97
 
         /**
          * ISO and shutter for [exposure] (ISO × ns): the lowest ISO first, up to two periods of the lamps'
@@ -147,11 +149,14 @@ class AutoExposure(private val cols: Int, private val rows: Int, /** EV this pho
          * going back and forth there). What's missing until then is made up by gain (Renderer's
          * exposureComp). The X14's own goes to 1/33 s from ISO 1900 of 3200 on, but by the main camera's
          * needs: its 2.6x is still at 1/50 s in the light that would take by itself, and shows more of
-         * every movement. Never between one and two periods: that flickers.
+         * every movement. Never between one and two periods: that flickers. And never the whole frame,
+         * the sensor needs a moment between two: at 1/25 s the X14 came to 24.96 fps instead of 25
+         * (2026-12-22; its own exposure stays at 1/33 s there).
          */
         fun split(exposure: Double, isoLeast: Int, isoMost: Int, shortestNs: Long, frameNs: Double, flickerNs: Double, now: Long = 0): Pair<Int, Long> {
-            val periods = (frameNs / flickerNs + 1e-3).toInt()
-            val longest = if (periods >= 1) periods * flickerNs else frameNs
+            val room = frameNs * ROOM
+            val periods = (room / flickerNs).toInt()
+            val longest = if (periods >= 1) periods * flickerNs else room
             val usual = min(2 * flickerNs, longest)
             val t = when {
                 exposure > isoMost * (if (now > usual * 1.01) 1.25 else 1.4) * usual -> longest

@@ -78,8 +78,23 @@ public class AeSim {
     static Pair<Integer, Long> split(double e) { return split(e, 0); }
     static Pair<Integer, Long> split(double e, long now) { return AutoExposure.Companion.split(e, ISO_LEAST, ISO_MOST, SHORTEST, 1e9 / 30, 1e7, now); }
 
+    /** The shutters it takes at each frame rate, from daylight into the dark: whole periods of the lamps' flicker, and never the whole frame. */
+    static void shutters() {
+        for (int hz : new int[]{50, 60}) for (int fps : new int[]{24, 25, 30}) {
+            StringBuilder line = new StringBuilder(); double was = 0, longest = 0; boolean fine = true;
+            for (double e = 1e7; e < 3e12; e *= 1.02) {
+                double t = AutoExposure.Companion.split(e, ISO_LEAST, ISO_MOST, SHORTEST, 1e9 / fps, 5e8 / hz, 0).getSecond();
+                double periods = t / (5e8 / hz);
+                if (t >= was * 1.2 && periods > 0.99) { line.append(String.format(" %.1f", t / 1e6)); fine &= Math.abs(periods - Math.round(periods)) < 0.01; was = t; }
+                longest = Math.max(longest, t);
+            }
+            System.out.printf("lamps at %d Hz, %d fps: shutters of%s ms, %.1f ms of a frame left%s%n", hz, fps, line, 1e3 / fps - longest / 1e6, fine && longest < 0.971e9 / fps ? "" : "   WRONG");
+        }
+    }
+
     public static void main(String[] a) {
         boolean trace = a.length > 1 && a[1].equals("trace");
+        shutters();
         for (float l = -2; l <= 14; l += 2) { Case c = new Case(String.format("light %+.0f EV, nothing changes, started 1.5 EV off", l)); c.light = l; c.startOff = -1.5f; c.atS = 0.1f; c.seconds = 5; run(c, trace); }
         for (float off : new float[]{12, -12}) { Case r = new Case("reopened " + (off > 0 ? "in daylight, exposed as for a dim room" : "in a dim room, exposed as for daylight")); r.light = off > 0 ? 12 : 1; r.startOff = off; r.atS = 0.1f; r.seconds = 6; run(r, trace); }
         Case c = new Case("dim room, a light goes on (+3 EV)"); c.change = 3; run(c, trace);

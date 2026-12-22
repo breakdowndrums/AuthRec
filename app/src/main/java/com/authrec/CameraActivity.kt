@@ -3328,9 +3328,11 @@ class CameraActivity : Activity() {
         r.pacingLabel = rendererLens
         r.jumpZoom(zoom)
         if (appExposes()) r.meterByApp(exposureHabit())
-        // Where the app exposes, the ISP's rendering isn't followed: as much gain as the main camera has.
+        // Where the app exposes, the ISP's rendering isn't followed: as much gain as the main camera has, if that's known
+        // (with the EV always moved it never is, as on a 15 Ultra of 2026-12-22), and else what it would start with.
         val gainOf = if (r.meter != null) mainLensIndex()?.let { lenses[it].key } else rendererLens
-        r.seedAutoGain(gainOf?.let { prefs.getFloat(autoGainKey(it), Float.NaN) } ?: Float.NaN)
+        r.seedAutoGain(gainOf?.let { prefs.getFloat(autoGainKey(it), Float.NaN) }?.takeIf { !it.isNaN() }
+            ?: if (r.meter != null) Renderer.DEFAULT_GAIN_EV else Float.NaN)
         takeOverLevel(r)
         r.matrixEased = levelMatch
         r.expLogFrames = expLogStart

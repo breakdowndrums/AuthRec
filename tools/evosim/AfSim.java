@@ -45,12 +45,13 @@ public class AfSim {
         float turnTo = -1; // after 5 s the subject is that far away instead, and a real autofocus looks for it
         float detailThen = -1; // after 5 s there's that much to see
         float noiseKnown = 1.5f; // how far off the noise the app reckons with is
+        float closest = 10f, blur = 12f; // the closest it focuses (diopters), and how much one diopter off blurs
         Case(String name, Af af) { this.name = name; this.af = af; }
     }
 
     static void run(Case c, boolean trace) {
         Random random = new Random(3);
-        AfProof p = new AfProof(10f);
+        AfProof p = new AfProof(c.closest);
         float lens = c.parked, asked = c.parked, handedAt = 0, from = c.parked;
         boolean byHand = false;
         float softFor = 0;
@@ -65,10 +66,10 @@ public class AfSim {
             asked = r[0];
             lens = onTheWay[f % 5];
             onTheWay[f % 5] = asked;
-            float blur = Math.abs(lens - subject) * 12f;
+            float blur = Math.abs(lens - subject) * c.blur;
             float detail = c.detailThen >= 0 && t > 5 ? c.detailThen : c.detail;
             float s = detail / (1f + blur * blur);
-            if (c.nearer >= 0) { float b = Math.abs(lens - c.nearer) * 12f; s = Math.max(s, 0.8f * c.detail / (1f + b * b)); }
+            if (c.nearer >= 0) { float b = Math.abs(lens - c.nearer) * c.blur; s = Math.max(s, 0.8f * c.detail / (1f + b * b)); }
             if (c.hand > 0) s *= 1f + c.hand * (float) Math.sin(t * 9);
             float exposure = 20f + c.aeOff * (float) Math.exp(-f / 5f);
             // Blown out there's no detail; dark, there's noise.
@@ -97,6 +98,12 @@ public class AfSim {
         c = new Case("real, a landscape, a finger on the screen all along", real(1)); c.subject = 0.01f; c.mayThrow = false; run(c, false);
         c = new Case("the same, then turned to something at 1 m after 5 s", real(1)); c.subject = 0.01f; c.mayThrow = false; c.turnTo = 1f; run(c, false);
         c = new Case("real, close up at 15 cm", real(1)); c.subject = 6.5f; run(c, false);
+        // The 15 Ultra's 4.1x: 25 mm at f/2.6, not nearer than half a metre.
+        for (float at : new float[] { 0.01f, 0.33f, 1.2f, 1.8f }) for (float slow : new float[] { 1f, 2f }) {
+            c = new Case(String.format("a periscope%s, something at %s", slow > 1 ? ", slow" : "", at < 0.1f ? "infinity" : String.format("%.1f m", 1 / at)), real(slow));
+            c.closest = 2f; c.blur = 33f; c.subject = at; run(c, false);
+        }
+        c = new Case("a periscope in a dim room, in focus from the start", real(1)); c.closest = 2f; c.blur = 33f; c.detail = 15f; c.noise = 0.6f; c.noiseKnown = 2f; c.subject = 0.01f; run(c, false);
         c = new Case("real, shaky hand", real(1)); c.hand = 0.1f; run(c, false);
         c = new Case("real, very shaky hand", real(1)); c.hand = 0.3f; run(c, false);
         c = new Case("real, a plain wall", real(1)); c.detail = 0.02f; run(c, false);
