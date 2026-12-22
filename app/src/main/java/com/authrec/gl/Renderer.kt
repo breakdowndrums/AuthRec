@@ -909,10 +909,16 @@ class Renderer(
         var droppedSettled = 0
         /** Time paused before the frames now being recorded (see Recorder.pauses). */
         var shiftNs = 0L
-        /** When the last frame went to the encoder (elapsedRealtimeNanos), for a lens change's gap. */
+        /**
+         * The last frame recorded: its time in the clip, and when it went to the encoder
+         * (elapsedRealtimeNanos). Unlike [lastTimestamp] these last through pauses and lens changes.
+         */
+        var lastInClip = -1L
         var lastWallNs = 0L
-        /** Carried on from another lens ([resumeRecording]): checked against this lens's clock at its first frame. */
-        var resumed: Handover? = null
+        /** Taken off another lens then (elapsedRealtimeNanos), and no frame of this one's seen yet ([setClock]). */
+        var takenOverNs = 0L
+        /** Taken off another lens, and no frame of this one's recorded yet. */
+        var carriesOn = false
         /** This lens's sensor clock minus the clip's first lens's (0 when both run on the phone's boot time). */
         var clockOffsetNs = 0L
         /** The clip's frames, how many preview frames were drawn meanwhile (a choppy viewfinder shows here), and their total time on this thread. */
@@ -979,9 +985,11 @@ class Renderer(
         /** The clip so far, from the lens that recorded it up to here ([resumeRecording]): its clock and its counts. */
         fun carryOn(from: Recording) {
             preroll = false
+            carriesOn = true
             originNs = from.originNs
             firstTimestamp = from.firstTimestamp
             shiftNs = from.shiftNs
+            lastInClip = from.lastInClip; lastWallNs = from.lastWallNs; clockOffsetNs = from.clockOffsetNs
             clipFrames = from.clipFrames; viewFrames = from.viewFrames; quadFrames = from.quadFrames
             dropped = from.dropped; droppedSettled = from.droppedSettled; skipped = from.skipped
             gaps.append(from.gaps)
@@ -1213,9 +1221,8 @@ class Renderer(
      */
     class Handover internal constructor(
         internal val from: Recording,
-        /** The last frame's time on the clip's first lens's clock, and when it was (elapsedRealtimeNanos). */
-        internal val lastTimestamp: Long,
-        internal val lastWallNs: Long,
+        /** When it was taken off (elapsedRealtimeNanos). */
+        internal val atNs: Long,
         /** The encoder's surface with its buffers, unless that was a second context's. */
         internal val surface: EglCore.Moving?,
     ) {
@@ -1224,8 +1231,9 @@ class Renderer(
 
     /**
      * Stops feeding the encoder without ending the clip and hands the recording over (null when
-     * none is running, or it's still in its pre-roll or has failed). Blocks until the GL thread
-     * has let go of the encoder's surface.
+     * none is running, or it's still in its pre-roll or has failed). One this lens took over and has
+     * no frame of yet goes on to the next all the same (another lens change in the same pause).
+     * Blocks until the GL thread has let go of the encoder's surface.
      */
     fun detachRecording(): Handover? {
         var handover: Handover? = null
@@ -1237,14 +1245,14 @@ class Renderer(
             // it stays here untouched; never taken off after the caller stopped waiting for it.
             synchronized(lock) {
                 val rec = recording
-                if (!gaveUp && !released && rec != null && !rec.failed && !rec.preroll && rec.originNs >= 0 && rec.lastTimestamp >= 0) {
+                if (!gaveUp && !released && rec != null && !rec.failed && !rec.preroll && rec.lastInClip >= 0) {
                     egl.makeCurrent(EGL14.EGL_NO_SURFACE)
                     val moving = if (rec.ownContext) null else egl.Moving(rec.surface)
                     if (moving == null) {
                         egl.destroySurface(rec.surface)
                         egl.destroyContext(rec.context)
                     }
-                    handover = Handover(rec, rec.lastTimestamp, rec.lastWallNs, moving)
+                    handover = Handover(rec, SystemClock.elapsedRealtimeNanos(), moving)
                     recording = null
                     releaseScaled()
                     recFinish?.release()
@@ -1279,8 +1287,7 @@ class Renderer(
                 else (have / want).let { floatArrayOf(0f, (1f - it) / 2f, 1f, it) }
             val rec = openRecording(from.recorder, (1_000_000_000L / from.frameNs).toInt(), from.bakeLut, from.outW, from.outH, crop, onFailed, h).apply {
                 carryOn(from)
-                clockOffsetNs = from.clockOffsetNs
-                resumed = h
+                takenOverNs = h.atNs
             }
             compileQuads(rec)
         } catch (e: Exception) {
@@ -1719,30 +1726,42 @@ class Renderer(
         onNrShed?.invoke(why)
     }
 
+    /**
+     * The first frame of a lens that took the clip over, [captured] on that lens's clock: is it the
+     * clip's (its first lens's, which its pauses and its sound go by too)? It would read [expected]
+     * for a frame as old now as the last recorded one was. This one can be older by what the lens
+     * change took, and younger by what that one had waited here; anything else is another clock,
+     * set against the clip's by that. Asked while paused as well, and pauses have no part in
+     * it: the time paused was once taken for a difference between clocks, and the rest of the clip
+     * came that much after its sound (owner's clip of 2026-12-21, 20.9 s).
+     */
+    private fun setClock(rec: Recording, captured: Long) {
+        val now = SystemClock.elapsedRealtimeNanos()
+        val expected = rec.lastInClip + rec.shiftNs + now - rec.lastWallNs
+        val since = now - rec.takenOverNs
+        rec.takenOverNs = 0L
+        rec.clockOffsetNs = longArrayOf(0L, rec.clockOffsetNs).firstOrNull { captured - it - expected in -since..5_000_000_000L } ?: run {
+            EventLog.log("Recording: $pacingLabel has a clock of its own, %.0f ms from the clip's".format((captured - expected) / 1e6))
+            captured - expected
+        }
+    }
+
     private fun encodeFrame(rec: Recording, captured: Long) {
         if (rec.failed) return
+        if (rec.takenOverNs != 0L) setClock(rec, captured)
+        val here = captured - rec.clockOffsetNs
         // Paused (Recorder.pause): this frame isn't recorded; after a pause, frames move back by
         // the time paused so the clip runs on without a gap.
-        val shift = rec.recorder.pauses.shift(captured) ?: return
+        val shift = rec.recorder.pauses.shift(here) ?: return
         if (shift != rec.shiftNs) {
             rec.shiftNs = shift
             rec.lastTimestamp = -1L // the frame interval across the pause isn't a loss
         }
-        // The first frame from a lens that took the clip over: where it belongs in the clip is the
-        // last frame's time plus the time that really passed. Cameras on the phone's boot-time
-        // clock agree with that as they are; any other clock is set against it once.
-        rec.resumed?.let { from ->
-            rec.resumed = null
-            val gapNs = SystemClock.elapsedRealtimeNanos() - from.lastWallNs
-            // On the first lens's clock, like from.lastTimestamp.
-            val here = captured - shift - rec.clockOffsetNs
-            val apart = here - (from.lastTimestamp + gapNs)
-            if (abs(apart) > 250_000_000L || here <= from.lastTimestamp) rec.clockOffsetNs += apart
-            rec.lastTimestamp = -1L // the frames the lens change took aren't lost ones
-            EventLog.log("Recording carries on with $pacingLabel after %.0f ms without frames".format(gapNs / 1e6) +
-                (if (apart != 0L && rec.clockOffsetNs != from.from.clockOffsetNs) " (its clock is %.0f ms apart: set against the first lens's)".format(apart / 1e6) else ""))
+        val timestamp = here - shift
+        if (rec.carriesOn) { // the frames the lens change took aren't lost ones: lastTimestamp is still unset
+            rec.carriesOn = false
+            EventLog.log("Recording carries on with $pacingLabel after %.0f ms without frames".format((timestamp - rec.lastInClip) / 1e6))
         }
-        val timestamp = captured - shift - rec.clockOffsetNs
         if (rec.originNs < 0) {
             rec.originNs = timestamp
             rec.recorder.onFirstVideoFrame(timestamp)
@@ -1770,6 +1789,7 @@ class Renderer(
             }
         }
         rec.lastTimestamp = timestamp
+        rec.lastInClip = timestamp
         rec.lastWallNs = SystemClock.elapsedRealtimeNanos()
         if (!rec.preroll) {
             rec.clipFrames++

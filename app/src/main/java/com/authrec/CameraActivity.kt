@@ -2571,7 +2571,7 @@ class CameraActivity : Activity() {
             val from = lenses.getOrNull(lensIndex)
             if (!recording || stopping || l.front || from == null || from.front || index == lensIndex) return
             if (ispRunning) return note("Changing lens while recording needs the RAW source")
-            pendingHandover = renderer?.detachRecording() ?: return
+            pendingHandover = renderer?.detachRecording() ?: return EventLog.log("Recording: no lens change, the clip couldn't be taken off ${from.label}")
             EventLog.log("Recording: lens change ${from.label} → ${l.label}")
         }
         EventLog.log("Switching to ${l.label} (${l.key})")
