@@ -155,7 +155,10 @@ internal object QuadShaders {
      */
     private val mhcQuad = """
         #define Q(x, y) textureLodOffset(uQuads, uv, 0.0, ivec2(x, y) * TOWARD)
-        void demosaic(vec2 uv, out vec4 r, out vec4 g, out vec4 b, out vec4 smoothed) {
+        void demosaic(ivec2 quad, out vec4 r, out vec4 g, out vec4 b, out vec4 smoothed) {
+            // A hair past the quad's centre: the filter cuts positions to steps of 1/256, and where the size's reciprocal
+            // isn't exact (2040 quads: the X14's 0.6x and 2.6x) the centre came out a step short, 1/256 of the quad before mixed in.
+            vec2 uv = (vec2(quad) + 0.501) / vec2(textureSize(uQuads, 0));
             vec4 q = Q(0, 0), l = Q(-1, 0), o = Q(1, 0), u = Q(0, -1), d = Q(0, 1);
             float ul = Q(-1, -1).w, ur = Q(1, -1).z, dl = Q(-1, 1).y, dr = Q(1, 1).x;
             vec4 h2 = l + o, v2 = u + d;
@@ -218,7 +221,7 @@ internal object QuadShaders {
         void main() {
             ivec2 o = ivec2(gl_GlobalInvocationID.xy);
             vec4 r, g, b, smoothed;
-            demosaic((vec2(o) + 0.5) / vec2(textureSize(uQuads, 0)), r, g, b, smoothed);
+            demosaic(o, r, g, b, smoothed);
             vec3 c0 = viewOf(logOf(vec3(r.x, g.x, b.x))), c1 = viewOf(logOf(vec3(r.y, g.y, b.y)));
             vec3 c2 = viewOf(logOf(vec3(r.z, g.z, b.z))), c3 = viewOf(logOf(vec3(r.w, g.w, b.w)));
             imageStore(uOutA, o, uvec4(packHalf2x16(c0.rg), packHalf2x16(vec2(c0.b, c1.r)), packHalf2x16(c1.gb), packHalf2x16(c2.rg)));
@@ -347,7 +350,7 @@ internal object QuadShaders {
             ivec2 o = ivec2(gl_GlobalInvocationID.xy), size = textureSize(uQuads, 0);
             if (o.x >= size.x || o.y >= size.y) return;
             vec4 r, g, b, s;
-            demosaic((vec2(o) + 0.5) / vec2(size), r, g, b, s);
+            demosaic(o, r, g, b, s);
             s = s * uUnpack.x + uUnpack.y;
             vec4 keep = windowKeep(o);
             float alpha = strength();
@@ -370,7 +373,7 @@ internal object QuadShaders {
         void main() {
             ivec2 o = ivec2(gl_GlobalInvocationID.xy), size = textureSize(uQuads, 0), l = ivec2(gl_LocalInvocationID.xy) * 2;
             vec4 r, g, b, s;
-            demosaic((vec2(o) + 0.5) / vec2(size), r, g, b, s); // outside the image: clamped reads, not used
+            demosaic(o, r, g, b, s); // outside the image: clamped reads, not used
             mediump vec3 t0 = recorded(vec3(r.x, g.x, b.x)), t1 = recorded(vec3(r.y, g.y, b.y));
             mediump vec3 t2 = recorded(vec3(r.z, g.z, b.z)), t3 = recorded(vec3(r.w, g.w, b.w));
             float bright = dot(s, vec4(0.25)) * uUnpack.x + uUnpack.y;

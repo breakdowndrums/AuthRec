@@ -7,7 +7,7 @@ angles, a zone plate, saturated patches, clipped lights (white and coloured) and
 With one: a frame `cmd=refshot` saved. Writes raw.bin, shading.bin, lut.bin and uniforms.json.
 Colour NR takes a second frame, raw2.bin (second_frame; check.py makes it when it's missing).
 """
-import json, sys
+import json, os, shutil, sys
 import numpy as np
 
 W, H = 4096, 3072
@@ -96,6 +96,17 @@ def second_frame(folder):
     s, o = 2000 * 6.6e-7, 2000 ** 2 * 1.2e-12
     v += np.random.default_rng(2).standard_normal((H, W)).astype(np.float32) * np.sqrt(np.maximum(v, 0) * s + o)
     np.clip(np.round(v * (u["uWhite"] - b) + b), 0, u["uWhite"]).astype("<u2").tofile(f"{folder}/raw2.bin")
+
+def narrower(folder, w):
+    """The same input with only its left [w] columns, in a folder of its own: its path."""
+    out = f"{folder}/{w}"
+    os.makedirs(out, exist_ok=True)
+    for name in ("raw.bin", "raw2.bin"):
+        np.fromfile(f"{folder}/{name}", "<u2").reshape(H, W)[:, :w].tofile(f"{out}/{name}")
+    for name in ("shading.bin", "lut.bin"): shutil.copy(f"{folder}/{name}", out)
+    u = json.load(open(f"{folder}/uniforms.json"))
+    json.dump({**u, "w": w}, open(f"{out}/uniforms.json", "w"), indent=1)
+    return out
 
 def main():
     out, cube = sys.argv[1], sys.argv[2]
