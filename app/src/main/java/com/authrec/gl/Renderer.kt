@@ -1022,19 +1022,36 @@ class Renderer(
     fun attachSurface(surface: Surface, width: Int, height: Int, rotationQuarterTurns: Int) = post {
         releaseWindowSurface()
         drawnRects = null
-        windowSurface = egl.createWindowSurface(surface)
+        viewW = width
+        viewH = height
+        rotation = rotationQuarterTurns
+        screen = surface
+        showOn(surface, 0)
+    }
+
+    /** What the viewfinder is to be shown on; null: nothing. */
+    private var screen: Surface? = null
+
+    /** The renderer before this one still has [surface] if its thread was busy for longer than [release] waits: asked for again until it lets go. */
+    private fun showOn(surface: Surface, tries: Int) {
+        if (released || screen !== surface || windowSurface != EGL14.EGL_NO_SURFACE) return
+        windowSurface = runCatching { egl.createWindowSurface(surface) }.getOrElse {
+            if (tries == 0) EventLog.log("The screen isn't free yet for the new renderer", it)
+            handler.postDelayed({ showOn(surface, tries + 1) }, 100)
+            return
+        }
         // A viewfinder swap needn't wait for the display: with a full queue the newest frame
         // replaces the waiting one instead of blocking the thread that also feeds the encoder.
         egl.makeCurrent(windowSurface)
         EGL14.eglSwapInterval(egl.display, 0)
-        viewW = width
-        viewH = height
-        rotation = rotationQuarterTurns
     }
 
-    fun detachSurface() = post { releaseWindowSurface() }
+    fun detachSurface() = post {
+        screen = null
+        releaseWindowSurface()
+    }
 
-    /** Called from the camera thread whenever a RAW frame lands, and on every capture result. */
+    /** Called whenever a RAW frame lands (RawCamera.frameThread), and on every capture result (the camera thread). */
     fun onFrameAvailable() {
         synchronized(arrived) {
             if (released) return
@@ -1366,6 +1383,8 @@ class Renderer(
 
     private fun renderFrames() {
         frameQueued.set(false)
+        // Once [release] has given up waiting for this thread, the camera closes the reader and every image from it.
+        if (releasing) return
         val t0 = SystemClock.elapsedRealtimeNanos()
         var meta: FrameMeta? = null
         var processed = 0
@@ -1389,6 +1408,7 @@ class Renderer(
                 val cpu0 = android.os.Debug.threadCpuTimeNanos()
                 val ts = image.timestamp
                 meta = processFrame(image)
+                if (releasing) return
                 if (debugSlowFrameMs > 0) SystemClock.sleep(debugSlowFrameMs.toLong())
                 processed++
                 val ms = (SystemClock.elapsedRealtimeNanos() - f0) / 1e6
@@ -1421,6 +1441,7 @@ class Renderer(
                 val shown = pending.removeFirst()
                 val ts = shown.timestamp
                 meta = processFrame(shown)
+                if (releasing) return
                 processed++
                 drawView(null)
                 notePacing(ts, pick)
@@ -1609,6 +1630,10 @@ class Renderer(
             sharpnessTimestamp = timestamp
         }
         if (recording == null) tryQuads(meta)
+        if (releasing) { // that can have taken long: see renderFrames
+            image.close()
+            return null
+        }
         frameCounter++
         pickKnock()
         stage(0)

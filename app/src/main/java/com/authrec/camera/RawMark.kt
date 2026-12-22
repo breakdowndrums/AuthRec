@@ -15,30 +15,36 @@ import java.util.concurrent.ConcurrentHashMap
  * The camera service then lets only the newest frame wait in the reader: Renderer takes them out
  * as they land.
  *
- * A session that fails with the mark is tried without; when that one works, at two starts of the
- * app in a row, the lens goes without until the phone's next system update.
+ * A session that fails with the mark is tried without; when that one works, no lens gets the mark
+ * until the app's next start, and after two starts in a row not until the phone's next system
+ * update. A lens that takes over a running clip ([inClip]) gets it only where it has worked before:
+ * a refusal would end the clip.
  */
-internal class RawMark(context: Context, private val lens: String, wanted: Boolean) {
+internal class RawMark(context: Context, private val lens: String, private val wanted: Boolean, inClip: Boolean) {
     private val store = context.getSharedPreferences("rawmark", Context.MODE_PRIVATE)
-    private val key = "RAW marked as the GPU's failed: lens $lens, ${Build.FINGERPRINT}"
+    private val key = "RAW marked as the GPU's: lens $lens, ${Build.FINGERPRINT}"
+    /** Starts of the app in a row at which it failed on this lens; -1: it works. */
     private val failures = store.getInt(key, 0)
-    @Volatile var used = wanted && !off && !failed.containsKey(lens) && failures < 2
-        private set
+    /** What the reader was made with: it stays so after [fails], a paused app opens the same reader again. */
+    @Volatile var used = wanted && !off && !failed.containsKey(lens) && !failed.containsValue(true) && (!inClip || failures < 0) &&
+        store.all.none { (k, v) -> k.endsWith(Build.FINGERPRINT) && v is Int && v >= 2 }
 
     val usage get() = HardwareBuffer.USAGE_CPU_READ_OFTEN or if (used) HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE else 0L
 
-    /** Frames came: the mark is fine, or was what an earlier session failed on. */
+    /** Frames came: the mark is fine, or was what an earlier session failed on (unless this is a plainer layout: then that was). */
     fun works() {
-        if (used && failures > 0) store.edit().remove(key).apply()
-        if (!used && failed.replace(lens, false, true)) store.edit().putInt(key, failures + 1).apply()
+        if (used) {
+            failed.remove(lens)
+            if (failures >= 0) store.edit().putInt(key, -1).apply()
+        } else if (wanted && failed.replace(lens, false, true)) store.edit().putInt(key, maxOf(failures, 0) + 1).apply()
     }
 
-    /** The session failed before its first frame. */
-    fun fails() {
-        if (!used) return
-        used = false
+    /** The session failed before its first frame. Whether it had the mark: then the next one goes without. */
+    fun fails(): Boolean {
+        if (!used) return false
         failed.putIfAbsent(lens, false)
         EventLog.log("Lens $lens: the next session's RAW stream goes without the GPU's mark")
+        return true
     }
 
     companion object {

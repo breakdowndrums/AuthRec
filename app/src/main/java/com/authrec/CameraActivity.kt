@@ -2731,6 +2731,16 @@ class CameraActivity : Activity() {
         cam.close()
         stopRecording("Stopped: camera problem ($reason)") // also cancels a warm-up
         if (!resumed) return // onResume reopens
+        val noFrames = (renderer?.frameCounter ?: 0L) == 0L
+        // Refused with the GPU's mark on the RAW stream, perhaps because of it: the same lens and layout
+        // without it (camera.RawMark) before this counts against either.
+        if (noFrames && cam.layoutTried && cam.markFailed()) {
+            EventLog.log("Lens ${lenses.getOrNull(lensIndex)?.key}: once more without the mark ($reason)")
+            retryPending = true
+            retryWaitStartMs = SystemClock.elapsedRealtime() + 600
+            info.postDelayed(retryCamera, 600)
+            return
+        }
         // A zoom route that had been delivering for seconds isn't a broken route: the failure is
         // more likely the camera service's (its HAL died 130 s into the X14's 2.6x, and the backup
         // lens wasn't there either until it had restarted). It gets one more go, once a minute;
@@ -2743,15 +2753,11 @@ class CameraActivity : Activity() {
             secondGoMs = now
         } else if (fallBackToBackup(reason)) return
         val lens = lenses.getOrNull(lensIndex)
-        val noFrames = (renderer?.frameCounter ?: 0L) == 0L
         cameraFailures++
         // Only failures where this layout was actually tried count against it: an open refused
         // while the camera service restarts (IN_USE, disconnected: realme GT ME after its HAL
         // crashed) stepped a working layout down.
-        if (noFrames && cam.layoutTried) {
-            layoutFailures++
-            cam.layoutFailed()
-        }
+        if (noFrames && cam.layoutTried) layoutFailures++
         if (noFrames && cam.layoutTried && layoutFailures % 2 == 0 && sessionVariant < cam.lastVariant) {
             sessionVariant++
             layoutFailures = 0
@@ -2800,7 +2806,7 @@ class CameraActivity : Activity() {
         lateinit var cam: RawCamera
         cam = try {
             if (SystemClock.elapsedRealtime() < debugGoneUntilMs) throw IllegalArgumentException("unknown device (camgone test)")
-            RawCamera(this, cameraHandler, lenses.getOrNull(lensIndex), sessionVariant) { reason ->
+            RawCamera(this, cameraHandler, lenses.getOrNull(lensIndex), sessionVariant, inClip = pendingHandover != null) { reason ->
                 runOnUiThread { onCameraFailure(cam, reason) }
             }
         } catch (e: Exception) {
@@ -2833,7 +2839,7 @@ class CameraActivity : Activity() {
         r.pacingLabel = rendererLens
         r.jumpZoom(zoom)
         r.seedAutoGain(rendererLens?.let { prefs.getFloat(autoGainKey(it), Float.NaN) } ?: Float.NaN)
-        cam.reader.setOnImageAvailableListener({ r.onFrameAvailable() }, cameraHandler)
+        cam.reader.setOnImageAvailableListener({ r.onFrameAvailable() }, Handler(cam.frameThread.looper))
         cam.onResult = { r.onFrameAvailable() } // a frame waiting for its capture result
         r.profile = profile
         r.superpixel = superpixel // made effective once the camera is set (applyAspect)
