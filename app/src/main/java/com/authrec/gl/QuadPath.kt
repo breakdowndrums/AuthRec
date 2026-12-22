@@ -85,6 +85,13 @@ internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<
         return true
     }
 
+    /** The passes before develop, for [Renderer]'s own develop passes ([give]); with colour [nr] the change test's blocks. */
+    fun compileFirst(nr: Boolean) {
+        program(Pass.PREP)
+        program(Pass.PREP_PLAIN)
+        if (nr) program(Pass.BLOCKS)
+    }
+
     // ---- The images: only while a clip (or a comparison) needs them, [release] ----
 
     /** The prepared RAW ([QuadShaders.prep]). */
