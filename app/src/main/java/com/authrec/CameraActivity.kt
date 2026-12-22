@@ -3010,7 +3010,7 @@ class CameraActivity : Activity() {
     /** Forgets what the check (and failed recordings) found and checks again. */
     internal fun recheckRecording() {
         RecordingCheck.clear(this)
-        prefs.edit().remove(encoderBoxKey()).apply()
+        prefs.edit().remove(encoderBoxKey()).remove(encoderPaceKey()).apply()
         recordingLimits = null
         encoderBox = null
         EventLog.log("Recording re-check requested")
@@ -3281,9 +3281,10 @@ class CameraActivity : Activity() {
                     info.postDelayed(this, 1000)
                     return
                 }
+                if (retryAtFrameRate(rec, "the encoder put out nothing at ${rec.width}x${rec.height}")) return
                 if (encoderBox == null) {
                     encoderBox = 4096 to 2160
-                    prefs.edit().putBoolean(encoderBoxKey(), true).apply()
+                    prefs.edit().putBoolean(encoderBoxKey(), true).remove(encoderPaceKey()).apply()
                     EventLog.log("Encoder put out nothing at ${rec.width}x${rec.height}: retrying within 4096x2160")
                     retryAfterStop = true
                     stopRecording()
@@ -3292,6 +3293,35 @@ class CameraActivity : Activity() {
             }
             commitNow()
         }
+    }
+
+    private fun encoderPaceKey() = "encoderPace_${Build.MODEL}_${effectiveCodec().name}"
+
+    /** Not on a phone where a clip failed at its start with the encoder asked for more than the frame rate. */
+    private fun encoderHeadroom() = !prefs.getBoolean(encoderPaceKey(), false)
+
+    /** The clip's recorder; if its encoder won't even start asked for more than the frame rate, one that asks for no more. */
+    private fun openRecorder(config: RecordConfig, w: Int, h: Int): Recorder = try {
+        Recorder(this, config, w, h)
+    } catch (e: android.media.MediaCodec.CodecException) {
+        if (!config.headroom) throw e
+        EventLog.log("The encoder didn't start (paced for more than ${config.fps} fps?): again without", e)
+        Recorder(this, config.copy(headroom = false), w, h).also { prefs.edit().putBoolean(encoderPaceKey(), true).apply() }
+    }
+
+    /**
+     * A clip that failed before it began, its encoder asked for more speed than the frame rate
+     * needs ([Recorder.pace]): that goes first, for good on this phone. If it fails again without,
+     * it wasn't that, and the other ways out follow (8-bit, a smaller frame). False: it wasn't
+     * asked, or got no frame to fail on.
+     */
+    private fun retryAtFrameRate(rec: Recorder, why: String): Boolean {
+        if (!warmingUp || rec.pace <= rec.config.fps || !rec.gotFrames) return false
+        prefs.edit().putBoolean(encoderPaceKey(), true).apply()
+        EventLog.log("Failed at the start with the encoder paced for ${rec.pace} fps ($why): again at ${rec.config.fps}")
+        retryAfterStop = true
+        stopRecording()
+        return true
     }
 
     /** adb recscale=N: record at N % of the size (debug). */
@@ -3340,9 +3370,9 @@ class CameraActivity : Activity() {
         val (w, h) = debugRecSize ?: if (debugRecScale in 30..99) (boxW * debugRecScale / 100 / 16 * 16) to (boxH * debugRecScale / 100 / 16 * 16) else boxW to boxH
         preRollExtended = false
         val turn = recordingRotation()
-        val config = RecordConfig(recCodec, bitrateMbps, capture.fps, audioOn, cam.info.timestampsAreBoottime, turn)
+        val config = RecordConfig(recCodec, bitrateMbps, capture.fps, audioOn, cam.info.timestampsAreBoottime, turn, encoderHeadroom())
         val rec = try {
-            Recorder(this, config, w, h)
+            openRecorder(config, w, h)
         } catch (e: Exception) {
             EventLog.log("Recorder setup failed", e)
             lastResult = "Can't record: ${e.message}"
@@ -3351,9 +3381,10 @@ class CameraActivity : Activity() {
         }
         rec.onFailed = { err ->
             runOnUiThread {
-                if (recorder !== rec) return@runOnUiThread
+                if (recorder !== rec || retryAtFrameRate(rec, err)) return@runOnUiThread
                 if (recCodec.tenBit && warmingUp) {
                     // The encoder took the 10-bit surface but failed on its frames: 8-bit from now on.
+                    prefs.edit().remove(encoderPaceKey()).apply() // 10-bit's: it wasn't the pace
                     r.tenBitRecording = false
                     EventLog.log("10-bit encoding failed at the start ($err): recording in 8-bit")
                     retryAfterStop = true
@@ -3646,16 +3677,16 @@ class CameraActivity : Activity() {
         val (w, h) = encoderBox?.let { (bw, bh) -> Recorder.fitInside(fitW, fitH, bw, bh) } ?: (fitW to fitH)
         preRollExtended = false
         val turn = recordingRotation()
-        val config = RecordConfig(recCodec, bitrateMbps, capture.fps, audioOn, cam.timestampsAreBoottime, turn)
+        val config = RecordConfig(recCodec, bitrateMbps, capture.fps, audioOn, cam.timestampsAreBoottime, turn, encoderHeadroom())
         val rec = try {
-            Recorder(this, config, w, h)
+            openRecorder(config, w, h)
         } catch (e: Exception) {
             EventLog.log("Recorder setup failed", e)
             lastResult = "Can't record: ${e.message}"
             updateUi()
             return
         }
-        rec.onFailed = { err -> runOnUiThread { if (recorder === rec) stopRecording("Stopped: the encoder failed ($err)") } }
+        rec.onFailed = { err -> runOnUiThread { if (recorder === rec && !retryAtFrameRate(rec, err)) stopRecording("Stopped: the encoder failed ($err)") } }
         recorder = rec
         warmingUp = true
         tap()
@@ -4290,6 +4321,7 @@ class CameraActivity : Activity() {
      * bakedview = false (view math per pixel instead of the baked view LUT, to compare),
      * recdebug = split | dropkey | bars | off (encoder output handling: deliver frames in pieces /
      * lose the first key frame; bars: colour bars in the recording; see Recorder),
+     * encpace = fps (`--ei`: the pace asked of the encoder; 30 = the frame rate's, as before 2026-12-22; 0 = the usual),
      * open = settings | adjust | ae | iso | shutter | wb | fps | recordings (open that panel or
      * screen, for screenshots on phones that refuse injected taps),
      * recscale = 30..99 (`--ei`: record at that % of the size, to time the scaled develop path; 0 = off),
@@ -4474,6 +4506,7 @@ class CameraActivity : Activity() {
             Recorder.debugDropFirstKey = it == "dropkey"
             Recorder.debugBars = it == "bars"
         }
+        if (extras.containsKey("encpace")) Recorder.debugPace = extras.getInt("encpace")
         // Debug: pretend the battery is this hot (until the next real reading), e.g. fakeheat=47.5.
         if (extras.containsKey("fakeheat")) {
             info.postDelayed({ onHeat(extras.getFloat("fakeheat"), thermalStatus) }, extras.getInt("fakeheatdelay", 500).toLong())

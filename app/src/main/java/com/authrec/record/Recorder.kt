@@ -47,6 +47,8 @@ data class RecordConfig(
      * landscape screen's image, so a clip filmed with the phone upright says so here.
      */
     val orientationHint: Int = 0,
+    /** Ask the encoder for more speed than the frame rate needs ([Recorder.pace]); off on a phone where it failed at that. */
+    val headroom: Boolean = true,
 )
 
 /**
@@ -75,6 +77,8 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
 
     val inputSurface: Surface
     val uri: Uri
+    /** Frames a second the encoder was asked to keep up with; 0: it took no such setting. */
+    val pace: Int
 
     private val resolver = context.contentResolver
     /** Video encoder callbacks and all muxer access run on this thread. */
@@ -130,6 +134,8 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
 
     /** The video encoder has put out something (config or a frame) since it started. */
     val producedOutput get() = outputsSeen > 0
+    /** The renderer has drawn at least one frame for the encoder. */
+    val gotFrames get() = firstVideoNs >= 0
     private val firstOutputs = StringBuilder()
     private var outputCapacity = 0
     private var framesJoined = 0
@@ -194,22 +200,28 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
         codecName = info.name
         videoCodec = MediaCodec.createByCodecName(info.name)
         videoCodec.setCallback(videoCallback, handler)
-        // Realtime, at the frame rate: Qualcomm's encoders set their clocks from these, and without
+        // Realtime, and at a pace: Qualcomm's encoders set their clocks from these, and without
         // them a heavy frame (4096×3072 10-bit with grain) could leave it behind the camera, the
         // GL thread blocked on its input and the camera's buffers running out (2026-10-15 crashes).
-        // An encoder that refuses them gets the plain settings.
-        val realtime = MediaFormat(format).apply {
-            setInteger(MediaFormat.KEY_PRIORITY, 0)
-            setInteger(MediaFormat.KEY_OPERATING_RATE, config.fps)
+        // An encoder that refuses the pace gets the frame rate's own, then the plain settings.
+        var asked = 0
+        for (rate in listOf(paceFor(info, config, width, height), config.fps, 0).distinct()) {
+            val f = if (rate == 0) format else MediaFormat(format).apply {
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setInteger(MediaFormat.KEY_OPERATING_RATE, rate)
+            }
+            try {
+                videoCodec.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                asked = rate
+                break
+            } catch (e: Exception) {
+                if (rate == 0) throw e
+                Log.w(TAG, "encoder refused realtime priority at $rate fps, configuring with less", e)
+                videoCodec.reset()
+                videoCodec.setCallback(videoCallback, handler)
+            }
         }
-        try {
-            videoCodec.configure(realtime, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        } catch (e: Exception) {
-            Log.w(TAG, "encoder refused realtime priority, configuring without", e)
-            videoCodec.reset()
-            videoCodec.setCallback(videoCallback, handler)
-            videoCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        }
+        pace = asked
         inputSurface = videoCodec.createInputSurface()
 
         audio = if (config.audio) {
@@ -221,10 +233,15 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
         }
         if (audio == null) audioDone = true
 
-        videoCodec.start()
+        try {
+            videoCodec.start()
+        } catch (e: Exception) {
+            runCatching { videoCodec.release() } // the caller may try again with less: the hardware has to be free
+            throw e
+        }
         audio?.start()
         Log.i(TAG, "Recording ${config.codec.label} ${width}x$height @ ${config.fps} fps, ${config.bitrateMbps} Mbps " +
-            "with ${info.name}, audio ${if (audio != null) "on" else "off"} → $name")
+            "with ${info.name} paced for $pace fps, audio ${if (audio != null) "on" else "off"} → $name")
     }
 
     /** The renderer calls this with the sensor timestamp of the first frame it encodes. */
@@ -583,6 +600,25 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
                 setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
             }
 
+        /**
+         * The pace a clip asks its encoder for: twice the frame rate, to 60 at most and as far as
+         * the encoder is declared for that at this size. What comes out is the same to the byte
+         * (X14, the same frames encoded at both paces), it only gets through a frame sooner. At the
+         * frame rate itself the X14's took 32–33 ms for each of the 0.6x's and 2.6x's grainier
+         * frames on a warm phone, so what piled up at a clip's start (frames of 3–4 MB) never went
+         * away: all its input buffers stayed inside, and the GL thread waited ~20 ms a frame for
+         * one to come back, for the whole clip (30–35 ms a frame, up to 10 lost in 7 s; at twice
+         * the pace 11–14 ms). Only Qualcomm's, where that is known.
+         */
+        private fun paceFor(info: MediaCodecInfo, config: RecordConfig, w: Int, h: Int): Int {
+            if (debugPace > 0) return debugPace
+            if (!config.headroom || !(info.name.startsWith("c2.qti.") || info.name.startsWith("OMX.qcom."))) return config.fps
+            val most = runCatching {
+                info.getCapabilitiesForType(config.codec.mime).videoCapabilities.getSupportedFrameRatesFor(w, h).upper.toInt()
+            }.getOrDefault(config.fps)
+            return minOf(config.fps * 2, 60, most).coerceAtLeast(config.fps)
+        }
+
         /** The phone's hardware encoder for [mime] (the one recordings use). */
         fun hardwareEncoder(mime: String): MediaCodecInfo? = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull {
             it.isEncoder && it.isHardwareAccelerated && !it.isAlias && mime in it.supportedTypes
@@ -619,6 +655,8 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
         @Volatile var debugSplitFrames = false
         /** Debug (adb recdebug=dropkey): lose the first key frame, as a broken encoder start would. */
         @Volatile var debugDropFirstKey = false
+        /** Debug (adb encpace=fps): the pace asked of the encoder; 30 = the frame rate's, as before 2026-12-22; 0 = [paceFor]'s. */
+        @Volatile var debugPace = 0
         /**
          * Debug (adb recdebug=bars): pure red, green, blue, white and a mid grey drawn over the top
          * of every recorded frame, to read back which RGB → Y'CbCr matrix the encoder input applies.
