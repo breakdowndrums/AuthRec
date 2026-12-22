@@ -204,12 +204,12 @@ internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<
 
     /** With colour NR, before [draw]: the frame developed and denoised into the packed picture, and with [dials] their pyramid's level 0. */
     fun developNr(c: Colour, dials: Dials?, nr: ColourNr) {
+        if (dials != null) needLevels() // first: making an image binds it, over one of [nr]'s textures
         val p = withNr(NrKey(c.curve, c.oneTable || nr.onLog, nr.fast, nr.onLog, dials != null))
         bindPacked(p, c)
         nr.set(p.id)
         GLES30.glUniform2f(p["uUnpack"], 1f / scale, -low)
         if (dials != null) {
-            needLevels()
             GLES31.glBindImageTexture(3, levels[0], 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
             GLES30.glUniform1f(p["uDehaze"], dials.dehaze)
         }
