@@ -1024,10 +1024,6 @@ class Renderer(
     private var fpsWindowStart = 0L
     private var gpuMsAvg = 0.0
 
-    init {
-        handler.post { setupGl() }
-    }
-
     /** Runs [block] on the GL thread unless [release] got there first. */
     private fun post(block: () -> Unit) = handler.post { if (!released) block() }
 
@@ -4291,4 +4287,9 @@ class Renderer(
     }
 
     private fun EglCore.swapWindow() = EGL14.eglSwapBuffers(display, windowSurface)
+
+    // Last in the class: the GL thread can start before the constructor is through, and then finds every field declared after this empty.
+    init {
+        handler.post { setupGl() }
+    }
 }
