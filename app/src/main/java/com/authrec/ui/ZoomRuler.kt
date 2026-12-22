@@ -9,6 +9,7 @@ import android.graphics.Path
 import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.view.MotionEvent
 import android.view.View
 import kotlin.math.PI
 import kotlin.math.abs
@@ -31,7 +32,10 @@ import kotlin.math.sin
  * [vertical]: a column in landscape, the zoom growing downwards as the track's lenses do (the
  * drag up zooms in, so the drum turns with the finger); upright a row, growing to the right. The
  * ticks hang from the edge facing the track and the readout sits past their far end, away from
- * the thumb on the track. It takes no touches and draws a few dozen lines: light enough for a clip.
+ * the thumb on the track. It draws a few dozen lines: light enough for a clip.
+ *
+ * While it's up the drum itself can be dragged too (owner, 2026-12-22: "when it comes out, you can
+ * actually drag the ruler yourself"): it turns with the finger, as the ISO and shutter dials do.
  */
 internal class ZoomRuler(context: Context) : View(context) {
 
@@ -64,6 +68,45 @@ internal class ZoomRuler(context: Context) : View(context) {
         this.to = to
         this.marks = marks
         invalidate()
+    }
+
+    /** The drum turned under a finger, by this many doublings (more is closer). */
+    var onTurn: ((Float) -> Unit)? = null
+    /** A finger is on the ruler (true), or has left it (false; [onTap] comes instead of it for a tap). */
+    var onHeld: ((Boolean) -> Unit)? = null
+    var onTap: (() -> Unit)? = null
+    /** Off while it fades out: what it lay over is on its way back and takes the touches again. */
+    var grabbable = false
+
+    private var turning = false
+    private var last = 0f
+    private var fingers = 0
+
+    @android.annotation.SuppressLint("ClickableViewAccessibility") // a quicker way to what the lens track does
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        val at = if (vertical) e.y else e.x
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (!grabbable) return false
+                turning = false
+                last = at
+                fingers = 1
+                parent?.requestDisallowInterceptTouchEvent(true)
+                onHeld?.invoke(true)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                // Another finger came or went: the first one's place may be another finger's now.
+                if (e.pointerCount != fingers) { fingers = e.pointerCount; last = at; return true }
+                if (!turning && abs(at - last) >= dp(6f)) { turning = true; last = at }
+                if (turning && at != last) {
+                    onTurn?.invoke((last - at) / step)
+                    last = at
+                }
+            }
+            MotionEvent.ACTION_UP -> if (turning) onHeld?.invoke(false) else onTap?.invoke()
+            MotionEvent.ACTION_CANCEL -> onHeld?.invoke(false)
+        }
+        return true
     }
 
     private val density = resources.displayMetrics.density
