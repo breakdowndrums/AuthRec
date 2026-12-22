@@ -4269,6 +4269,7 @@ class CameraActivity : Activity() {
      * the GL thread's own time per stage),
      * quads = false (without colour NR, full-size clips and the viewfinder between clips take the longer way through
      * the GPU of before 2026-12-22; quadsidle = false: only the viewfinder does),
+     * pulsems = ms (`--ei`: the REC dot's steps; 16 = at the display's rate, as before 2026-12-22),
      * quadcheck = true (the next viewfinder frame developed both ways; the event log says what they differ by),
      * nrdebug = true (log colour NR's frame-wide motion measure every 30 frames),
      * bakedview = false (view math per pixel instead of the baked view LUT, to compare),
@@ -4440,6 +4441,7 @@ class CameraActivity : Activity() {
         if (extras.containsKey("pipetiming")) renderer?.pipeTiming = extras.getBoolean("pipetiming")
         if (extras.containsKey("pipefinish")) renderer?.pipeFinish = extras.getBoolean("pipefinish")
         if (extras.containsKey("quads")) renderer?.quadsOn = extras.getBoolean("quads")
+        if (extras.containsKey("pulsems")) com.authrec.ui.Pulse.stepMs = extras.getInt("pulsems").toLong()
         if (extras.containsKey("quadsidle")) renderer?.quadsIdle = extras.getBoolean("quadsidle")
         if (extras.containsKey("quadcheck")) renderer?.quadCheck = extras.getBoolean("quadcheck")
         if (extras.containsKey("knock")) renderer?.knock = extras.getInt("knock")
