@@ -1,0 +1,9 @@
+#version 310 es
+// Colour NR's motion counter of one frame at zero, as Renderer writes it before the change test.
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer Motion { uint motion[]; };
+uniform int uSlot;
+void main() {
+    motion[uSlot] = 0u;
+    motion[2 + uSlot] = 0u;
+}

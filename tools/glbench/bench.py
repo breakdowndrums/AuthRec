@@ -5,6 +5,7 @@ ADB = [os.path.expanduser("~/Library/Android/sdk/platform-tools/adb"), "-s", os.
 HERE = os.path.dirname(os.path.abspath(__file__))
 REMOTE = "/sdcard/Android/data/com.authrec/files/glbench"
 W, H = 4096, 3072
+NR_ALPHA = 0.7                  # Renderer's TNR_NORMAL
 FLIPPED = [0, H - 1, 1, -1]     # the encoder's surface has the picture's bottom row first
 
 def adb(*a, **k):
@@ -134,6 +135,56 @@ class Job:
             self.chain("short baked" + exact, ["qPrep", "qView"] + end)
             self.chain("short dials" + exact, ["qPrep", "qDevelopForDials"] + self.pyramid + ["qFinish"] + (["qViewfinderDials", "qScreen"] if tail else []))
         self.chain("short dials exact, any look", ["qPrep", "qDevelopForDialsAny"] + self.pyramid + ["qFinish"])
+        self.unpack = [1 / scale, -low]
+        self.quad_colour = colour
+
+    def nr_ways(self, fast=False, frames=("raw", "raw2", "raw"), noise=(1.3e-3, 4.8e-6)):
+        """Colour NR both ways, as Renderer runs it: the chains "long nr log exact", "short nr log exact", and so for
+        "baked" and "dials": [frames] one after the other from fresh histories, and the last one's picture. The input
+        needs raw2.bin (input.py's second_frame). [noise]: the sensor's, about ISO 2000."""
+        u, g, q, t = self.u, groups, "@QuadShaders.", self.tex
+        t("raw2", "R16UI", W, H, data="raw2.bin")
+        t("blocks", "RGBA16F", W // 4, H // 4)
+        t("keep", "RGBA16F", W // 4, H // 4, linear=True)
+        for k in range(2):
+            t(f"m8{k}", "RGBA16F", W // 4, H // 4)
+            t(f"m16{k}", "RGBA16F", W // 4, H // 4)
+            t(f"h{k}", "RGBA16F", W if fast else W // 2, H if fast else H // 2, linear=True)
+        self.programs.update({
+            "zero": {"cs": f"{HERE}/zero.comp"}, "coarse": {"cs": "@coarseColour"}, "change": {"cs": "@colourChange"},
+            "developNr": {"cs": "@developFast" if fast else "@develop"}, "q_blocks": {"cs": q + "blocks", "red": list(self.red)},
+            "q_unpacked": {"vs": q + "vertex", "fs": q + "unpacked", "red": list(self.red)},
+        })
+        yes = {True: "true", False: "false"}
+        for name, on_log, dials in (("log", True, False), ("baked", False, False), ("dials", False, True)):
+            self.programs["q_nr_" + name] = {"cs": f"{q}developNr({self.curve},true,{yes[fast]},{yes[on_log]},{yes[dials]})", "red": list(self.red)}
+        self.pass_("coarse", "coarse", tex={0: "linear"}, img={0: ("blocks", "RGBA16F")}, u={"uRedOffset": list(self.red)}, groups=[g(W // 4), g(H // 4)])
+        self.pass_("qBlocks", "q_blocks", tex={0: "quads"}, img={0: ("blocks", "RGBA16F")}, u={"uUnpack": self.unpack}, groups=[g(W // 4), g(H // 4)])
+        self.pass_("qUnpacked", "q_unpacked", tex={0: "viewA", 4: "viewB"}, target="enc", u={"uMap": FLIPPED})
+        gain = 1.8      # Renderer's NR_GAIN
+        ways = {}
+        for f, raw in enumerate(frames):
+            slot, hr, hw = f & 1, f"h{1 - (f & 1)}", f"h{f & 1}"
+            nr = {"uTnr": 1 if f else 2, "uTnrAlpha": NR_ALPHA, "uNoise": [noise[0] * gain, noise[1] * gain * gain], "uSlot": slot, "uWindows": float(W // 4 * (H // 4))}
+            self.pass_(f"zero{f}", "zero", ssbo={0: "motion"}, u={"uSlot": slot}, groups=[1, 1])
+            self.pass_(f"change{f}", "change", tex={0: "blocks", 1: "shading", 2: f"m8{1 - slot}", 3: f"m16{1 - slot}"},
+                       img={0: (f"m8{slot}", "RGBA16F"), 1: (f"m16{slot}", "RGBA16F"), 2: ("keep", "RGBA16F")}, ssbo={0: "motion"},
+                       u={"uWb": u["uWb"], "uNoiseRaw": list(noise), "uFresh": 0 if f else 1, "uSlot": slot, "uRawSize": [W, H]}, groups=[g(W // 4), g(H // 4)])
+            pre = {**{k: u[k] for k in ("uBlack", "uWhite", "uWb")}, "uRedOffset": list(self.red)}
+            self.pass_(f"prepFix{f}", "prepFix", tex={0: raw, 1: "shading"}, img={0: ("linear", "R32F")}, u=pre, groups=[g(W // 2), g(H // 2)])
+            self.passes[f"qPrep{f}"] = {**self.passes["qPrep"], "tex": {"0": raw, "1": "shading"}}
+            for name, on_log, dials in (("log", 1, False), ("baked", 0, False), ("dials", 0, True)):
+                self.pass_(f"nr {name}{f}", "developNr", tex={0: "linear", 1: "lut", 2: hr, 3: "keep"},
+                           img={0: ("view", "RGBA16F"), 1: ("log", "RGBA16F"), 2: (hw, "RGBA16F")}, ssbo={0: "motion"},
+                           u={**self.look, **self.colour, **nr, "uStill": 0, "uTnrOnLog": on_log, "uWriteLog": on_log, "uWriteView": 1 - on_log}, groups=[g(W), g(H)])
+                img = {0: ("viewA", "RGBA32UI"), 1: ("viewB", "RGBA16F"), 2: (hw, "RGBA16F"), **({3: ("l0", "RGBA16F")} if dials else {})}
+                self.pass_(f"qNr {name}{f}", "q_nr_" + name, tex={0: "quads", 1: "lut", 2: hr, 3: "keep"}, img=img, ssbo={0: "motion"},
+                           u={**self.look, **self.quad_colour, **nr, "uUnpack": self.unpack, "uDehaze": self.dials[2]}, groups=[g(W // 2, 8), g(H // 2, 8)])
+                ways.setdefault("long nr " + name, []).extend([f"zero{f}", f"prepFix{f}", "coarse", f"change{f}", f"nr {name}{f}"])
+                ways.setdefault("short nr " + name, []).extend([f"zero{f}", f"qPrep{f}", "qBlocks", f"change{f}", f"qNr {name}{f}"])
+        ends = {"long nr log": ["copyLog"], "long nr baked": ["copyBaked"], "long nr dials": self.dialPasses + ["copyDials"],
+                "short nr log": ["qUnpacked"], "short nr baked": ["qUnpacked"], "short nr dials": self.pyramid + ["qFinish"]}
+        for name, passes in ways.items(): self.chain(name + " exact", passes + ends[name])
 
     def tex(self, name, fmt, w, h, **k):
         k.pop("upload", None)

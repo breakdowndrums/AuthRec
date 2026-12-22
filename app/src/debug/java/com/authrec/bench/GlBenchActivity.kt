@@ -49,9 +49,9 @@ class GlBenchActivity : Activity() {
                 android.util.Log.e("GLBENCH", "job failed", t)
                 out.appendText("FAILED ${t.message}\n")
             }
+            busy = false // before the word bench.py waits for: it sends the next job at once
             out.appendText("DONE\n")
             android.util.Log.i("GLBENCH", "DONE $job")
-            busy = false
         }
     }
 

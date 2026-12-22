@@ -5,6 +5,7 @@ Without a RAW: a synthetic 4096x3072 Bayer frame (14 bit, noise as at ISO 1600, 
 what the pipeline's corner cases need: gradients over 10 stops, 1/f texture, thin lines and edges at all
 angles, a zone plate, saturated patches, clipped lights (white and coloured) and hot / dead pixels.
 With one: a frame `cmd=refshot` saved. Writes raw.bin, shading.bin, lut.bin and uniforms.json.
+Colour NR takes a second frame, raw2.bin (second_frame; check.py makes it when it's missing).
 """
 import json, sys
 import numpy as np
@@ -79,6 +80,23 @@ def scene(rng):
         img[y0:y1, x0:x1] += s[..., None] * c
     return img
 
+def second_frame(folder):
+    """raw2.bin: what the camera might see next. Other noise all over, the middle third moved 6 pixels to the side,
+    the right quarter brighter by 10 %, and squares of the left quarter in another colour."""
+    u = json.load(open(f"{folder}/uniforms.json"))
+    raw = np.fromfile(f"{folder}/raw.bin", "<u2").reshape(H, W)
+    b = np.empty((H, W), np.float32)
+    for i in range(4): b[i // 2::2, i % 2::2] = u["uBlack"][i]
+    v = (raw - b) / (u["uWhite"] - b)
+    v[H // 3:2 * H // 3] = np.roll(v[H // 3:2 * H // 3], 6, 1)
+    v[:, 3 * W // 4:] *= 1.1
+    y, x = np.mgrid[0:H, 0:W]
+    swap = (x < W // 4) & ((x // 96 + y // 96) % 3 == 0) & ((y & 1) != (x & 1))    # two of a quad's four sites
+    v[swap] *= 0.6
+    s, o = 2000 * 6.6e-7, 2000 ** 2 * 1.2e-12
+    v += np.random.default_rng(2).standard_normal((H, W)).astype(np.float32) * np.sqrt(np.maximum(v, 0) * s + o)
+    np.clip(np.round(v * (u["uWhite"] - b) + b), 0, u["uWhite"]).astype("<u2").tofile(f"{folder}/raw2.bin")
+
 def main():
     out, cube = sys.argv[1], sys.argv[2]
     rng = np.random.default_rng(1222)
@@ -129,4 +147,4 @@ def main():
     }, open(f"{out}/uniforms.json", "w"), indent=1)
     print("raw", raw.min(), raw.max(), "clipped %.2f %%" % (100 * (raw >= white).mean()), "lut", size)
 
-main()
+if __name__ == "__main__": main()
