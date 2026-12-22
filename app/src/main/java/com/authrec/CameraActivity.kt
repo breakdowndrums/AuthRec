@@ -2587,6 +2587,7 @@ class CameraActivity : Activity() {
         restartPipeline()
         // The lens didn't come up (no camera, no renderer): the clip ends with what it has.
         pendingHandover?.let {
+            it.drop()
             pendingHandover = null
             endRecordingWithoutRenderer("Stopped: the ${l.label} lens couldn't be opened")
         }

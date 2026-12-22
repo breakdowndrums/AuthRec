@@ -1122,7 +1122,7 @@ class Renderer(
 
     /** The encoder's surface made ours and a [Recording] around it (GL thread; throws when the surface can't be had). */
     private fun openRecording(recorder: Recorder, fps: Int, bakeLut: Boolean, outW: Int, outH: Int, crop: FloatArray,
-                              onFailed: (String) -> Unit): Recording {
+                              onFailed: (String) -> Unit, from: Handover? = null): Recording {
         val tenBit = recorder.config.codec.tenBit
         // The main context draws into the encoder too when its config fits (the usual case,
         // see EglCore); a second, shared context only after a bit-depth change it doesn't fit.
@@ -1135,7 +1135,11 @@ class Renderer(
             error("no ${if (tenBit) "10" else "8"}-bit recordable EGL config")
         }
         val ctx = if (direct) egl.mainContext else egl.createContext(config, egl.mainContext)
-        val surface = runCatching { egl.createWindowSurface(recorder.inputSurface, config) }
+        val moved = from?.let { h ->
+            if (!direct) h.drop()
+            h.surface?.take(egl).also { egl.makeCurrent(windowSurface) }
+        }
+        val surface = moved ?: runCatching { egl.createWindowSurface(recorder.inputSurface, config) }
             .onFailure { if (!direct) egl.destroyContext(ctx) }.getOrThrow()
         if (!direct) EventLog.log("Recording through a second GL context (${if (tenBit) 10 else 8}-bit recording, " +
             "${egl.recordableBits}-bit main config)")
@@ -1161,13 +1165,18 @@ class Renderer(
      * A recording taken off one lens's renderer mid-clip for the next lens's to carry on: the
      * encoder and the file stay as they are, only the frames' source changes. Frames keep their
      * place in time (the lens change shows as the last frame held for as long as the camera took).
+     * [drop] it if no renderer gets to.
      */
     class Handover internal constructor(
         internal val from: Recording,
         /** The last frame's time on the clip's first lens's clock, and when it was (elapsedRealtimeNanos). */
         internal val lastTimestamp: Long,
         internal val lastWallNs: Long,
-    )
+        /** The encoder's surface with its buffers, unless that was a second context's. */
+        internal val surface: EglCore.Moving?,
+    ) {
+        fun drop() { surface?.drop() }
+    }
 
     /**
      * Stops feeding the encoder without ending the clip and hands the recording over (null when
@@ -1186,9 +1195,12 @@ class Renderer(
                 val rec = recording
                 if (!gaveUp && !released && rec != null && !rec.failed && !rec.preroll && rec.originNs >= 0 && rec.lastTimestamp >= 0) {
                     egl.makeCurrent(EGL14.EGL_NO_SURFACE)
-                    egl.destroySurface(rec.surface)
-                    if (rec.ownContext) egl.destroyContext(rec.context)
-                    handover = Handover(rec, rec.lastTimestamp, rec.lastWallNs)
+                    val moving = if (rec.ownContext) null else egl.Moving(rec.surface)
+                    if (moving == null) {
+                        egl.destroySurface(rec.surface)
+                        egl.destroyContext(rec.context)
+                    }
+                    handover = Handover(rec, rec.lastTimestamp, rec.lastWallNs, moving)
                     recording = null
                     releaseScaled()
                     recFinish?.release()
@@ -1211,20 +1223,24 @@ class Renderer(
      * 2.6x is 4080 wide to the 1x's 4096: twelve rows go) and scaled to its size.
      */
     fun resumeRecording(h: Handover, onFailed: (String) -> Unit) = handler.post {
-        if (released) return@post onFailed("camera closed")
+        if (released) {
+            h.drop()
+            return@post onFailed("camera closed")
+        }
         try {
             val from = h.from
             val want = from.outW.toFloat() / from.outH
             val have = w.toFloat() / this@Renderer.h
             val crop = if (have > want) (want / have).let { floatArrayOf((1f - it) / 2f, 0f, it, 1f) }
                 else (have / want).let { floatArrayOf(0f, (1f - it) / 2f, 1f, it) }
-            openRecording(from.recorder, (1_000_000_000L / from.frameNs).toInt(), from.bakeLut, from.outW, from.outH, crop, onFailed).apply {
+            openRecording(from.recorder, (1_000_000_000L / from.frameNs).toInt(), from.bakeLut, from.outW, from.outH, crop, onFailed, h).apply {
                 carryOn(from)
                 clockOffsetNs = from.clockOffsetNs
                 resumed = h
             }
             compileQuads()
         } catch (e: Exception) {
+            h.drop()
             onFailed(e.message ?: e.javaClass.simpleName)
         }
     }
