@@ -1630,9 +1630,33 @@ class CameraActivity : Activity() {
         } else {
             softAf?.cancel()
             // Manual focus starts where focus is now.
-            val d = if (soft) capture.focusDiopters else camera?.latestMeta?.focusDiopters ?: 0f
-            setCapture(capture.copy(af = AfMode.MANUAL, focusDiopters = d, focusPoint = null))
+            if (soft) setCapture(capture.copy(af = AfMode.MANUAL, focusPoint = null)) else holdFocus()
         }
+    }
+
+    /** By how much each lens in use so far reports itself nearer than it was asked to focus ([holdFocus]). */
+    private val reportsNearer = mutableMapOf<String, Float>()
+
+    /**
+     * Manual focus where the phone's autofocus has the lens now. Asked for the distance it reports, a
+     * lens can go elsewhere: the X14's telephoto reports 0.1 to 0.3 diopters more than it's asked for,
+     * by itself and through its combined camera (up to 10 pixels of blur; 2026-12-22). So once it's
+     * there, it's asked again for as much less.
+     */
+    private fun holdFocus() {
+        val cam = camera
+        val lens = lenses.getOrNull(lensIndex)?.key
+        val at = cam?.latestMeta?.focusDiopters ?: 0f
+        val asked = (at - (reportsNearer[lens] ?: 0f)).coerceAtLeast(0f)
+        setCapture(capture.copy(af = AfMode.MANUAL, focusDiopters = asked, focusPoint = null))
+        if (cam == null || lens == null) return
+        info.postDelayed({
+            if (camera !== cam || capture.af != AfMode.MANUAL || capture.focusDiopters != asked) return@postDelayed // the user has moved it
+            val now = cam.latestMeta?.focusDiopters ?: return@postDelayed
+            if (abs(now - at) !in 0.03f..0.5f) return@postDelayed // (more than that is no such offset)
+            reportsNearer[lens] = now - asked
+            setCapture(capture.copy(focusDiopters = (asked - (now - at)).coerceAtLeast(0f)))
+        }, 400)
     }
 
     /** After switching lenses: focus modes and tap points don't carry over between lenses. */
