@@ -2748,7 +2748,10 @@ class CameraActivity : Activity() {
         // Only failures where this layout was actually tried count against it: an open refused
         // while the camera service restarts (IN_USE, disconnected: realme GT ME after its HAL
         // crashed) stepped a working layout down.
-        if (noFrames && cam.layoutTried) layoutFailures++
+        if (noFrames && cam.layoutTried) {
+            layoutFailures++
+            cam.layoutFailed()
+        }
         if (noFrames && cam.layoutTried && layoutFailures % 2 == 0 && sessionVariant < cam.lastVariant) {
             sessionVariant++
             layoutFailures = 0
@@ -4361,6 +4364,7 @@ class CameraActivity : Activity() {
         extras.getString("lens")?.let { key ->
             lenses.indexOfFirst { it.key == key }.takeIf { it >= 0 && it != lensIndex && recorder == null }?.let { switchLens(it) }
         }
+        if (extras.containsKey("rawmark")) com.authrec.camera.RawMark.off = !extras.getBoolean("rawmark")
         // Debug: force a session layout (see RawCamera.variant) on the current lens.
         if (extras.containsKey("layout") && recorder == null) {
             sessionVariant = extras.getInt("layout").coerceIn(0, 2)

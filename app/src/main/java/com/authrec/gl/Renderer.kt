@@ -1034,10 +1034,22 @@ class Renderer(
 
     fun detachSurface() = post { releaseWindowSurface() }
 
-    /** Called from the camera thread whenever a RAW frame lands. */
+    /** Called from the camera thread whenever a RAW frame lands, and on every capture result. */
     fun onFrameAvailable() {
+        synchronized(arrived) {
+            if (released) return
+            while (true) arrived.addLast(acquireNext() ?: break)
+        }
         if (frameQueued.compareAndSet(false, true)) post { renderFrames() }
     }
+
+    /**
+     * Frames out of the reader but not yet with [fillPending]: taken out as they land, not when the GL thread gets
+     * to them. The camera service lets only the newest frame wait in a reader the GPU reads from too (camera.RawMark
+     * makes ours one; "Forcing asynchronous mode for stream"), and whatever held this thread up for 60 ms cost a
+     * clip a frame, 210 ms cost it five; taken out at once none (X14, 2026-12-22).
+     */
+    private val arrived = ArrayDeque<Image>()
 
     /** null shows the plain log image. */
     fun setLut(lut: CubeLut?) {
@@ -1281,6 +1293,10 @@ class Renderer(
             if (trialsOnce.isInitialized()) trials.end()
             pending.forEach { it.close() }
             pending.clear()
+            synchronized(arrived) {
+                arrived.forEach { it.close() }
+                arrived.clear()
+            }
             recording?.takeIf { !it.failed }?.let {
                 egl.destroySurface(it.surface)
                 if (it.ownContext) egl.destroyContext(it.context)
@@ -1506,11 +1522,11 @@ class Renderer(
         val limit = if (rec != null) MAX_PENDING_RECORDING else MAX_PENDING
         while (true) {
             if (pending.size < limit) {
-                pending.addLast(acquireNext() ?: return)
+                pending.addLast(nextArrived() ?: return)
                 continue
             }
             if (rec == null) return
-            val next = acquireNext() ?: return
+            val next = nextArrived() ?: return
             pending.removeFirst().close()
             if (!rec.preroll) rec.skipped++
             pending.addLast(next)
@@ -1535,6 +1551,8 @@ class Renderer(
         if (pending.any { it.timestamp > ts && metaArrived(it.timestamp) }) return true
         return sensor.timestampsAreBoottime && SystemClock.elapsedRealtimeNanos() - ts > frameNs * (2 * room + 1) / 2
     }
+
+    private fun nextArrived(): Image? = synchronized(arrived) { arrived.removeFirstOrNull() }
 
     /** acquireNextImage throws instead of returning null when all buffers are held; treat both as "none". */
     private fun acquireNext(): Image? = try {

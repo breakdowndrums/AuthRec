@@ -147,6 +147,11 @@ class RawCamera(
     val reader: ImageReader
     private val metering: ImageReader?
 
+    private val rawMark: RawMark
+
+    /** This session layout failed before its first frame: the next try is a more careful one. */
+    fun layoutFailed() = rawMark.fails()
+
     /** Most conservative [variant] this lens can use. */
     val lastVariant get() = if (zoomRouted || lens?.logicalStream == true) 1 else 2
 
@@ -175,6 +180,7 @@ class RawCamera(
         if (metaLookups < 90) {
             metaLookups++
             if (exact != null) metaMatched++
+            if (metaLookups == 90) rawMark.works()
             if (metaLookups == 90) EventLog.log("${lens?.key ?: info.cameraId}: $metaMatched of 90 frames matched their metadata by timestamp")
         }
         return exact ?: latestMeta
@@ -296,7 +302,14 @@ class RawCamera(
         // any, and they must come out of the reader's share, not the camera's. 12: beside those and
         // one coming in, up to 3 the GPU is still reading (RawBuffers). Buffers are only
         // allocated when a backlog needs them (25 MB each at 4K).
-        reader = ImageReader.newInstance(size.width, size.height, ImageFormat.RAW_SENSOR, 12)
+        rawMark = RawMark(context, lens?.key ?: id, wanted = variant == 0)
+        reader = try {
+            ImageReader.newInstance(size.width, size.height, ImageFormat.RAW_SENSOR, 12, rawMark.usage)
+        } catch (e: RuntimeException) { // Android promises only the CPU's use for RAW
+            if (!rawMark.used) throw e
+            rawMark.fails()
+            ImageReader.newInstance(size.width, size.height, ImageFormat.RAW_SENSOR, 12)
+        }
 
         // A small processed stream nobody looks at: on some lenses (Xiaomi's front and hidden
         // telephoto) the ISP only runs auto exposure / white balance while it has processed
@@ -392,7 +405,7 @@ class RawCamera(
             output(reader.surface),
             metering?.let { if (zoomRouted || lens?.logicalStream == true) OutputConfiguration(it.surface) else output(it.surface) },
         )
-        val layout = "RAW ${info.size.width}x${info.size.height}${lens?.physicalId?.let { " (physical $it)" } ?: ""}" +
+        val layout = "RAW ${info.size.width}x${info.size.height}${lens?.physicalId?.let { " (physical $it)" } ?: ""}${if (rawMark.used) " (also the GPU's)" else ""}" +
             (metering?.let { " + YUV ${it.width}x${it.height}" } ?: " only")
         // Some lens routes are rejected by the HAL with an exception rather than onConfigureFailed.
         try {
