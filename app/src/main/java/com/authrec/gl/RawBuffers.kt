@@ -10,7 +10,9 @@ import java.nio.ByteBuffer
  * 25 MB a frame at 4K: 17 ms of CPU time on the X14 at its low clocks, spread over the GL thread and four of
  * the driver's. In return a frame's Image stays open until the GPU has read it ([take], [given]), so
  * the reader needs room for [MOST] more, and the GPU reads rows instead of tiles, more slowly where
- * a pass needs several rows at once: for passes that read the RAW once. GL thread, main context.
+ * a pass needs several rows at once: for passes that read the RAW once. And only where the driver
+ * can: rows of 4080 pixels (8160 bytes, no multiple of 64; the X14's 0.6x and 2.6x) it copies itself at the
+ * first draw, 10 ms on the GL thread, so Renderer times both ways first. GL thread, main context.
  */
 internal class RawBuffers(private val w: Int, private val h: Int) {
 

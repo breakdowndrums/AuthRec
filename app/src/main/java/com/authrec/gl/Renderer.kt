@@ -1968,9 +1968,12 @@ class Renderer(
     private var rawBuffers: RawBuffers? = null
     /** What this frame's RAW is read from: rawTex, or [rawBuffers]' texture over the camera's own buffer. */
     private var rawSource = 0
-    /** Whether the GPU reads the camera's buffers right, once known on this phone, and the frames looked at so far. */
+    /** Whether the GPU reads the camera's buffers right and sooner than a copy, once known on this phone, and the frames looked at so far. */
     private var rawVerdict: Boolean? = null
     private var rawTried = 0
+    /** When this frame's RAW came to hand, and the least a frame took from there to its first pass drawn, ns: with a copy, without. */
+    private var rawCame = 0L
+    private val rawTook = longArrayOf(Long.MAX_VALUE, Long.MAX_VALUE)
 
     /**
      * The frame's RAW for the GPU; [image] is closed here, or by [rawBuffers] when the GPU is done with it.
@@ -1978,6 +1981,7 @@ class Renderer(
      * passes read it more than once, and the GPU is what they're short of.
      */
     private fun takeRaw(image: Image) {
+        rawCame = System.nanoTime()
         rawSource = rawTex
         if (quadFrame && !rawCopy && !quadCheck && knockNow and (1 or KNOCK_RAW_COPY) == 0 && readsCameraBuffers()) {
             val tex = rawBuffers?.take(image) ?: 0
@@ -2002,20 +2006,38 @@ class Renderer(
         if (rawVerdict == null) quadStore?.takeIf { it.contains(rawKey()) }?.let { rawVerdict = it.getBoolean(rawKey(), false) }
         if (rawVerdict == false) return false
         if (rawBuffers == null) rawBuffers = RawBuffers.of(w, h) ?: return false.also { rawVerdict = false }
-        return rawVerdict == true
+        return rawVerdict ?: (recording == null && rawTried >= RAW_TRIES * 2)
     }
 
     /** Of the driver and the lens's RAW size, like [quadKey]. */
-    private fun rawKey() = quadBuild + "RAW ${w}x$h"
+    private fun rawKey() = quadBuild + "camera RAW ${w}x$h"
 
-    /** Between clips on a phone (driver) that hasn't used them yet: the camera's buffer against the copy just made of it, for as many frames as the reader goes round its buffers more than once. */
+    /**
+     * Between clips on a phone (driver) that hasn't used the camera's buffers yet, for a RAW of this size: [RAW_TRIES]
+     * frames copied and timed, as many (the reader goes round its buffers more than once) where the
+     * buffer has to hold what the copy just made of it does, as many not copied and timed ([rawHanded]).
+     */
     private fun tryCameraBuffer(image: Image) {
-        val same = runCatching { rawBuffers?.same(image, rawTex) == true }.getOrElse { false }
-        rawTried++
-        if (same && rawTried < RAW_TRIES) return
-        rawVerdict = same
-        quadStore?.edit()?.putBoolean(rawKey(), same)?.apply()
-        EventLog.log("The camera's buffers as textures: " + if (same) "the same RAW in $rawTried frames, no copies from now on" else "not here (frame $rawTried), RAW is copied")
+        if (rawTried < RAW_TRIES || rawTried >= RAW_TRIES * 2) return
+        if (runCatching { rawBuffers?.same(image, rawTex) == true }.getOrElse { false }) rawTried++ else rawDecided(false, "not here (frame ${rawTried - RAW_TRIES + 1})")
+        rawCame = 0L
+    }
+
+    /** This frame's first pass is drawn: what came before it counts to the way its RAW was handed over. */
+    private fun rawHanded() {
+        if (rawVerdict != null || recording != null || rawBuffers == null || rawCame == 0L) return
+        val way = if (rawSource == rawTex) 0 else 1
+        if (way == 0 && rawTried >= RAW_TRIES) return // rawcopy, quadcheck, a knock
+        rawTook[way] = min(rawTook[way], System.nanoTime() - rawCame)
+        if (++rawTried < RAW_TRIES * 3) return
+        // On a par it still pays: a copy keeps other threads busy too.
+        rawDecided(rawTook[1] < rawTook[0] * 1.25, "the same RAW, %.1f ms a frame, copied %.1f".format(rawTook[1] / 1e6, rawTook[0] / 1e6))
+    }
+
+    private fun rawDecided(used: Boolean, why: String) {
+        rawVerdict = used
+        quadStore?.edit()?.putBoolean(rawKey(), used)?.apply()
+        EventLog.log("The camera's buffers as textures (${w}x$h): $why: " + if (used) "no copies from now on" else "RAW is copied")
     }
 
     private var strideLogged = false
@@ -2181,6 +2203,7 @@ class Renderer(
         quadWhole = false
         if (knockNow and 2 == 0) quadPrep(q, meta, prepWb)
         if (rawSource != rawTex) rawBuffers?.given() // nothing after this reads it
+        rawHanded()
         stage(2)
         if (dials != null) {
             if (knockNow and 8 == 0) if (rec == null) q.measure(colour, dials) else q.developForDials(colour, dials)
