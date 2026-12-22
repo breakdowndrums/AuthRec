@@ -1,8 +1,8 @@
 package com.authrec.gl
 
 /**
- * The shaders of a full-size recording's shorter way through the GPU ([QuadPath]), for clips
- * without colour NR. What a 4K frame cost before was mostly memory traffic: a 50 MB mosaic in 32-bit
+ * The shaders of a full-size recording's shorter way through the GPU ([QuadPath]).
+ * What a 4K frame cost before was mostly memory traffic: a 50 MB mosaic in 32-bit
  * floats, a 100 MB view and, with the dials, another 100 MB finished view, each written by one pass
  * to be read by the next (about 1 GB a frame with a look, Texture, Clarity and Dehaze baked). Here:
  * - the prepared RAW is one 16-bit image of 2×2 quads, 25 MB, and a pixel's demosaic reads 6 of its
@@ -149,10 +149,13 @@ internal object QuadShaders {
         }
     """.trimIndent() + "\n"
 
-    /** The same for a quad's four pixels at once, from 3×3 quads: channel by channel, in the quads' own order. */
+    /**
+     * The same for a quad's four pixels at once, from 3×3 quads: channel by channel, in the quads' own
+     * order; [smoothed]: each one's 3×3 brightness for colour NR (mhc's a), still packed.
+     */
     private val mhcQuad = """
         #define Q(x, y) textureLodOffset(uQuads, uv, 0.0, ivec2(x, y) * TOWARD)
-        void demosaic(vec2 uv, out vec4 r, out vec4 g, out vec4 b) {
+        void demosaic(vec2 uv, out vec4 r, out vec4 g, out vec4 b, out vec4 smoothed) {
             vec4 q = Q(0, 0), l = Q(-1, 0), o = Q(1, 0), u = Q(0, -1), d = Q(0, 1);
             float ul = Q(-1, -1).w, ur = Q(1, -1).z, dl = Q(-1, 1).y, dr = Q(1, 1).x;
             vec4 h2 = l + o, v2 = u + d;
@@ -169,6 +172,7 @@ internal object QuadShaders {
             r = vec4(q.x, beside.x, above.y, across.y);
             g = vec4(green.x, q.y, q.z, green.y);
             b = vec4(across.x, above.x, beside.y, q.w);
+            smoothed = 0.25 * q + 0.125 * (h + v) + 0.0625 * x;
         }
     """.trimIndent() + "\n"
 
@@ -213,8 +217,8 @@ internal object QuadShaders {
     """.trimIndent() + "\n" + log + PipelineShaders.viewCommon + mhcQuad + measure + """
         void main() {
             ivec2 o = ivec2(gl_GlobalInvocationID.xy);
-            vec4 r, g, b;
-            demosaic((vec2(o) + 0.5) / vec2(textureSize(uQuads, 0)), r, g, b);
+            vec4 r, g, b, smoothed;
+            demosaic((vec2(o) + 0.5) / vec2(textureSize(uQuads, 0)), r, g, b, smoothed);
             vec3 c0 = viewOf(logOf(vec3(r.x, g.x, b.x))), c1 = viewOf(logOf(vec3(r.y, g.y, b.y)));
             vec3 c2 = viewOf(logOf(vec3(r.z, g.z, b.z))), c3 = viewOf(logOf(vec3(r.w, g.w, b.w)));
             imageStore(uOutA, o, uvec4(packHalf2x16(c0.rg), packHalf2x16(vec2(c0.b, c1.r)), packHalf2x16(c1.gb), packHalf2x16(c2.rg)));
@@ -229,8 +233,10 @@ internal object QuadShaders {
      * tone balance or strength left to do here). The same picture; on the X14 this pass takes 0.58×
      * the time with the curve known and 0.49× with both. In the passes that are drawn it changes nothing.
      */
-    fun developForDials(curve: Int, oneTable: Boolean): String {
-        var source = fix(developForDials, "int uCurve", "$curve")
+    fun developForDials(curve: Int, oneTable: Boolean) = written(developForDials, curve, oneTable)
+
+    private fun written(develop: String, curve: Int, oneTable: Boolean): String {
+        var source = fix(develop, "int uCurve", "$curve")
         if (oneTable) for ((name, value) in listOf("bool uUseLut" to "true", "bool uLutConvert" to "false", "bool uTone" to "false",
             "float uLutStrength" to "1.0")) source = fix(source, name, value)
         return source
@@ -239,6 +245,187 @@ internal object QuadShaders {
     private fun fix(source: String, uniform: String, value: String): String {
         check("uniform $uniform;" in source) { "no uniform $uniform" }
         return source.replace("uniform $uniform;", "const $uniform = $value;")
+    }
+
+    /** [PipelineShaders.coarseColour] from the quads: the mean colour of each 4×4 block of the RAW. */
+    val blocks = HEAD.trimIndent() + "\n" + """
+        layout(local_size_x = 16, local_size_y = 16) in;
+        layout(binding = 0) uniform highp sampler2D uQuads;
+        layout(rgba16f, binding = 0) writeonly uniform highp image2D uOut;
+        uniform vec2 uUnpack;   // a quad's value * x + y is the prepared RAW's
+        void main() {
+            ivec2 o = ivec2(gl_GlobalInvocationID.xy), q = o * 2;
+            if (any(greaterThanEqual(o, textureSize(uQuads, 0) / 2))) return;
+            vec4 m = 0.25 * (texelFetch(uQuads, q, 0) + texelFetch(uQuads, q + ivec2(1, 0), 0) + texelFetch(uQuads, q + ivec2(0, 1), 0) + texelFetch(uQuads, q + 1, 0));
+            m = m * uUnpack.x + uUnpack.y;
+            imageStore(uOut, o, vec4(m.x, 0.5 * (m.y + m.z), m.w, 1.0));
+        }
+    """.trimIndent()
+
+    /**
+     * Develop with colour NR, a quad per thread, into the packed view of [developForDials] (or the packed log): the
+     * maths of [PipelineShaders]' qualityNr and fastNr step by step, whose notes say what it does and
+     * why. A quad's four pixels sit in one thread here, and the history has one colour a quad: Quality
+     * shares only the colours its neighbours need, and waits for them once instead of twice.
+     */
+    private val developNr = HEAD.trimIndent() + "\n" + """
+        // 16×16 pixels, as PipelineShaders.DEVELOP_GROUP: Quality's 3×3 neighbourhoods end at the group's edge.
+        layout(local_size_x = 8, local_size_y = 8) in;
+        layout(binding = 0) uniform highp sampler2D uQuads;
+        layout(binding = 2) uniform highp sampler2D uHistIn;
+        layout(binding = 3) uniform highp sampler2D uChange;
+        layout(std430, binding = 0) readonly buffer Motion { uint motion[]; };
+        layout(rgba32ui, binding = 0) writeonly uniform highp uimage2D uOutA;
+        layout(rgba16f, binding = 1) writeonly uniform highp image2D uOutB;
+        layout(rgba16f, binding = 2) writeonly uniform highp image2D uHistOut;
+        layout(rgba16f, binding = 3) writeonly uniform highp image2D uOutLevel;
+        uniform vec2 uUnpack;
+        uniform float uDehaze;
+        uniform int uTnr;           // 1: on, 2: on and starting over (nothing usable in the history)
+        uniform float uTnrAlpha;
+        uniform vec2 uNoise;
+        uniform int uSlot;
+        uniform float uWindows;
+    """.trimIndent() + "\n" + log + PipelineShaders.viewCommon + mhcQuad + measure + """
+        // Where the quad's four numbers lie in its 2×2 pixels.
+        const vec4 X = vec4(RED.x, 1 - RED.x, RED.x, 1 - RED.x), Y = vec4(RED.y, RED.y, 1 - RED.y, 1 - RED.y);
+
+        /** What colour NR works on: the frame as it's recorded. */
+        vec3 recorded(vec3 cam) {
+        #ifdef ON_LOG
+            return logOf(cam);
+        #else
+            return viewOf(logOf(cam));
+        #endif
+        }
+
+        /** The windows' colour test at each of quad [o]'s pixels: uChange read bilinearly (the four lie between the same four texels). */
+        vec4 windowKeep(ivec2 o) {
+            vec4 g = textureGather(uChange, vec2((o >> 1) + 1) / vec2(textureSize(uChange, 0)));
+            vec4 fx = (float((o.x & 1) * 2) + X + 0.5) * 0.25, fy = (float((o.y & 1) * 2) + Y + 0.5) * 0.25;
+            return mix(mix(vec4(g.w), vec4(g.z), fx), mix(vec4(g.x), vec4(g.y), fx), fy);
+        }
+
+        /** The history's weight where nothing moved: less while the camera does. */
+        float strength() {
+            float excess = float(motion[uSlot]) / (16.0 * uWindows) - 2.0;
+            return uTnrAlpha * (1.0 - 0.7 * smoothstep(1.0, 3.0, excess));
+        }
+
+        void store(ivec2 o, vec3 c0, vec3 c1, vec3 c2, vec3 c3) {
+            imageStore(uOutA, o, uvec4(packHalf2x16(c0.rg), packHalf2x16(vec2(c0.b, c1.r)), packHalf2x16(c1.gb), packHalf2x16(c2.rg)));
+            imageStore(uOutB, o, vec4(c2.b, c3));
+        #ifdef LEVEL
+            // Colours after NR can lie outside 0..1, which finishDown cuts off first.
+            imageStore(uOutLevel, o, 0.25 * (measured(clamp(c0, 0.0, 1.0)) + measured(clamp(c1, 0.0, 1.0)) + measured(clamp(c2, 0.0, 1.0)) + measured(clamp(c3, 0.0, 1.0))));
+        #endif
+        }
+
+        #ifdef FAST
+        vec3 blended(vec2 p, vec3 t, float smoothed, float windowKeep, float alpha) {
+            float luma = dot(t, W709);
+            vec2 cur = vec2(t.r - luma, t.b - luma), col = cur;
+            float bright = smoothed, var = 0.01;
+            if (uTnr == 1) {
+                vec4 h = texture(uHistIn, (p + float(uSlot)) / vec2(textureSize(uHistIn, 0)));
+                float sigma = sqrt(max(smoothed, 0.0) * uNoise.x + uNoise.y);
+                float moved = abs(smoothed - h.b) / max(sigma, 1e-7);
+                float keep = (1.0 - smoothstep(1.0, 2.0, moved)) * windowKeep;
+                vec2 d = cur - h.rg;
+                float len = length(d), lim = 2.0 * sqrt(h.a + 1e-7);
+                vec2 hc = len > lim ? cur - d * (lim / len) : h.rg;
+                float blend = alpha * keep;
+                col = mix(cur, hc, blend);
+                bright = mix(smoothed, h.b, blend);
+                var = len > lim ? min(h.a * 1.01, 1.0) : (keep > 0.5 ? mix(len * len, h.a, 0.9) : h.a);
+            }
+            imageStore(uHistOut, ivec2(p), vec4(col, bright, var));
+            return vec3(luma) + vec3(col.x, -(W709.r * col.x + W709.b * col.y) / W709.g, col.y);
+        }
+
+        void main() {
+            ivec2 o = ivec2(gl_GlobalInvocationID.xy), size = textureSize(uQuads, 0);
+            if (o.x >= size.x || o.y >= size.y) return;
+            vec4 r, g, b, s;
+            demosaic((vec2(o) + 0.5) / vec2(size), r, g, b, s);
+            s = s * uUnpack.x + uUnpack.y;
+            vec4 keep = windowKeep(o);
+            float alpha = strength();
+            vec2 p = vec2(o * 2);
+            store(o, blended(p + vec2(X.x, Y.x), recorded(vec3(r.x, g.x, b.x)), s.x, keep.x, alpha),
+                     blended(p + vec2(X.y, Y.y), recorded(vec3(r.y, g.y, b.y)), s.y, keep.y, alpha),
+                     blended(p + vec2(X.z, Y.z), recorded(vec3(r.z, g.z, b.z)), s.z, keep.z, alpha),
+                     blended(p + vec2(X.w, Y.w), recorded(vec3(r.w, g.w, b.w)), s.w, keep.w, alpha));
+        }
+        #else
+        shared mediump vec3 sColour[256];
+
+        /** Colour [c] blended with the history's at [at], that held to [n] neighbours' mean ± 1 σ ([s1], [s2]: their sum, and their squares'). */
+        vec3 blended(vec3 c, vec3 s1, vec3 s2, float n, vec2 at, float weight) {
+            vec3 mean = s1 / n;
+            vec3 box = sqrt(max(s2 / n - mean * mean, vec3(0.0))) + 0.002;
+            return mix(c, clamp(texture(uHistIn, at).rgb, mean - box, mean + box), weight);
+        }
+
+        void main() {
+            ivec2 o = ivec2(gl_GlobalInvocationID.xy), size = textureSize(uQuads, 0), l = ivec2(gl_LocalInvocationID.xy) * 2;
+            vec4 r, g, b, s;
+            demosaic((vec2(o) + 0.5) / vec2(size), r, g, b, s); // outside the image: clamped reads, not used
+            mediump vec3 t0 = recorded(vec3(r.x, g.x, b.x)), t1 = recorded(vec3(r.y, g.y, b.y));
+            mediump vec3 t2 = recorded(vec3(r.z, g.z, b.z)), t3 = recorded(vec3(r.w, g.w, b.w));
+            float bright = dot(s, vec4(0.25)) * uUnpack.x + uUnpack.y;
+            int at = l.y * 16 + l.x;
+            sColour[at + RED.y * 16 + RED.x] = t0 - dot(t0, W709);
+            sColour[at + RED.y * 16 + 1 - RED.x] = t1 - dot(t1, W709);
+            sColour[at + (1 - RED.y) * 16 + RED.x] = t2 - dot(t2, W709);
+            sColour[at + (1 - RED.y) * 16 + 1 - RED.x] = t3 - dot(t3, W709);
+            memoryBarrierShared();
+            barrier();
+            if (o.x >= size.x || o.y >= size.y) return;
+
+            float l0 = dot(t0, W709), l1 = dot(t1, W709), l2 = dot(t2, W709), l3 = dot(t3, W709);
+            vec3 c0 = t0 - l0, c1 = t1 - l1, c2 = t2 - l2, c3 = t3 - l3;
+            float was = bright;
+            vec4 weight = vec4(0.0);
+            if (uTnr == 1) {
+                was = texelFetch(uHistIn, o, 0).a;
+                float sigma = sqrt(max(bright, 0.0) * uNoise.x + uNoise.y);
+                float moved = abs(bright - was) / max(sigma, 1e-7);
+                weight = strength() * (1.0 - smoothstep(1.0, 2.0, moved)) * windowKeep(o);
+                // The 4×4 pixels around the quad, those outside the group or the image left out: summed
+                // by columns, over the rows about its upper two pixels and about its lower two.
+                vec4 wx = vec4(l.x > 0 ? 1.0 : 0.0, 1.0, 1.0, l.x < 14 && o.x + 1 < size.x ? 1.0 : 0.0);
+                vec4 wy = vec4(l.y > 0 ? 1.0 : 0.0, 1.0, 1.0, l.y < 14 && o.y + 1 < size.y ? 1.0 : 0.0);
+                vec3 a1[4], a2[4], b1[4], b2[4];
+                for (int x = 0; x < 4; x++) {
+                    int column = clamp(l.x - 1 + x, 0, 15);
+                    vec3 above = sColour[max(l.y - 1, 0) * 16 + column] * wy.x, below = sColour[min(l.y + 2, 15) * 16 + column] * wy.w;
+                    vec3 u = sColour[l.y * 16 + column], d = sColour[(l.y + 1) * 16 + column];
+                    vec3 both = u + d, squares = u * u + d * d;
+                    a1[x] = (above + both) * wx[x];
+                    a2[x] = (above * above + squares) * wx[x];
+                    b1[x] = (both + below) * wx[x];
+                    b2[x] = (squares + below * below) * wx[x];
+                }
+                vec3 A1 = a1[1] + a1[2], A2 = a2[1] + a2[2], B1 = b1[1] + b1[2], B2 = b2[1] + b2[2];
+                vec2 n = vec2(wx.x, wx.w) + 2.0, m = vec2(wy.x, wy.w) + 2.0;
+                vec2 texel = 0.5 / vec2(size), p = (vec2(o * 2) + 0.5) * texel;
+                #define ONE(c, x, y, w) blended(c, y == 0 ? A1 + a1[x * 3] : B1 + b1[x * 3], y == 0 ? A2 + a2[x * 3] : B2 + b2[x * 3], n[x] * m[y], p + vec2(x, y) * texel, w)
+                c0 = ONE(c0, RED.x, RED.y, weight.x);
+                c1 = ONE(c1, (1 - RED.x), RED.y, weight.y);
+                c2 = ONE(c2, RED.x, (1 - RED.y), weight.z);
+                c3 = ONE(c3, (1 - RED.x), (1 - RED.y), weight.w);
+            }
+            imageStore(uHistOut, o, vec4(0.25 * (c0 + c1 + c2 + c3), mix(bright, was, dot(weight, vec4(0.25)))));
+            store(o, l0 + c0, l1 + c1, l2 + c2, l3 + c3);
+        }
+        #endif
+    """.trimIndent()
+
+    /** [developNr] for a clip: its log [curve], the look in one table, NR's [fast] variant, [onLog] (or on the view), and the [dials]' level 0 as well. */
+    fun developNr(curve: Int, oneTable: Boolean, fast: Boolean, onLog: Boolean, dials: Boolean): String {
+        val defines = (if (fast) "#define FAST\n" else "") + (if (onLog) "#define ON_LOG\n" else "") + if (dials) "#define LEVEL\n" else ""
+        return written(developNr.replaceFirst("precision highp float;", defines + "precision highp float;"), curve, oneTable)
     }
 
     /**
@@ -305,6 +492,29 @@ internal object QuadShaders {
         }
     """.trimIndent()
 
+    /** [developForDials]' and [developNr]'s packed picture, drawn from. */
+    private const val PACKED = """
+        layout(binding = 0) uniform highp usampler2D uViewA;
+        layout(binding = 4) uniform highp sampler2D uViewB;
+        uniform ivec4 uMap;
+        layout(location = 0) out highp vec4 oColour;
+        vec3 viewAt(ivec2 p) {
+            uvec4 a = texelFetch(uViewA, p >> 1, 0);
+            vec4 b = texelFetch(uViewB, p >> 1, 0);
+            ivec2 site = (p & 1) ^ RED;
+            if (site.y == 0) return site.x == 0 ? vec3(unpackHalf2x16(a.x), unpackHalf2x16(a.y).x) : vec3(unpackHalf2x16(a.y).y, unpackHalf2x16(a.z));
+            return site.x == 0 ? vec3(unpackHalf2x16(a.w), b.x) : b.yzw;
+        }
+    """
+
+    /** The packed picture as it is: a clip with colour NR and no dials. */
+    val unpacked = HEAD.trimIndent() + "\n" + PACKED.trimIndent() + "\n" +
+        "void main() { oColour = vec4(viewAt(uMap.xy + uMap.zw * ivec2(gl_FragCoord.xy)), 1.0); }\n"
+
+    /** The view of a packed log: a still from a clip that records log with colour NR. */
+    val unpackedView = HEAD.trimIndent() + "\n" + PACKED.trimIndent() + "\n" + log + PipelineShaders.viewCommon +
+        "void main() { oColour = vec4(viewOf(viewAt(uMap.xy + uMap.zw * ivec2(gl_FragCoord.xy))), 1.0); }\n"
+
     private const val PYRAMID = """
         layout(binding = 5) uniform highp sampler2D uL0;
         layout(binding = 6) uniform highp sampler2D uL1;
@@ -320,19 +530,8 @@ internal object QuadShaders {
      * (0.89×). Their eight reads are nearly half of this pass; read bilinearly the picture came out
      * up to 11 codes off, and made at half size first it was no faster.
      */
-    val finish = HEAD.trimIndent() + "\n" + """
-        layout(binding = 0) uniform highp usampler2D uViewA;
-        layout(binding = 4) uniform highp sampler2D uViewB;
-        uniform ivec4 uMap;
-        layout(location = 0) out highp vec4 oColour;
-    """.trimIndent() + "\n" + PYRAMID.trimIndent() + "\n" + PipelineShaders.FINISH_COMMON.trimIndent() + "\n" + PipelineShaders.DIALS.trimIndent() + "\n" + """
-        vec3 viewAt(ivec2 p) {
-            uvec4 a = texelFetch(uViewA, p >> 1, 0);
-            vec4 b = texelFetch(uViewB, p >> 1, 0);
-            ivec2 site = (p & 1) ^ RED;
-            if (site.y == 0) return site.x == 0 ? vec3(unpackHalf2x16(a.x), unpackHalf2x16(a.y).x) : vec3(unpackHalf2x16(a.y).y, unpackHalf2x16(a.z));
-            return site.x == 0 ? vec3(unpackHalf2x16(a.w), b.x) : b.yzw;
-        }
+    val finish = HEAD.trimIndent() + "\n" + PACKED.trimIndent() + "\n" + PYRAMID.trimIndent() + "\n" +
+        PipelineShaders.FINISH_COMMON.trimIndent() + "\n" + PipelineShaders.DIALS.trimIndent() + "\n" + """
         void main() {
             ivec2 p = uMap.xy + uMap.zw * ivec2(gl_FragCoord.xy);
             vec2 uv = (vec2(p) + 0.5) / vec2(textureSize(uL0, 0) * 2);
@@ -367,15 +566,26 @@ internal object QuadShaders {
         layout(location = 0) out highp vec4 oColour;
         uniform vec2 uSize;     // the target's
         uniform bool uDials;
+        // In a clip with colour NR its history has this frame's colours already: 1 Quality's, 2 Fast's (0: none).
+        layout(binding = 2) uniform highp sampler2D uHist;
+        uniform int uNr;
+        uniform bool uNrOnLog;
     """.trimIndent() + "\n" + PYRAMID.trimIndent() + "\n" + log + PipelineShaders.viewCommon +
         PipelineShaders.FINISH_COMMON.trimIndent() + "\n" + PipelineShaders.DIALS.trimIndent() + "\n" + """
+        vec3 denoised(vec3 c, vec2 uv) {
+            vec3 h = texture(uHist, uv).rgb;
+            return dot(c, W709) + (uNr == 1 ? h : vec3(h.r, -(W709.r * h.r + W709.b * h.g) / W709.g, h.g));
+        }
         void main() {
             vec2 uv = gl_FragCoord.xy / uSize;
             vec4 q = texture(uQuads, uv);
-            vec3 c = viewOf(logOf(vec3(q.x, 0.5 * (q.y + q.z), q.w)));
+            vec3 c = logOf(vec3(q.x, 0.5 * (q.y + q.z), q.w));
+            if (uNr != 0 && uNrOnLog) c = denoised(c, uv);
+            c = viewOf(c);
+            if (uNr != 0 && !uNrOnLog) c = denoised(c, uv);
             if (uDials) {
                 vec4 coarse = texture(uCoarse, uv);
-                c = dials(c, texture(uL0, uv).r, texture(uL1, uv).r, coarse.xy, coarse.gba);
+                c = dials(clamp(c, 0.0, 1.0), texture(uL0, uv).r, texture(uL1, uv).r, coarse.xy, coarse.gba);
             }
             oColour = vec4(c, 1.0);
         }
@@ -400,12 +610,14 @@ internal object QuadShaders {
         precision highp int;
         uniform vec4 uBlack;    // per 2×2 position, row-major
         uniform float uWhite;
+        uniform int uNoise;     // another number, other noise (and one patch in eight another colour): the frames colour NR is tried on
         layout(location = 0) out highp uint oRaw;
         uint hash(uint x) { x = (x ^ (x >> 16)) * 0x45d9f3bu; x = (x ^ (x >> 16)) * 0x45d9f3bu; return x ^ (x >> 16); }
         void main() {
             ivec2 p = ivec2(gl_FragCoord.xy);
-            uint n = hash(uint(p.x) + uint(p.y) * 8191u);
+            uint n = hash(uint(p.x) + uint(p.y) * 8191u + uint(uNoise) * 104729u);
             uint field = hash(uint(p.x / 96) + uint(p.y / 96) * 977u);
+            if (uNoise > 0 && (field & 0x7000000u) == 0u) field = hash(field + uint(uNoise));
             int at = (p.y & 1) * 2 + (p.x & 1);
             // Each site its own share per field: colours come out differently by where red is, which is as good.
             float share = 0.15 + 0.85 * float((field >> (at * 5)) & 31u) / 31.0;
@@ -421,5 +633,8 @@ internal object QuadShaders {
     """.trimIndent()
 
     /** Changes when any of these sources does: what was found out about them on a phone no longer counts then. */
-    val revision by lazy { listOf(prep, developLog, developView, developForDials(0, oneTable = true), measureQuads, down, up, finish, viewfinder, pattern).hashCode() }
+    val revision by lazy {
+        listOf(prep, developLog, developView, developForDials(0, oneTable = true), blocks, developNr(0, oneTable = true, fast = false, onLog = false, dials = true),
+            measureQuads, down, up, finish, unpacked, viewfinder, pattern).hashCode()
+    }
 }

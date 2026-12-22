@@ -4279,8 +4279,8 @@ class CameraActivity : Activity() {
      *   until the app is stopped),
      * pipetiming = true (log each pipeline stage's time, with glFinish between them; pipefinish = false: without it,
      * the GL thread's own time per stage),
-     * quads = false (without colour NR, full-size clips and the viewfinder between clips take the longer way through
-     * the GPU of before 2026-12-22; quadsidle = false: only the viewfinder does),
+     * quads = false (full-size clips, and without colour NR the viewfinder between clips, take the longer way through
+     * the GPU of before 2026-12-22; quadsidle = false: only the viewfinder does; quadsnr = false: only clips with colour NR),
      * pulsems = ms (`--ei`: the REC dot's steps; 16 = at the display's rate, as before 2026-12-22),
      * quadcheck = true (the next viewfinder frame developed both ways; the event log says what they differ by),
      * rawcopy = true (the camera's RAW is copied for the GPU as before 2026-12-22, not read from the camera's buffer),
@@ -4458,6 +4458,7 @@ class CameraActivity : Activity() {
         if (extras.containsKey("quads")) renderer?.quadsOn = extras.getBoolean("quads")
         if (extras.containsKey("pulsems")) com.authrec.ui.Pulse.stepMs = extras.getInt("pulsems").toLong()
         if (extras.containsKey("quadsidle")) renderer?.quadsIdle = extras.getBoolean("quadsidle")
+        if (extras.containsKey("quadsnr")) renderer?.quadsNr = extras.getBoolean("quadsnr")
         if (extras.containsKey("quadcheck")) renderer?.quadCheck = extras.getBoolean("quadcheck")
         if (extras.containsKey("rawcopy")) renderer?.rawCopy = extras.getBoolean("rawcopy")
         if (extras.containsKey("knock")) renderer?.knock = extras.getInt("knock")

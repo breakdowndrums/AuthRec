@@ -526,6 +526,8 @@ internal object PipelineShaders {
      * Quality colour NR (the default): see [developBase]'s notes; the history's colour is clamped
      * to its 3×3 neighbourhood, which needs the work group's colours shared (barriers). At 4K it
      * adds ~7 ms to the develop pass on the X14 (0.5.0's per-pixel NR: ~2 ms).
+     * Full-size clips have the same maths, this and [fastNr], in [QuadShaders]' developNr: a change
+     * goes into both, or [Renderer]'s trial finds other pictures there and every phone takes the longer way.
      */
     private val qualityNr = """
         // Colour NR works on each work group (DEVELOP_GROUP²) in three steps (developA, B, C) with the
