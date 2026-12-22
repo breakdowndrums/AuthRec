@@ -1987,9 +1987,11 @@ class CameraActivity : Activity() {
                 val reachable = wanted.coerceIn(lo, hi)
                 priorityAtLimit = reachable < wanted * 0.8
                 val from = priorityExposure.takeIf { !it.isNaN() } ?: measuredAt
-                priorityExposure = from * Math.pow(reachable / from, 0.35).coerceIn(PRIORITY_STEP_DOWN, PRIORITY_STEP_UP)
-                r.exposureTarget = priorityExposure
                 val requested = capture.iso.toDouble() * capture.exposureNs
+                // Just after a lens change it goes up no faster than the picture may (less what is asked for and not there yet).
+                val stepUp = minOf(PRIORITY_STEP_UP, Math.pow(2.0, r.exposureRoom.toDouble()) / maxOf(requested / measuredAt, 1.0)).coerceAtLeast(1.0)
+                priorityExposure = from * Math.pow(reachable / from, 0.35).coerceIn(PRIORITY_STEP_DOWN, stepUp)
+                r.exposureTarget = priorityExposure
                 if (abs(priorityExposure / requested - 1) > 0.03) {
                     val (iso, ns) = splitExposure(priorityExposure)
                     setCapture(capture.copy(iso = iso, exposureNs = ns), updateUiNow = false)
@@ -2113,19 +2115,31 @@ class CameraActivity : Activity() {
 
     private fun heldAt() = appExposure * Math.pow(2.0, -appEvDone.toDouble())
 
-    /** The app's exposure on this lens begins where the last lens left the picture, so its first frame has it already. Without one the phone measures first. */
+    /**
+     * The app's exposure on this lens begins where the last lens left the picture, so its first frame has it already.
+     * Without one the phone measures first. Priority goes on from there too: with the last lens's own exposure the X14's
+     * 1x started half a stop too bright after the 2.6x, more than digital gain can take back.
+     */
     private fun exposeFromLast(cam: RawCamera) {
         capture = capture.copy(byApp = false)
         appExposure = Double.NaN
         heldExposure = Double.NaN
         appEvDone = 0f
-        if (renderer?.meter == null || capture.ae != AeMode.AUTO && capture.ae != AeMode.LOCKED) return
+        val priority = capture.ae == AeMode.PRIORITY && levelMatch
+        if (!priority && (renderer?.meter == null || capture.ae != AeMode.AUTO && capture.ae != AeMode.LOCKED)) return
         val to = lenses.getOrNull(lensIndex) ?: return
         val level = leftLevel?.takeIf { SystemClock.elapsedRealtime() - it.atMs < LevelHandover.TOO_OLD_MS } ?: return
         val from = lenses.firstOrNull { it.key == level.lens } ?: return
         val needs = levelDifference(from, to).takeIf { !it.isNaN() } ?: 0f
         val e = Math.pow(2.0, (level.exposure + needs).toDouble()) * cam.aperture * cam.aperture
         if (e.isNaN() || e <= 0) return
+        if (priority) {
+            val (least, most) = exposureRange()
+            val (iso, ns) = splitExposure(e.coerceIn(least, most))
+            priorityExposure = iso.toDouble() * ns
+            capture = capture.copy(iso = iso, exposureNs = ns)
+            return
+        }
         val (iso, ns) = splitForApp(cam, e)
         appExposure = iso.toDouble() * ns
         appEvAsked = exposureEv
@@ -3042,7 +3056,7 @@ class CameraActivity : Activity() {
 
     /** How the last back lens left the picture: the next one starts from there ([LevelHandover]). */
     private var leftLevel: LevelHandover.Level? = null
-    /** adb levelmatch = false: a lens starts at its own brightness, as before 2026-12-22. */
+    /** adb levelmatch = false: a lens starts at its own brightness and colours, as before 2026-12-22. */
     private var levelMatch = true
     /** adb explogstart: how many of each new lens's first frames log their exposure. */
     private var expLogStart = 0
@@ -3286,6 +3300,7 @@ class CameraActivity : Activity() {
         val gainOf = if (r.meter != null) mainLensIndex()?.let { lenses[it].key } else rendererLens
         r.seedAutoGain(gainOf?.let { prefs.getFloat(autoGainKey(it), Float.NaN) } ?: Float.NaN)
         takeOverLevel(r)
+        r.matrixEased = levelMatch
         r.expLogFrames = expLogStart
         lenses.getOrNull(lensIndex)?.let { l ->
             if (l.zoomRatio != 1f) cam.onTwoSensors = { routes.sawTwo(l, it) } else cam.focusMiddle = twinOf(l) != null
@@ -4756,7 +4771,8 @@ class CameraActivity : Activity() {
      * teleroute = auto | direct | combined (kept: a lens that has two ways to it always by itself, or never, see
      *   camera.LensRoutes), routeforget = true (`--ez`: what was found out about them, and how bright the lenses are
      *   against each other), afdead = true (`--ez`: lenses opened by themselves have no autofocus from the next one on),
-     * levelmatch = false (`--ez`: a lens starts at its own brightness, as before 2026-12-22: gl.LevelHandover),
+     * levelmatch = false (`--ez`: a lens starts at its own brightness, with whatever colours the phone gives its first
+     *   frames, as before 2026-12-22: gl.LevelHandover, Renderer.easeMatrix),
      * rawlens = "open/physical" + zoom = ratio (stream an arbitrary route; not saved),
      * afverbose = true|false (log AF state every frame), layout = 0..2 (session layout, see
      * RawCamera.variant), cmd = failcam (simulate a camera failure) | rescan, lock = true (with tap:

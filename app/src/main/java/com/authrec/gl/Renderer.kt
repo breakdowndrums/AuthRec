@@ -28,6 +28,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.log2
 import kotlin.math.max
 import kotlin.math.min
@@ -618,6 +619,7 @@ class Renderer(
                 if (h.phase == LevelHandover.Phase.DONE) levelling = null
             }
         }
+        exposureRoom = if (levelling == null) Float.POSITIVE_INFINITY else max(0f, totalGainEv + log2(exposureComp))
         if (own && !exposure.isNaN()) {
             leftExposure = exposure
             leftLevel = exposure + totalGainEv + log2(exposureComp)
@@ -634,6 +636,46 @@ class Renderer(
     }
     /** Exposure is locked: so is a brightness taken over from another lens. */
     @Volatile var levelHeld = false
+    /**
+     * By how many EV the camera's exposure can go up without the picture getting brighter than it's meant to be
+     * while a brightness is handed over: by the gain there is (which can't go under 0 EV, or what the sensor
+     * clipped would turn grey). Else without end.
+     */
+    @Volatile var exposureRoom = Float.POSITIVE_INFINITY
+        private set
+
+    // ---- The colours over a lens's first moments ----
+
+    /** The colour matrix frames are developed with instead of their own until [easeMatrix] is through, and the one it's on its way to: a photo's. */
+    private var easedMatrix: DoubleArray? = null
+    private var easingTo: DoubleArray? = null
+    /** For how long this lens has been delivering, up to [MATRIX_EASED_S]. */
+    private var matrixSeconds = 0f
+
+    /**
+     * Keeps the phone's colour matrix from jumping while a lens comes up. The X14's telephoto starts with
+     * one and has another from its fourth frame on, by both ways to it: in the owner's purple light the
+     * picture was pale for 0.1 s after a lens change, then saturated and 0.45 EV darker in one step, in
+     * clips too (2026-12-22). Now it goes over within half a second. After that every frame has its own.
+     */
+    private fun easeMatrix(meta: FrameMeta?, dt: Float) {
+        if (frameBreak) {
+            easedMatrix = null
+            easingTo = null
+            matrixSeconds = 0f
+        }
+        if (matrixSeconds >= MATRIX_EASED_S || !matrixEased) {
+            easedMatrix = null
+            easingTo = null
+            return
+        }
+        val to = meta?.ccm ?: return
+        easingTo = to
+        easedMatrix = easedMatrix?.let { from -> DoubleArray(9) { from[it] + (to[it] - from[it]) * (1 - exp(-dt / MATRIX_EASE_S)) } } ?: to
+        matrixSeconds += dt
+    }
+    /** Debug (adb levelmatch=false): every frame has the phone's matrix from the first on, as before. */
+    @Volatile var matrixEased = true
 
     @Volatile var lutStrength: Float = 1f
     /**
@@ -1783,6 +1825,7 @@ class Renderer(
         frameBreak = lastTimestamp == 0L || timestamp - lastTimestamp > 500_000_000L || timestamp < lastTimestamp
         lastTimestamp = timestamp
         easeZoom(dt)
+        easeMatrix(meta, dt)
         updateCompLag(frameExposure, dt)
         updateEvo(meta, dt)
         updateSteady(frameExposure, meta?.timestamp == timestamp)
@@ -2479,7 +2522,7 @@ class Renderer(
 
     /** White-balanced camera RGB → the linear light of log profile [p]'s gamut. */
     private fun colourMatrix(meta: FrameMeta?, p: LogProfile) = ColorMath.multiply(ColorMath.convert(Primaries.REC709, p.primaries),
-        meta?.ccm ?: doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
+        (if (photo?.let { it.final && !it.done } == true) easingTo else easedMatrix) ?: meta?.ccm ?: doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
 
     /** Pass 2: demosaic, colour noise reduction, colour, log, the view (and the clean log). */
     private fun develop(meta: FrameMeta?, target: DevelopTarget = developTarget()) {
@@ -4439,6 +4482,9 @@ class Renderer(
         private const val GRID_ROWS = 47
         /** Of a lens's frames, every how manieth is kept for the next lens to be compared with (see updateLevel). */
         private const val KEEP_EVERY = 10
+        /** Time constant a lens's first colour matrices are eased with (s), and for how long (see easeMatrix). */
+        private const val MATRIX_EASE_S = 0.25f
+        private const val MATRIX_EASED_S = 1.5f
         /** Of a block's 8 rows, the ones [measureMiddle] reads: both kinds of green in both halves. */
         private val MIDDLE_ROWS = intArrayOf(0, 1, 4, 5)
         /** EVO brightens only below this effective ISO (sensor ISO × gain): scenes with light to spare. */
