@@ -87,6 +87,12 @@ internal class GlBench(private val dir: File, private val out: File, private val
                 }
             }
         } finally {
+            // Left open they keep the whole context's memory, some 700 MB: after 16 of check.py's jobs the system killed this process.
+            for ((buffers, writer, reader) in held) {
+                buffers.release()
+                writer.close()
+                reader.close()
+            }
             EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
             EGL14.eglDestroySurface(display, surface)
             EGL14.eglDestroyContext(display, context)
@@ -242,7 +248,8 @@ internal class GlBench(private val dir: File, private val out: File, private val
         glCheck("load")
     }
 
-    private val held = ArrayList<Any>()
+    /** What [cameraBuffer] opened. */
+    private val held = ArrayList<Triple<RawBuffers, ImageWriter, ImageReader>>()
 
     /** The RAW in [file] in a buffer like the camera's, read by the GPU as it is (the app's [RawBuffers]). */
     private fun cameraBuffer(file: String, w: Int, h: Int): Int {
@@ -255,7 +262,7 @@ internal class GlBench(private val dir: File, private val out: File, private val
         var image = reader.acquireNextImage()
         while (image == null && SystemClock.elapsedRealtime() < until) { SystemClock.sleep(5); image = reader.acquireNextImage() }
         val buffers = RawBuffers.of(w, h)!!
-        held.addAll(listOf(reader, writer, buffers))
+        held.add(Triple(buffers, writer, reader))
         return buffers.take(image!!).also { check(it != 0) { "the driver won't have a RAW buffer as a texture" } }
     }
 
