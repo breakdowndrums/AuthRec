@@ -1822,7 +1822,7 @@ class Renderer(
         val frameExposure = meta?.let { it.iso.toDouble() * it.exposureNs }?.takeIf { it > 0 } ?: Double.NaN
         rawLogAverage(image, meta)?.let { raw ->
             rawExposure = frameExposure
-            updateAutoGain(raw, frameExposure, meta?.timestamp == timestamp)
+            updateAutoGain(raw, frameExposure, meta?.isOf(timestamp) == true)
         }
         updateExposureComp(frameExposure)
         val dt = if (lastTimestamp != 0L) ((timestamp - lastTimestamp) / 1e9f).coerceIn(0.001f, 0.2f) else 1f / 30
@@ -1832,16 +1832,16 @@ class Renderer(
         easeMatrix(meta, dt)
         updateCompLag(frameExposure, dt)
         updateEvo(meta, dt)
-        updateSteady(frameExposure, meta?.timestamp == timestamp)
-        updateLevel(image, meta, frameExposure, meta?.timestamp == timestamp, dt)
-        updateMeter(meta, frameExposure, meta?.timestamp == timestamp)
+        updateSteady(frameExposure, meta?.isOf(timestamp) == true)
+        updateLevel(image, meta, frameExposure, meta?.isOf(timestamp) == true, dt)
+        updateMeter(meta, frameExposure, meta?.isOf(timestamp) == true)
         recording?.takeIf { !it.preroll && it.firstTimestamp >= 0 }?.noteExposure(timestamp, meta?.iso ?: 0, meta?.exposureNs ?: 0L,
-            meta?.timestamp == timestamp, frameStepEv, if (rawBrightness > 0f) log2(rawBrightness) + totalGainEv else Float.NaN)
+            meta?.isOf(timestamp) == true, frameStepEv, if (rawBrightness > 0f) log2(rawBrightness) + totalGainEv else Float.NaN)
         if (expLogFrames > 0) {
             expLogFrames--
             evo.debugSensor = if (evoTestStep == 0f || expLogFrames == 0) Float.NaN else if ((expLogFrames / 75) % 2 == 0) evoTestStep else 0f
             android.util.Log.i("AuthRec", "EXP %d iso %d ns %d %s off %.1f prev %s raw %.5f isp %.5f auto %.3f night %.3f lag %.3f view %.3f corr %.3f deliv %.3f grant %.3f comp %.3f steady %.3f level %.3f total %.3f quick %d light %.2f shows %.3f habit %+.2f metered %+.2f".format(
-                timestamp / 1_000_000, meta?.iso ?: 0, meta?.exposureNs ?: 0L, if (meta?.timestamp == timestamp) "own" else "other", ((meta?.timestamp ?: timestamp) - timestamp) / 1e6,
+                timestamp / 1_000_000, meta?.iso ?: 0, meta?.exposureNs ?: 0L, if (meta?.isOf(timestamp) == true) "own" else "other", ((meta?.timestamp ?: timestamp) - timestamp) / 1e6,
                 if (expLogPrev != 0L && metaArrived(expLogPrev)) "in" else "missing",
                 rawBrightness, ispBrightness(), autoGainEv, nightCut, compLagEv, evoViewEv, evoCorrectionEv, evoDelivered, evoGrantedEv, exposureComp, steadyEv, levelEv, totalGainEv, quickFrames,
                 *AutoExposure(GRID_COLS, GRID_ROWS).let { val h = it.habit(gridX, gridShade, ownGain(), exposureEv(meta, frameExposure)); arrayOf(it.light, it.shownMean, h) }, log2((meteredExposure / frameExposure).toFloat())))

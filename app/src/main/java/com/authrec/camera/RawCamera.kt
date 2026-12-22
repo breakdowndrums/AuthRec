@@ -123,11 +123,21 @@ class FrameMeta(
      * SENSOR_NOISE_PROFILE), or null if the lens doesn't report it. Drives colour NR's motion test.
      */
     val noise: FloatArray? = null,
-    /** SENSOR_TIMESTAMP of the capture, to match the RAW image it belongs to. */
+    /** The lens's own SENSOR_TIMESTAMP for the capture. */
     val timestamp: Long = 0L,
     /** The f-number (0: not reported). A few phones' main lenses have more than one, and use them to expose. */
     val aperture: Float = 0f,
-)
+    /**
+     * The same capture's SENSOR_TIMESTAMP in the combined camera's result, for a lens reached through one:
+     * the time of the sensor it calls active, and what its images are stamped with, ours too. The two are
+     * the same as long as our lens is the active one. The Xiaomi 15 Ultra's 4.1x never is (the 3x is), so
+     * by its own time not one frame found its result (0 of 90, 2026-12-22); its 3x now and then isn't.
+     */
+    val combinedTimestamp: Long = 0L,
+) {
+    /** Whether this belongs to the RAW image with [imageTimestamp]. */
+    fun isOf(imageTimestamp: Long) = imageTimestamp != 0L && (imageTimestamp == timestamp || imageTimestamp == combinedTimestamp)
+}
 
 /**
  * Opens the main back camera's 16-bit RAW stream with the ISP's auto exposure / white balance
@@ -193,17 +203,42 @@ class RawCamera(
      * can be a frame off, which didn't matter until exposure changes were evened out per frame.
      */
     fun metaFor(timestamp: Long): FrameMeta? {
-        val exact = synchronized(recentMeta) { recentMeta.lastOrNull { it.timestamp == timestamp } }
+        val exact = synchronized(recentMeta) {
+            recentMeta.lastOrNull { it.isOf(timestamp) }.also {
+                if (it != null) orphans.clear()
+                else if (orphans.lastOrNull() != timestamp) {
+                    orphans.addLast(timestamp)
+                    if (orphans.size == ORPHANS_TO_TELL) EventLog.log("${lens?.key ?: info.cameraId}: no frame finds its own capture result " +
+                        "(the nearest is ${"%.2f".format(nearestMs(timestamp))} ms off): they're no longer waited for")
+                    while (orphans.size > ORPHANS_TO_TELL) orphans.removeFirst()
+                }
+            }
+        }
         if (metaLookups < 90) {
             metaLookups++
             if (exact != null) metaMatched++
+            if (exact != null && exact.timestamp != timestamp) metaByCombined++
             if (metaLookups == 90) rawMark.works()
-            if (metaLookups == 90) EventLog.log("${lens?.key ?: info.cameraId}: $metaMatched of 90 frames matched their metadata by timestamp")
+            if (metaLookups == 90) EventLog.log("${lens?.key ?: info.cameraId}: $metaMatched of 90 frames matched their metadata by timestamp" +
+                if (metaByCombined > 0) ", $metaByCombined of them by the combined camera's" else "")
         }
         return exact ?: latestMeta
     }
     private var metaLookups = 0
     private var metaMatched = 0
+    private var metaByCombined = 0
+
+    /**
+     * The latest frames whose capture result hadn't come when they were developed and hasn't since, with
+     * [recentMeta]'s lock. [ORPHANS_TO_TELL] in a row and there's no telling results and images of this
+     * camera together: waiting for them ([metaArrived]) would only hold the picture up. The viewfinder,
+     * which then goes on with the newest frame, showed one in three. A result that's merely late ends it.
+     */
+    private val orphans = ArrayDeque<Long>()
+
+    /** How far the RAW image with [timestamp] is from the capture result nearest to it, for the event log. */
+    private fun nearestMs(timestamp: Long) = recentMeta.flatMap { listOf(it.timestamp, it.combinedTimestamp) }
+        .filter { it != 0L }.minOfOrNull { abs(it - timestamp) / 1e6 } ?: Double.NaN
 
     /** The last few capture results (the lens's own on physical routes), with [recentMeta]'s lock. */
     private val recentResults = ArrayDeque<CaptureResult>()
@@ -217,7 +252,7 @@ class RawCamera(
      */
     fun keepResult(timestamp: Long) = synchronized(recentMeta) {
         keptTimestamp = timestamp
-        keptResult = recentResults.lastOrNull { it.get(CaptureResult.SENSOR_TIMESTAMP) == timestamp }
+        keptResult = resultOf(timestamp)
     }
 
     /**
@@ -226,11 +261,17 @@ class RawCamera(
      */
     fun dngSource(timestamp: Long): Pair<CameraCharacteristics, CaptureResult>? = synchronized(recentMeta) {
         keptResult?.takeIf { keptTimestamp == timestamp }
-            ?: recentResults.lastOrNull { it.get(CaptureResult.SENSOR_TIMESTAMP) == timestamp }
+            ?: resultOf(timestamp)
     }?.let { characteristics to it }
 
-    /** Whether the capture result for the RAW image with [timestamp] has arrived yet. */
-    fun metaArrived(timestamp: Long): Boolean = synchronized(recentMeta) { recentMeta.any { it.timestamp == timestamp } }
+    /** The capture result of the RAW image with [timestamp]: [recentResults] and [recentMeta] go in step. */
+    private fun resultOf(timestamp: Long): CaptureResult? =
+        recentResults.getOrNull(recentMeta.indexOfLast { it.isOf(timestamp) })
+
+    /** Whether the capture result for the RAW image with [timestamp] has arrived yet, or isn't worth waiting for ([orphans]). */
+    fun metaArrived(timestamp: Long): Boolean = synchronized(recentMeta) {
+        orphans.size >= ORPHANS_TO_TELL || recentMeta.any { it.isOf(timestamp) }
+    }
 
     /** Runs on the camera thread after each capture result is stored (a held frame may now be ready). */
     @Volatile var onResult: (() -> Unit)? = null
@@ -367,6 +408,8 @@ class RawCamera(
         resultsSeen = 0
         metaLookups = 0
         metaMatched = 0
+        metaByCombined = 0
+        synchronized(recentMeta) { orphans.clear() }
         otherActive = 0
         aeSettled = false
         referenceCapturing = false // one cut short by a close never finished
@@ -879,8 +922,9 @@ class RawCamera(
                 physical != null -> ", from lens ${lens.physicalId}'s own result"
                 else -> ", from the logical camera's result (active lens ${result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)})"
             }
+            val combined = if (physical != null) result.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L else 0L
             // Odd metadata from an unusual lens must never take the app down; keep the last good frame's.
-            runCatching { toMeta(physical ?: result, origin) }
+            runCatching { toMeta(physical ?: result, origin, combined) }
                 .onSuccess { meta ->
                     latestMeta = meta
                     synchronized(recentMeta) {
@@ -888,7 +932,8 @@ class RawCamera(
                         while (recentMeta.size > RESULTS_KEPT) recentMeta.removeFirst()
                         recentResults.addLast(physical ?: result)
                         while (recentResults.size > RESULTS_KEPT) recentResults.removeFirst()
-                        if (meta.timestamp == keptTimestamp && keptResult == null) keptResult = physical ?: result
+                        if (meta.isOf(keptTimestamp) && keptResult == null) keptResult = physical ?: result
+                        if (orphans.any { meta.isOf(it) }) orphans.clear()
                     }
                     onResult?.invoke()
                 }
@@ -897,7 +942,7 @@ class RawCamera(
     }
 
     /** [origin]: where the metadata came from, for the event log line about the first frame. */
-    private fun toMeta(result: CaptureResult, origin: String = ""): FrameMeta {
+    private fun toMeta(result: CaptureResult, origin: String = "", combinedTimestamp: Long = 0L): FrameMeta {
         // Not every lens reports the ISP's colour decisions (Xiaomi's hidden/front lenses may not),
         // so fall back step by step: ISP gains → scene neutral → daylight; ISP matrix → sensor calibration.
         val neutral = result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)?.map { it.toDouble() }?.toDoubleArray()
@@ -952,7 +997,8 @@ class RawCamera(
             focusDiopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f,
             afState = result.get(CaptureResult.CONTROL_AF_STATE) ?: 0,
             lensMoving = result.get(CaptureResult.LENS_STATE) == CaptureResult.LENS_STATE_MOVING,
-            timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L,
+            timestamp = (result.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L) + if (debugStamps >= 1) 7_000_000L else 0L,
+            combinedTimestamp = combinedTimestamp + if (debugStamps >= 2) 7_000_000L else 0L,
             noise = noise,
             aperture = result.get(CaptureResult.LENS_APERTURE)?.takeIf { it > 0f } ?: onlyAperture,
         )
@@ -1000,6 +1046,10 @@ class RawCamera(
         const val PHOTO_LONGEST_NS = 500_000_000L
         /** Capture results remembered: after a stall of the GL thread the reader holds its oldest 12 frames, not the newest. */
         private const val RESULTS_KEPT = 40
+        /** So many frames in a row without their capture result, about a second's: none will find theirs ([orphans]). */
+        private const val ORPHANS_TO_TELL = 30
+        /** adb stamps = 1: a lens's own result has another time than its images (the 15 Ultra's 4.1x), 2: so has the combined camera's. */
+        @Volatile var debugStamps = 0
         const val OPEN_GATE_W = 4096
         const val OPEN_GATE_H = 3072
         private val IDENTITY = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
