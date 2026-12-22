@@ -41,7 +41,9 @@ class AfProof(private val minFocusDiopters: Float) {
 
     /** In focus, out of it and back: sharpness and distance, for the log. */
     private var focused = Float.NaN
-    private var focusedAt = Float.NaN
+    /** Where the autofocus had the lens in focus, before the check moved it. */
+    var focusedAt = Float.NaN
+        private set
     private var soft = Float.NaN
     private var softAt = Float.NaN
     private var back = Float.NaN

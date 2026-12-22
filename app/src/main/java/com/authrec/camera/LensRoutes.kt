@@ -61,27 +61,26 @@ internal class LensRoutes(context: Context) {
     fun byItself(combined: Lens) = when (force) {
         Force.DIRECT -> true
         Force.COMBINED -> false
-        Force.AUTO -> runsTwo(combined) && verdict(combined) == WORKS && !dark
+        Force.AUTO -> proven(combined) && !dark(combined)
     }
+    /** All of it was seen on this phone: two sensors for it through the combined camera, and an autofocus of its own that works. */
+    fun proven(combined: Lens) = runsTwo(combined) && verdict(combined) == WORKS
 
     /**
-     * It's too dark: the combined camera has the main sensor's autofocus to go by, which sees more. The
-     * lenses by themselves were tried down to about -41 (gl/AutoExposure's light: a room lit by its screens).
+     * It's too dark for [combined]'s lens by itself: the combined camera has the main sensor's autofocus to go by, which
+     * sees more. The lenses by themselves were tried down to about -41 (gl/AutoExposure's light: a room lit by its screens).
      */
-    @Volatile var dark = false
-        private set
-    private var darkUntilMs = 0L
+    fun dark(combined: Lens) = SystemClock.elapsedRealtime() < (darkUntilMs[combined.key] ?: 0L)
+    private val darkUntilMs = mutableMapOf<String, Long>()
 
-    /** The light on the lens in use, now and then. Dark comes at once, light again only for good. */
-    fun light(light: Float) {
-        val now = SystemClock.elapsedRealtime()
-        if (light < debugDark) darkUntilMs = now + 60_000
-        else if (light > debugDark + 1f) darkUntilMs = 0L
-        dark = now < darkUntilMs
+    /** The light [combined]'s lens has, or would have, by itself, now and then. Dark comes at once, light again only for good. */
+    fun light(combined: Lens, light: Float) {
+        if (light < debugDark) darkUntilMs[combined.key] = SystemClock.elapsedRealtime() + 60_000
+        else if (light > debugDark + 1f) darkUntilMs.remove(combined.key)
     }
 
     /** Whether [alone]'s autofocus is worth a check now: a second sensor to save, nothing known, not too many tries without a result. */
-    fun checkDue(combined: Lens, alone: Lens) = force == Force.AUTO && !dark && runsTwo(combined) && combined.key !in checkedNow &&
+    fun checkDue(combined: Lens, alone: Lens) = force == Force.AUTO && !dark(combined) && runsTwo(combined) && combined.key !in checkedNow &&
         verdict(combined) == 0 && store.getInt(key(TRIES, combined), 0) < MOST_TRIES && asGood(alone, combined)
 
     private val asGood = mutableMapOf<String, Boolean>()

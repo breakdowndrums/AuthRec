@@ -1634,6 +1634,8 @@ class CameraActivity : Activity() {
             updateUi()
             return
         }
+        // (The check may have the lens out of focus just now: then where it was in focus counts.)
+        val inFocusAt = afProof?.takeIf { !it.thrownTo.isNaN() }?.focusedAt
         cutAfProof()
         val soft = usesSoftwareAf()
         Log.d(TAG, "cycleAf from ${capture.af} soft=$soft continuous=$softContinuous")
@@ -1648,7 +1650,7 @@ class CameraActivity : Activity() {
         } else {
             softAf?.cancel()
             // Manual focus starts where focus is now.
-            if (soft) setCapture(capture.copy(af = AfMode.MANUAL, focusPoint = null)) else holdFocus()
+            if (soft) setCapture(capture.copy(af = AfMode.MANUAL, focusPoint = null)) else holdFocus(inFocusAt)
         }
     }
 
@@ -1661,20 +1663,33 @@ class CameraActivity : Activity() {
      * by itself and through its combined camera (up to 10 pixels of blur; 2026-12-22). So once it's
      * there, it's asked again for as much less.
      */
-    private fun holdFocus() {
+    private fun holdFocus(inFocusAt: Float?) {
         val cam = camera
         val lens = lenses.getOrNull(lensIndex)?.key
-        val at = cam?.latestMeta?.focusDiopters ?: 0f
+        val at = inFocusAt ?: cam?.latestMeta?.focusDiopters ?: 0f
         val asked = (at - (reportsNearer[lens] ?: 0f)).coerceAtLeast(0f)
+        Log.i(TAG, "Manual focus from %.2f D".format(at) + if (inFocusAt != null) " (the check had it out of focus)" else "")
         setCapture(capture.copy(af = AfMode.MANUAL, focusDiopters = asked, focusPoint = null))
         if (cam == null || lens == null) return
-        info.postDelayed({
-            if (camera !== cam || capture.af != AfMode.MANUAL || capture.focusDiopters != asked) return@postDelayed // the user has moved it
-            val now = cam.latestMeta?.focusDiopters ?: return@postDelayed
-            if (abs(now - at) !in 0.03f..0.5f) return@postDelayed // (more than that is no such offset)
-            reportsNearer[lens] = now - asked
-            setCapture(capture.copy(focusDiopters = (asked - (now - at)).coerceAtLeast(0f)))
-        }, 400)
+        val since = SystemClock.elapsedRealtime()
+        var last = Float.NaN
+        info.postDelayed(object : Runnable {
+            override fun run() {
+                if (camera !== cam || capture.af != AfMode.MANUAL || capture.focusDiopters != asked) return // the user has moved it
+                val meta = cam.latestMeta ?: return
+                val now = meta.focusDiopters
+                // Not there yet: what is reported is still the autofocus's (switched off, its state is 0), or the lens is on
+                // its way, or hasn't set out. (Half a diopter off for good would be no such offset either.)
+                if (meta.afState != 0 || meta.lensMoving || abs(now - last) !in 0f..0.01f || abs(now - at) > 0.5f) {
+                    last = now
+                    if (SystemClock.elapsedRealtime() - since < 1500) info.postDelayed(this, 100)
+                    return
+                }
+                if (abs(now - at) < 0.03f) return
+                reportsNearer[lens] = now - asked
+                setCapture(capture.copy(focusDiopters = (asked - (now - at)).coerceAtLeast(0f)))
+            }
+        }, 300)
     }
 
     /** After switching lenses: focus modes and tap points don't carry over between lenses. */
@@ -1702,6 +1717,16 @@ class CameraActivity : Activity() {
     private fun aloneByChoice(): Boolean {
         val l = lenses.getOrNull(lensIndex) ?: return false
         return l.zoomRatio == 1f && twinOf(l)?.let { it.key !in nativeFailed } == true
+    }
+    /**
+     * The app exposes the lens in use and tells its autofocus where to look: opened by itself where this phone was
+     * seen to do well that way, or is being seen to. Where it only stands in for a combined camera that failed,
+     * on a phone nothing of that is known of, all of it stays the phone's, as it always was.
+     */
+    private fun runByApp(): Boolean {
+        val l = lenses.getOrNull(lensIndex)?.takeIf { it.zoomRatio == 1f } ?: return false
+        val combined = twinOf(l) ?: return false
+        return combined.key !in nativeFailed || routes.proven(combined)
     }
     /** By choice by itself, and its autofocus has fallen silent: ours until the next lens change. */
     private var aloneSilent = false
@@ -1856,15 +1881,15 @@ class CameraActivity : Activity() {
     private fun watchAlone(cam: RawCamera) {
         val light = renderer?.light ?: Float.NaN
         val here = lenses.getOrNull(lensIndex)
-        // (As the lens by itself would see it: a small one gets less. From another sensor that's an estimate, and
+        // (As each lens by itself would see it: a small one gets less. From another sensor that's an estimate, and
         // one on the light side: by itself, the lens sees within 2 s if it's too dark after all.)
-        if (!light.isNaN() && here?.front == false) lenses.firstOrNull { it.zoomRatio == 1f && twinOf(it) != null }?.let { alone ->
-            routes.light(if (here.sensorId == alone.sensorId) light else light - (levelDifference(here, alone).takeIf { !it.isNaN() } ?: 0f) + 0.5f)
+        if (!light.isNaN() && here?.front == false) lenses.filter { it.zoomRatio == 1f }.forEach { alone ->
+            twinOf(alone)?.let { routes.light(it, if (here.sensorId == alone.sensorId) light else light - (levelDifference(here, alone).takeIf { !it.isNaN() } ?: 0f) + 0.5f) }
         }
         if (cam.zoomRouted || !aloneByChoice()) return
         val combined = twinOf(lenses[lensIndex]) ?: return
         val free = recorder == null && !stopping && !photoBusy && !touched && source == Source.RAW
-        darkTicks = if (routes.dark && routes.force == LensRoutes.Force.AUTO && capture.af == AfMode.CONTINUOUS && free) darkTicks + 1 else 0
+        darkTicks = if (routes.dark(combined) && routes.force == LensRoutes.Force.AUTO && capture.af == AfMode.CONTINUOUS && free) darkTicks + 1 else 0
         if (darkTicks >= 2) {
             EventLog.log("Lens ${lenses[lensIndex].key} by itself: too dark for its autofocus (%.1f); through ${combined.key}".format(light))
             switchLens(lenses.indexOf(combined), keepZoom = true, exact = true)
@@ -2049,8 +2074,7 @@ class CameraActivity : Activity() {
     /** adb appae = false: such a lens is exposed by the phone, to compare. */
     private var appAe = true
 
-    /** The lens in use is one the phone runs through a combined camera, opened by itself: in Auto the app exposes it. */
-    private fun appExposes() = appAe && lenses.getOrNull(lensIndex)?.let { it.zoomRatio == 1f && twinOf(it) != null } == true
+    private fun appExposes() = appAe && runByApp()
 
     /** The exposure (ISO × ns) it is at, on its way ten times a second, and the one it's held at while locked, without the user's EV (NaN: still to be found). */
     private var appExposure = Double.NaN
@@ -2088,6 +2112,7 @@ class CameraActivity : Activity() {
     /** A step towards [metered], the exposure at which the picture is as bright as it should be. */
     private fun expose(cam: RawCamera, r: Renderer, meter: AutoExposure, metered: Double, meta: FrameMeta) {
         if (!capture.byApp) { // The phone's own has measured, once (it may do no more than that): on from there.
+            if (meta.iso <= 0 || meta.exposureNs <= 0) return // it doesn't say where that is
             appExposure = meta.iso.toDouble() * meta.exposureNs
             capture = capture.copy(byApp = true, iso = meta.iso, exposureNs = meta.exposureNs)
             cam.update(capture)
@@ -2397,8 +2422,9 @@ class CameraActivity : Activity() {
         val other = twinOf(current) ?: return false
         val alone = current.zoomRatio == 1f
         if (other.key in (if (alone) nativeFailed else aloneFailed)) return false
-        // No camera is there while the camera service restarts: that isn't this route's fault.
-        if (!cameraThere(other.openId)) return false
+        // No camera is there while the camera service restarts: that isn't this route's fault. (Unless it went
+        // down with a lens by itself: that one goes back all the same, and waits for the service there.)
+        if (!(alone && itsFault) && !cameraThere(other.openId)) return false
         if (alone) {
             EventLog.log("Lens ${current.key} by itself failed ($reason); going through ${other.key}")
             aloneFailed += current.key
@@ -2840,6 +2866,10 @@ class CameraActivity : Activity() {
         if (recorder != null || scanning) return
         EventLog.log("Rescan requested")
         // A fresh start for the lenses that have two ways to them as well.
+        cutAfProof()
+        onProbation = false
+        seenAlive = false
+        aloneSilent = false
         nativeFailed.clear()
         aloneFailed.clear()
         aloneSecondGo.clear()
@@ -3200,11 +3230,13 @@ class CameraActivity : Activity() {
         // more likely the camera service's (its HAL died 130 s into the X14's 2.6x, and the backup
         // lens wasn't there either until it had restarted). It gets one more go, once a minute;
         // failing again, or before it delivered, it goes to its backup as before. A lens by itself gets
-        // one a session. Refused before it had tried anything (another app has the camera, or the camera
-        // service is starting again), it is tried again like any other lens, and that doesn't count against it.
+        // one a session, and none if the camera service went down with it. Refused before it had tried
+        // anything (another app has the camera, or the camera service is starting again), it is tried
+        // again like any other lens, and that doesn't count against it.
         val key = lenses.getOrNull(lensIndex)?.key
         val now = SystemClock.elapsedRealtime()
-        val secondGo = cam.resultsSeen >= 150 && (if (alone && key != null) aloneSecondGo.add(key) else key != secondGoKey || now - secondGoMs > 60_000)
+        val secondGo = cam.resultsSeen >= 150 && (if (alone && key != null) cameraThere(lenses[lensIndex].openId) && aloneSecondGo.add(key)
+            else key != secondGoKey || now - secondGoMs > 60_000)
         if (secondGo) {
             secondGoKey = key
             secondGoMs = now
@@ -3303,7 +3335,7 @@ class CameraActivity : Activity() {
         r.matrixEased = levelMatch
         r.expLogFrames = expLogStart
         lenses.getOrNull(lensIndex)?.let { l ->
-            if (l.zoomRatio != 1f) cam.onTwoSensors = { routes.sawTwo(l, it) } else cam.focusMiddle = twinOf(l) != null
+            if (l.zoomRatio != 1f) cam.onTwoSensors = { routes.sawTwo(l, it) } else cam.focusMiddle = runByApp()
             if (cam.focusMiddle) r.middleEvery = LOOK_EVERY
         }
         cam.reader.setOnImageAvailableListener({ r.onFrameAvailable() }, Handler(cam.frameThread.looper))
@@ -3746,6 +3778,13 @@ class CameraActivity : Activity() {
             val rec = recorder
             if (!warmingUp || rec == null) return
             if (!rec.producedOutput) {
+                // Nothing for it to put out: no frame has come yet (a lens only just opened, a camera service
+                // starting again). It gets its pre-roll once they do.
+                if (!rec.gotFrames) {
+                    if (SystemClock.elapsedRealtime() - recordStartMs > NO_FRAMES_MS) stopRecording("Stopped: no frames from the camera")
+                    else info.postDelayed(this, PRE_ROLL_MS)
+                    return
+                }
                 // Nothing from the encoder in the whole pre-roll: give it a second more, then take it
                 // as a size it doesn't take (Xiaomi 12 at 4096×3072: "Failed to configure w/h/f",
                 // frames swallowed, nothing out, while Android said the size was fine).
@@ -3754,7 +3793,7 @@ class CameraActivity : Activity() {
                     info.postDelayed(this, 1000)
                     return
                 }
-                if (rec.gotFrames && retryAtFrameRate(rec, "it put out nothing at ${rec.width}x${rec.height}")) return
+                if (retryAtFrameRate(rec, "it put out nothing at ${rec.width}x${rec.height}")) return
                 if (encoderBox == null) {
                     encoderBox = 4096 to 2160
                     prefs.edit().putBoolean(encoderBoxKey(), true).apply()
@@ -5180,6 +5219,8 @@ class CameraActivity : Activity() {
         /** Pre-roll before a clip starts (see [warmingUp]): 4K, and 2K superpixel. */
         private const val PRE_ROLL_MS = 1000L
         private const val PRE_ROLL_2K_MS = 500L
+        /** How long it waits for the first frame. (The watchdog gives up a camera that sends none before that, after 6 to 10 s.) */
+        private const val NO_FRAMES_MS = 12_000L
         private const val LUT_INPUT_MENU = 9_000
         private const val LUT_INPUT_BASE = 9_001
         private const val RESCAN_ITEM = 10_000

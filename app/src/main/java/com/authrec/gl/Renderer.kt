@@ -558,8 +558,9 @@ class Renderer(
     private var keepTurn = 0
     /** The same of the frame at hand, while it's being compared. */
     private val shownHere = FloatArray(GRID_COLS * GRID_ROWS)
-    /** Frames in a row without their own capture result while a brightness is handed over. */
+    /** Frames in a row without their own capture result while a brightness is handed over, and the time since the last that counted (s). */
     private var levelWaited = 0
+    private var levelDt = 0f
     /** When the last frame went through [updateLevel]. */
     private var levelMs = 0L
 
@@ -587,6 +588,7 @@ class Renderer(
      */
     fun startFrom(from: LevelHandover.Level, ratio: Float, known: Float, inClip: Boolean, onMeasured: (Float) -> Unit) = post {
         levelling = LevelHandover(from, ratio, known, if (inClip) LevelHandover.EASE_CLIP else LevelHandover.EASE_VIEW)
+        levelDt = 0f
         onLevelMeasured = onMeasured
     }
 
@@ -604,13 +606,14 @@ class Renderer(
         val burst = photo?.let { it.taken > 0 && !it.done } == true
         // A result that isn't this frame's would put its brightness off by a step; but some phones' never match.
         levelWaited = if (own) 0 else levelWaited + 1
+        if (!burst) levelDt += dt
         if (h != null && !burst && (own || h.seconds == 0f || levelWaited > 10)) {
             if (h.seconds == 0f && now - h.leftMs > LevelHandover.TOO_OLD_MS) levelling = null
             else {
                 val was = h.phase
                 val gain = totalGainEv - levelEv + log2(exposureComp)
                 val shown = if (meta != null && h.measuring) shownHere.also { sampleShown(image, meta, it) } else null
-                levelEv = h.frame(exposure, gain, evoUserEv, shown, meta?.noise, levelHeld, dt)
+                levelEv = h.frame(exposure, gain, evoUserEv, shown, meta?.noise, levelHeld, levelDt)
                 if (was == LevelHandover.Phase.HOLD && h.phase == LevelHandover.Phase.EASE) {
                     h.worthRemembering().takeIf { !it.isNaN() }?.let { onLevelMeasured?.invoke(it) }
                     EventLog.log("Brightness from ${h.lens} to $pacingLabel: %+.2f EV of exposure apart (%d frames, ±%.2f), held %.1f s, own level %+.2f EV away"
@@ -618,6 +621,7 @@ class Renderer(
                 }
                 if (h.phase == LevelHandover.Phase.DONE) levelling = null
             }
+            levelDt = 0f
         }
         exposureRoom = if (levelling == null) Float.POSITIVE_INFINITY else max(0f, totalGainEv + log2(exposureComp))
         if (own && !exposure.isNaN()) {
