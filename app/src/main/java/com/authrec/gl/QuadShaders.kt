@@ -53,9 +53,13 @@ internal object QuadShaders {
      * FIX left out: [PipelineShaders.prep]). Written as fixed point over exactly the range the
      * values can have (uPack): in a 16-bit float image the light next to a lamp came out up to 21
      * codes off, the demosaic taking large values from each other there. On the X14 0.57× what the
-     * compute pass into R32F cost. Slower, though each looked cheaper: testing the straight
-     * neighbours first and the diagonals only when needed (1.04×), one shading read a quad and its
-     * slope (1.14×).
+     * compute pass into R32F cost.
+     *
+     * The fix looks at the two neighbours in a pixel's own rows first, which nearly every pixel passes, and
+     * at the other six only where they don't clear it: the same picture, and what makes reading the
+     * camera's own buffer ([RawBuffers], in rows) cost 1.08× a texture's instead of 1.67×. Slower,
+     * though each looked cheaper: all four straight neighbours first (1.12×), one shading read a
+     * quad and its slope (1.14×).
      */
     val prep = HEAD.trimIndent() + "\n" + """
         #define FIX
@@ -74,13 +78,16 @@ internal object QuadShaders {
             mediump uvec4 q = BLOCK(0, 0);
             vec4 v = vec4(q), range = uWhite - uBlack;
         #ifdef FIX
-            mediump uvec4 a = BLOCK(2, 0), b = BLOCK(-2, 0), c = BLOCK(0, 2), d = BLOCK(0, -2);
-            mediump uvec4 e = BLOCK(2, 2), f = BLOCK(-2, -2), g = BLOCK(2, -2), h = BLOCK(-2, 2);
-            vec4 hi = vec4(max(max(max(a, b), max(c, d)), max(max(e, f), max(g, h))));
-            vec4 lo = vec4(min(min(min(a, b), min(c, d)), min(min(e, f), min(g, h))));
             // Over twice the brightest neighbour + 0.02, or under half the darkest - 0.02, normalised.
-            bvec4 bad = greaterThan(max(v - 2.0 * hi - (0.02 * range - uBlack), lo - 2.0 * v + (uBlack - 0.04 * range)), vec4(0.0));
-            v = mix(v, 0.25 * (vec4(a) + vec4(b) + vec4(c) + vec4(d)), bad);
+            #define BAD greaterThan(max(v - 2.0 * hi - (0.02 * range - uBlack), lo - 2.0 * v + (uBlack - 0.04 * range)), vec4(0.0))
+            mediump uvec4 a = BLOCK(2, 0), b = BLOCK(-2, 0);
+            vec4 hi = vec4(max(a, b)), lo = vec4(min(a, b));
+            if (any(BAD)) {
+                mediump uvec4 c = BLOCK(0, 2), d = BLOCK(0, -2), e = BLOCK(2, 2), f = BLOCK(-2, -2), g = BLOCK(2, -2), h = BLOCK(-2, 2);
+                hi = max(hi, vec4(max(max(c, d), max(max(e, f), max(g, h)))));
+                lo = min(lo, vec4(min(min(c, d), min(min(e, f), min(g, h)))));
+                v = mix(v, 0.25 * (vec4(a) + vec4(b) + vec4(c) + vec4(d)), BAD);
+            }
         #endif
             v = (v - uBlack) / range;
             // The gains at each of the four pixels, and the clip at the lowest of them (see prep's shade).

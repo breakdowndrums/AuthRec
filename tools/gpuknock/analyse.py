@@ -8,7 +8,7 @@ K=(sys.argv.pop(1).rstrip('/')+'/')
 LONG=2048
 WHOLE={319:'encoder frame handed over, not drawn',191:'nothing at all (no encoder draw)',63:'only an empty encoder draw'}
 BITS=[(1,'upload'),(2,'prep'),(8,'develop'),(512,"dials' pyramid"),(1024,"dials' last pass"),(32,'log written'),(4,'encoder draw but 1x1'),
-      (64,"viewfinder's image"),(16,'viewfinder'),(128,'encoder frame'),(256,'encoder draw')]
+      (64,"viewfinder's image"),(16,'viewfinder'),(128,'encoder frame'),(256,'encoder draw'),(4096,"RAW from the camera's buffer (copied)")]
 def name(k):
     way,k='the long way' if k&LONG else '',k&~LONG
     what='' if k==0 else WHOLE.get(k) or 'no '+', '.join(n for b,n in BITS if k&b)

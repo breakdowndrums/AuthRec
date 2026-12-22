@@ -4271,6 +4271,7 @@ class CameraActivity : Activity() {
      * the GPU of before 2026-12-22; quadsidle = false: only the viewfinder does),
      * pulsems = ms (`--ei`: the REC dot's steps; 16 = at the display's rate, as before 2026-12-22),
      * quadcheck = true (the next viewfinder frame developed both ways; the event log says what they differ by),
+     * rawcopy = true (the camera's RAW is copied for the GPU as before 2026-12-22, not read from the camera's buffer),
      * nrdebug = true (log colour NR's frame-wide motion measure every 30 frames),
      * bakedview = false (view math per pixel instead of the baked view LUT, to compare),
      * recdebug = split | dropkey | bars | off (encoder output handling: deliver frames in pieces /
@@ -4444,6 +4445,7 @@ class CameraActivity : Activity() {
         if (extras.containsKey("pulsems")) com.authrec.ui.Pulse.stepMs = extras.getInt("pulsems").toLong()
         if (extras.containsKey("quadsidle")) renderer?.quadsIdle = extras.getBoolean("quadsidle")
         if (extras.containsKey("quadcheck")) renderer?.quadCheck = extras.getBoolean("quadcheck")
+        if (extras.containsKey("rawcopy")) renderer?.rawCopy = extras.getBoolean("rawcopy")
         if (extras.containsKey("knock")) renderer?.knock = extras.getInt("knock")
         if (extras.containsKey("knockcycle")) renderer?.knockCycle = extras.getBoolean("knockcycle")
         extras.getString("knockorder")?.let { v -> renderer?.knockOrder = v.split(',').mapNotNull { it.trim().toIntOrNull() }.toIntArray() }

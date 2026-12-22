@@ -95,6 +95,7 @@ class Job:
         low = max(black[c] / (u["uWhite"] - black[c]) * most[c] * u["uWb"][c] for c in range(4))
         scale = 1 / (top + low)
         t = self.tex
+        self.textures["rawCamera"] = {**self.textures["raw"], "camera": True}   # not copied: RawBuffers
         t("quads", "RGBA16", W // 2, H // 2, linear=True)
         t("viewA", "RGBA32UI", W // 2, H // 2)
         t("viewB", "RGBA16F", W // 2, H // 2)
@@ -106,7 +107,7 @@ class Job:
         for name, src in (("developForDials", f"developForDials({self.curve},true)"), ("developForDialsAny", "developForDials"), ("down", "down"), ("up", "up")):
             self.programs["q_" + name] = {"cs": q + src, "red": list(self.red)}
         for name in ("prep", "prepPlain"):
-            self.pass_("q" + name.capitalize(), "q_" + name, tex={0: "raw", 1: "shading"}, target="quads",
+            self.pass_("q" + name[0].upper() + name[1:], "q_" + name, tex={0: "rawCamera", 1: "shading"}, target="quads",
                        u={"uBlack": black, "uWhite": u["uWhite"], "uWb": u["uWb"], "uPack": [scale, low * scale]})
         m, gain = u["uCamToTarget"], u["uExposure"]     # column by column
         colour = {"uCamToTarget": [v * gain / scale for v in m], "uCamOffset": [-low * gain * (m[r] + m[r + 3] + m[r + 6]) for r in range(3)], "uCurve": self.curve}

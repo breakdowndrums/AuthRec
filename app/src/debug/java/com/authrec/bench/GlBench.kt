@@ -1,5 +1,8 @@
 package com.authrec.bench
 
+import android.graphics.ImageFormat
+import android.media.ImageReader
+import android.media.ImageWriter
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLExt
@@ -11,6 +14,7 @@ import android.os.SystemClock
 import com.authrec.gl.Gl
 import com.authrec.gl.PipelineShaders
 import com.authrec.gl.QuadShaders
+import com.authrec.gl.RawBuffers
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -27,7 +31,7 @@ import kotlin.math.abs
  * files or, with `@name`, as the app's own ([builtin]), so shaders can be tried without building
  * anything. tools/glbench/README.md says how to use it.
  *
- * Job: { textures: {name: {fmt, w, h, d?, linear?, data?}}, buffers: {name: bytes},
+ * Job: { textures: {name: {fmt, w, h, d?, linear?, data?, camera?: true (RAW in a buffer like the camera's)}}, buffers: {name: bytes},
  *   programs: {name: {cs} | {vs, fs}, defs?: {from: to}, red?: [x, y] (QuadShaders.forRed)},
  *   passes: {name: {prog, tex: {unit: name}, img: {unit: [name, fmt]}, ssbo: {unit: name}, u: {uniform: value},
  *            groups: [x, y] | indirect: buffer | target: name | [names], view: [w, h], keep: true (the target's
@@ -128,6 +132,10 @@ internal class GlBench(private val dir: File, private val out: File, private val
             val fmt = format(fmtName)
             val w = t.getInt("w")
             val h = t.getInt("h")
+            if (t.optBoolean("camera")) {
+                textures[name] = Tex(cameraBuffer(t.getString("data"), w, h), GLES30.GL_TEXTURE_2D, fmt, w, h, fmtName)
+                continue
+            }
             val d = t.optInt("d", 0)
             val target = if (d > 0) GLES30.GL_TEXTURE_3D else GLES30.GL_TEXTURE_2D
             val id = IntArray(1).also { GLES30.glGenTextures(1, it, 0) }[0]
@@ -232,6 +240,23 @@ internal class GlBench(private val dir: File, private val out: File, private val
             else chains[name] = list.map { it!! }
         }
         glCheck("load")
+    }
+
+    private val held = ArrayList<Any>()
+
+    /** The RAW in [file] in a buffer like the camera's, read by the GPU as it is (the app's [RawBuffers]). */
+    private fun cameraBuffer(file: String, w: Int, h: Int): Int {
+        val reader = ImageReader.newInstance(w, h, ImageFormat.RAW_SENSOR, 2)
+        val writer = ImageWriter.newInstance(reader.surface, 2, ImageFormat.RAW_SENSOR)
+        val into = writer.dequeueInputImage()
+        RandomAccessFile(File(dir, file), "r").use { f -> into.planes[0].buffer.put(f.channel.map(FileChannel.MapMode.READ_ONLY, 0, w * h * 2L)) }
+        writer.queueInputImage(into)
+        val until = SystemClock.elapsedRealtime() + 3000
+        var image = reader.acquireNextImage()
+        while (image == null && SystemClock.elapsedRealtime() < until) { SystemClock.sleep(5); image = reader.acquireNextImage() }
+        val buffers = RawBuffers.of(w, h)!!
+        held.addAll(listOf(reader, writer, buffers))
+        return buffers.take(image!!).also { check(it != 0) { "the driver won't have a RAW buffer as a texture" } }
     }
 
     private fun setUniform(u: Uniform, v: FloatArray) {

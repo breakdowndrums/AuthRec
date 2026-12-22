@@ -678,8 +678,8 @@ class Renderer(
      * log (recording log: the screen draws the last one), 128 nothing is drawn for the encoder (a
      * gap in the clip), 256 the encoder's frame is handed over without being drawn; with the dials
      * baked in 512 their pyramid and 1024 their last pass (the long way; the short one draws that into the encoder's
-     * surface: 4). 2048 sends a full-size clip's frames the long way (see [QuadPath]): "0,2048,0,2048" compares the
-     * two. With [knockCycle] (adb knockcycle=true) a
+     * surface: 4). 2048 sends a full-size clip's frames the long way (see [QuadPath]), 4096 has the
+     * RAW copied for the short one ([takeRaw]): "0,2048,0,2048" compares the two. With [knockCycle] (adb knockcycle=true) a
      * recording walks through [knockOrder] (adb knockorder="0,63,191"), [KNOCK_NS] each, and logs when each began: one
      * clip, one process, one temperature for all of them.
      */
@@ -1278,6 +1278,8 @@ class Renderer(
             backdrop?.release()
             backdrop = null
             releaseHistory()
+            rawBuffers?.release()
+            rawBuffers = null
             releaseWindowSurface()
             egl.release()
             thread.quitSafely()
@@ -1569,12 +1571,8 @@ class Renderer(
         frameCounter++
         pickKnock()
         stage(0)
-        image.use {
-            if (knockNow and 1 == 0) uploadRaw(it) // glTexSubImage2D copies the data before returning
-            photo?.takeIf { p -> p.taken == 0 && p.keepRaw }?.let { p ->
-                p.raw = runCatching { copyRaw(it) }.onFailure { e -> EventLog.log("Photo: RAW not kept", e) }.getOrNull()
-            }
-        }
+        quadFrame = quadsFor(recording)
+        takeRaw(image)
         pendingLut?.let {
             uploadLut(it)
             pendingLut = null
@@ -1965,6 +1963,61 @@ class Renderer(
         exposureComp = (shownExposure / frameExposure).coerceIn(0.25, 4.0).toFloat()
     }
 
+    /** Debug (adb rawcopy=true): every frame's RAW is copied into rawTex, as before 2026-12-22, to compare. */
+    @Volatile var rawCopy = false
+    private var rawBuffers: RawBuffers? = null
+    /** What this frame's RAW is read from: rawTex, or [rawBuffers]' texture over the camera's own buffer. */
+    private var rawSource = 0
+    /** Whether the GPU reads the camera's buffers right, once known on this phone, and the frames looked at so far. */
+    private var rawVerdict: Boolean? = null
+    private var rawTried = 0
+
+    /**
+     * The frame's RAW for the GPU; [image] is closed here, or by [rawBuffers] when the GPU is done with it.
+     * The short way reads the camera's buffer as it is; everything else gets a copy: the long way's
+     * passes read it more than once, and the GPU is what they're short of.
+     */
+    private fun takeRaw(image: Image) {
+        rawSource = rawTex
+        if (quadFrame && !rawCopy && !quadCheck && knockNow and (1 or KNOCK_RAW_COPY) == 0 && readsCameraBuffers()) {
+            val tex = rawBuffers?.take(image) ?: 0
+            if (tex != 0) {
+                rawSource = tex
+                return
+            }
+            EventLog.log("The camera's buffer isn't a texture any more: RAW copied from now on")
+            rawVerdict = false
+        }
+        rawBuffers?.idle()
+        image.use {
+            if (knockNow and 1 == 0) uploadRaw(it) // glTexSubImage2D copies the data before returning
+            photo?.takeIf { p -> p.taken == 0 && p.keepRaw }?.let { p ->
+                p.raw = runCatching { copyRaw(it) }.onFailure { e -> EventLog.log("Photo: RAW not kept", e) }.getOrNull()
+            }
+            if (quadFrame && recording == null && !rawCopy && rawVerdict == null) tryCameraBuffer(it)
+        }
+    }
+
+    private fun readsCameraBuffers(): Boolean {
+        if (rawVerdict == null) quadStore?.takeIf { it.contains(rawKey()) }?.let { rawVerdict = it.getBoolean(rawKey(), false) }
+        if (rawVerdict == false) return false
+        if (rawBuffers == null) rawBuffers = RawBuffers.of(w, h)
+        return rawVerdict == true
+    }
+
+    /** Of the driver and the lens's RAW size, like [quadKey]. */
+    private fun rawKey() = quadBuild + "RAW ${w}x$h"
+
+    /** Between clips on a phone (driver) that hasn't used them yet: the camera's buffer against the copy just made of it, for as many frames as the reader goes round its buffers more than once. */
+    private fun tryCameraBuffer(image: Image) {
+        val same = runCatching { rawBuffers?.same(image, rawTex) == true }.getOrElse { false }
+        rawTried++
+        if (same && rawTried < RAW_TRIES) return
+        rawVerdict = same
+        quadStore?.edit()?.putBoolean(rawKey(), same)?.apply()
+        EventLog.log("The camera's buffers as textures: " + if (same) "the same RAW in $rawTried frames, no copies from now on" else "not here (frame $rawTried), RAW is copied")
+    }
+
     private var strideLogged = false
     private fun uploadRaw(image: Image) {
         val plane = image.planes[0]
@@ -1990,8 +2043,11 @@ class Renderer(
         val wb = meta?.wbGains ?: floatArrayOf(1f, 1f, 1f, 1f)
         val prepWb = FloatArray(4) { wb[it] * shift[it] }
 
-        quadFrame = quadsFor(recording)
         if (quadFrame && runQuads(meta, prepWb, recording)) return
+        rawBuffers?.last?.takeIf { rawSource != rawTex }?.let { // the short way failed with the RAW not copied
+            uploadRaw(it)
+            rawSource = rawTex
+        }
         if (recording == null) quadPath?.release()
 
         prepRaw(meta, prepWb)
@@ -2124,6 +2180,7 @@ class Renderer(
         quadDials = dials
         quadWhole = false
         if (knockNow and 2 == 0) quadPrep(q, meta, prepWb)
+        if (rawSource != rawTex) rawBuffers?.given() // nothing after this reads it
         stage(2)
         if (dials != null) {
             if (knockNow and 8 == 0) if (rec == null) q.measure(colour, dials) else q.developForDials(colour, dials)
@@ -2148,7 +2205,7 @@ class Renderer(
         val b = meta?.blackLevel ?: FloatArray(4)
         // From 2×2 positions to R, G_even, G_odd, B.
         val black = FloatArray(4) { b[((ry + (it shr 1)) and 1) * 2 + ((rx + it) and 1)] }
-        q.prep(rawTex, shadingTex, black, meta?.whiteLevel ?: 1023f, prepWb, shadingMost, fix = activeCleanup() >= 1)
+        q.prep(rawSource, shadingTex, black, meta?.whiteLevel ?: 1023f, prepWb, shadingMost, fix = activeCleanup() >= 1)
     }
 
     /**
@@ -2244,6 +2301,7 @@ class Renderer(
     private fun compareWays(kind: QuadKind, meta: FrameMeta, prepWb: FloatArray, dials: QuadPath.Dials, cw: Int, ch: Int): QuadPath.Difference {
         val q = quadPath!!
         var finished: FinishTarget? = null
+        rawSource = rawTex
         comparing = true
         try {
             prepRaw(meta, prepWb)
@@ -3701,11 +3759,14 @@ class Renderer(
         private const val KNOCK_PYRAMID = 512
         private const val KNOCK_FINISH = 1024
         private const val KNOCK_LONG_WAY = 2048
+        private const val KNOCK_RAW_COPY = 4096
         /** [compareWays] reads the pictures back this many rows at a time. */
         private const val COMPARE_ROWS = 256
         /** What [tryQuads] found on this phone, across starts of the app (the activity sets it). */
         @Volatile var quadStore: android.content.SharedPreferences? = null
-        /** Frames taken from the reader at most (it has 10; the camera needs some): preview, recording. */
+        /** Frames whose RAW is compared before the camera's buffers are used as they are. */
+        private const val RAW_TRIES = 24
+        /** Frames taken from the reader at most (it has 12; the camera needs some, the GPU a few): preview, recording. */
         private const val MAX_PENDING = 4
         private const val MAX_PENDING_RECORDING = 8
         /** Frames a recording lets wait for the oldest one's capture result (see readyToDevelop). */

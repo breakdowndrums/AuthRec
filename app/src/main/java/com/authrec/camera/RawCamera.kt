@@ -293,9 +293,10 @@ class RawCamera(
         // held back for its capture result, the camera ran out and failed captures in bursts;
         // the 0.6x once stopped delivering altogether after one (2026-10-19). 10, not 6: a
         // recording lets up to 8 frames wait (Renderer.MAX_PENDING_RECORDING) before it skips
-        // any, and they must come out of the reader's share, not the camera's. Buffers are only
+        // any, and they must come out of the reader's share, not the camera's. 12: beside those and
+        // one coming in, up to 3 the GPU is still reading (RawBuffers). Buffers are only
         // allocated when a backlog needs them (25 MB each at 4K).
-        reader = ImageReader.newInstance(size.width, size.height, ImageFormat.RAW_SENSOR, 10)
+        reader = ImageReader.newInstance(size.width, size.height, ImageFormat.RAW_SENSOR, 12)
 
         // A small processed stream nobody looks at: on some lenses (Xiaomi's front and hidden
         // telephoto) the ISP only runs auto exposure / white balance while it has processed
