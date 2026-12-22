@@ -21,6 +21,9 @@ import com.authrec.EventLog
  * - the combined camera runs two sensors for it: its results name another lens as the active one
  *   (where the camera's own streams come from) for [RESULTS_TO_TELL] in a row, while the RAW comes
  *   from ours ([sawTwo]). A camera that names ours, or none, proves nothing: it stays as it was.
+ *   So does one that has named ours at all since it was opened: the Xiaomi 15 Ultra's 3x runs on
+ *   its own lens and goes over to the main one in a dim room now and then, where there's nothing
+ *   to save the rest of the time;
  * - it opens and streams by itself (the lens scan's finding: else it isn't in the list), can be
  *   exposed by hand and can do there all it can through the combined camera ([asGood]: frame rates,
  *   torch, stabilization);
@@ -171,7 +174,7 @@ internal class LensRoutes(context: Context) {
     }
 
     companion object {
-        /** Capture results in a row that have to name another lens (2 s): a camera changing over between lenses does it briefly. */
+        /** Capture results in a row that have to name another lens (2 s), and none before them ours. */
         const val RESULTS_TO_TELL = 60
         private val RATES = listOf(24, 25, 30)
         private const val DARK = -42f

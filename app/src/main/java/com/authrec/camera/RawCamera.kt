@@ -182,10 +182,12 @@ class RawCamera(
     private var activeLens: String? = null
     private var activeLensChanges = 0
     /**
-     * On a zoom route: its results have named another lens as the active one for long while this
-     * one's RAW came, so the combined camera runs both (see [LensRoutes]). Camera thread, once a session.
+     * On a zoom route: its results have named another lens as the active one for long, and never
+     * this one, while this one's RAW came, so the combined camera runs both (see [LensRoutes]).
+     * Camera thread, once a session.
      */
     @Volatile var onTwoSensors: ((active: String) -> Unit)? = null
+    /** How many results in a row have named another lens; -1: one of this session has named ours. */
     private var otherActive = 0
     @Volatile var openRequestedMs = 0L
         private set
@@ -889,12 +891,14 @@ class RawCamera(
                 if (++activeLensChanges <= 20) EventLog.log("$name: the logical camera went from lens $activeLens to $active (frame $resultsSeen, ${sinceOpenMs()} ms after opening)")
                 activeLens = active
             }
-            if (zoomRouted && active != null && active != lens?.physicalId) {
-                if (++otherActive >= LensRoutes.RESULTS_TO_TELL && metaLookups >= LensRoutes.RESULTS_TO_TELL) {
+            if (zoomRouted && otherActive >= 0) when (active) {
+                null -> otherActive = 0
+                lens?.physicalId -> otherActive = -1
+                else -> if (++otherActive >= LensRoutes.RESULTS_TO_TELL && metaLookups >= LensRoutes.RESULTS_TO_TELL) {
                     onTwoSensors?.invoke(active)
                     onTwoSensors = null
                 }
-            } else otherActive = 0
+            }
             if (settings.ae == AeMode.AUTO && !settings.byApp) result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { noteFlicker(it) }
             if (!aeSettled) {
                 val ae = result.get(CaptureResult.CONTROL_AE_STATE)
