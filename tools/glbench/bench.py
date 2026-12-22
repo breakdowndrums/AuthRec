@@ -1,5 +1,5 @@
 """Jobs for the bench app and their results: see README.md. Import it, add passes and chains, run()."""
-import array, json, os, subprocess, threading, time
+import array, hashlib, json, os, subprocess, threading, time
 
 ADB = [os.path.expanduser("~/Library/Android/sdk/platform-tools/adb"), "-s", os.environ.get("SERIAL", "29df42fd")]
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -192,9 +192,8 @@ def run(job, name, out, timeout=600, quiet=False):
     j = job.json()
     for t in j["textures"].values():
         if "data" in t:
-            want = os.path.getsize(f"{job.data}/{t['data']}")
-            have = adb("shell", f"stat -c %s {REMOTE}/{t['data']} 2>/dev/null").strip()
-            if have != str(want) or os.environ.get("REPUSH"): push(f"{job.data}/{t['data']}", t["data"])
+            with open(f"{job.data}/{t['data']}", "rb") as f: want = hashlib.sha1(f.read()).hexdigest()
+            if want not in adb("shell", f"sha1sum {REMOTE}/{t['data']} 2>/dev/null"): push(f"{job.data}/{t['data']}", t["data"])
     for p in j["programs"].values():
         for k in ("cs", "vs", "fs"):
             if k in p and not p[k].startswith("@"):     # a shader file of your own
