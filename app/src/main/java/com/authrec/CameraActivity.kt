@@ -4324,6 +4324,7 @@ class CameraActivity : Activity() {
      * pulsems = ms (`--ei`: the REC dot's steps; 16 = at the display's rate, as before 2026-12-22),
      * quadcheck = true (the next viewfinder frame developed both ways; the event log says what they differ by),
      * rawcopy = true (the camera's RAW is copied for the GPU as before 2026-12-22, not read from the camera's buffer),
+     * stamps = 0 | 1 | 2 (--ei: capture results whose time isn't their image's, the lens's own | the combined camera's too),
      * rawmark = false (with layout = 0: the RAW stream isn't marked as the GPU's, as before 2026-12-22: camera.RawMark),
      * nrdebug = true (log colour NR's frame-wide motion measure every 30 frames),
      * bakedview = false (view math per pixel instead of the baked view LUT, to compare),
@@ -4415,6 +4416,7 @@ class CameraActivity : Activity() {
         extras.getString("lens")?.let { key ->
             lenses.indexOfFirst { it.key == key }.takeIf { it >= 0 && it != lensIndex && recorder == null }?.let { switchLens(it) }
         }
+        if (extras.containsKey("stamps")) com.authrec.camera.RawCamera.debugStamps = extras.getInt("stamps")
         if (extras.containsKey("rawmark")) com.authrec.camera.RawMark.off = !extras.getBoolean("rawmark")
         // Debug: force a session layout (see RawCamera.variant) on the current lens.
         if (extras.containsKey("layout") && recorder == null) {
