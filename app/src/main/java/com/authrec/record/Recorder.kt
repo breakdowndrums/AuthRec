@@ -61,10 +61,10 @@ data class RecordConfig(
  * captured before the first video frame is dropped, so both tracks start together.
  *
  * Pre-roll: the renderer feeds the encoder from the moment REC is pressed, but nothing is kept
- * until [commit] (about a second later): the encoder's input buffers (~50 MB each at 4K) get
- * allocated on first use and froze the GL thread for 100+ ms at a time, and its rate control
- * starts with oversized frames, which together cost some clips 1–15 frames in their first
- * seconds. All of that now happens before the clip begins.
+ * until [commit] (about a second later): the encoder's input buffers (~50 MB each at 4K) got
+ * allocated on first use and froze the GL thread for 100+ ms at a time ([makeBuffers] has them
+ * made beside it), and its rate control starts with oversized frames, which together cost some
+ * clips 1–15 frames in their first seconds. All of that now happens before the clip begins.
  *
  * The file always starts on a key frame, and frames the encoder hands over in several pieces
  * (BUFFER_FLAG_PARTIAL_FRAME) are joined back into one sample. Clips from the Xiaomi 15 Ultra
@@ -251,6 +251,26 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
         Log.i(TAG, "Recording ${config.codec.label} ${width}x$height @ ${config.fps} fps, ${config.bitrateMbps} Mbps " +
             "with ${info.name} paced for $pace fps, audio ${if (audio != null) "on" else "off"} → $name")
     }
+
+    /**
+     * Has all the encoder's input buffers made now, on a thread of their own: 8 to 10, at 4K of
+     * 50 MB each. The first draws into [inputSurface] used to make them one by one, 80–110 ms each:
+     * the viewfinder stood still for most of the pre-roll, and one more inside the clip cost frames
+     * (X14, 2026-12-22; together they take half a second). For the renderer, once its GL surface is
+     * on [inputSurface]: that says what kind of buffer. Android calls it a hint: where a phone
+     * doesn't take it, they come with the draws as before.
+     */
+    fun makeBuffers() {
+        if (!buffersAhead) return
+        thread(name = "encoder buffers") {
+            runCatching {
+                System.loadLibrary("authrec_raw")
+                allocate(inputSurface)
+            }.onFailure { Log.w(TAG, "encoder buffers not made ahead", it) }
+        }
+    }
+
+    private external fun allocate(surface: Surface)
 
     /** The renderer calls this with the sensor timestamp of the first frame it encodes. */
     fun onFirstVideoFrame(timestampNs: Long) {
@@ -666,6 +686,9 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
         @Volatile var debugDropFirstKey = false
         /** Debug (adb encpace=fps): the pace asked of the encoder; 30 = the frame rate's, as before 2026-12-22; 0 = [paceFor]'s. */
         @Volatile var debugPace = 0
+
+        /** Debug (adb encbuffers=false): the encoder's buffers come with the first draws, as before 2026-12-22 ([makeBuffers]). */
+        @Volatile var buffersAhead = true
         /**
          * Debug (adb recdebug=bars): pure red, green, blue, white and a mid grey drawn over the top
          * of every recorded frame, to read back which RGB → Y'CbCr matrix the encoder input applies.

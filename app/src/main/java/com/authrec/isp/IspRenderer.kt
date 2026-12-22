@@ -252,6 +252,7 @@ internal class IspRenderer(
         try {
             check(egl.recordableBits == (if (recorder.config.codec.tenBit) 10 else 8)) { "EGL config doesn't fit the codec's bit depth" }
             recording = Recording(recorder, bake, keep.coerceIn(0.1f, 1f), egl.createWindowSurface(recorder.inputSurface), 1_000_000_000L / fps, onFailed)
+            recorder.makeBuffers()
         } catch (e: Exception) {
             onFailed(e.message ?: e.javaClass.simpleName)
         }

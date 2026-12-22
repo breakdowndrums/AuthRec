@@ -4329,6 +4329,7 @@ class CameraActivity : Activity() {
      * recdebug = split | dropkey | bars | off (encoder output handling: deliver frames in pieces /
      * lose the first key frame; bars: colour bars in the recording; see Recorder),
      * encpace = fps (`--ei`: the pace asked of the encoder; 30 = the frame rate's, as before 2026-12-22; 0 = the usual),
+     * encbuffers = true|false (the encoder's buffers made ahead; false = one by one in the first draws, as before 2026-12-22),
      * open = settings | adjust | ae | iso | shutter | wb | fps | recordings (open that panel or
      * screen, for screenshots on phones that refuse injected taps),
      * recscale = 30..99 (`--ei`: record at that % of the size, to time the scaled develop path; 0 = off),
@@ -4514,6 +4515,7 @@ class CameraActivity : Activity() {
             Recorder.debugBars = it == "bars"
         }
         if (extras.containsKey("encpace")) Recorder.debugPace = extras.getInt("encpace")
+        if (extras.containsKey("encbuffers")) Recorder.buffersAhead = extras.getBoolean("encbuffers")
         // Debug: pretend the battery is this hot (until the next real reading), e.g. fakeheat=47.5.
         if (extras.containsKey("fakeheat")) {
             info.postDelayed({ onHeat(extras.getFloat("fakeheat"), thermalStatus) }, extras.getInt("fakeheatdelay", 500).toLong())

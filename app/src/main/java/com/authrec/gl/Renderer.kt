@@ -1184,6 +1184,7 @@ class Renderer(
         }
         val surface = moved ?: runCatching { egl.createWindowSurface(recorder.inputSurface, config) }
             .onFailure { if (!direct) egl.destroyContext(ctx) }.getOrThrow()
+        if (moved == null) recorder.makeBuffers()
         if (!direct) EventLog.log("Recording through a second GL context (${if (tenBit) 10 else 8}-bit recording, " +
             "${egl.recordableBits}-bit main config)")
         // Narrower than the image (an encoder that takes less): develop at that size instead.
@@ -1692,10 +1693,11 @@ class Renderer(
      * in a 4K pre-roll and lost nothing), so it counts only when clearly hopeless, and not under
      * pipetiming, whose glFinish calls inflate it.
      *
-     * The pre-roll doesn't count: its stalls are the encoder's input queue allocating buffers
-     * lazily inside the first draws (ten 50 MB ones at 4K) and the GPU clocking up, which is what
-     * it's there to absorb. (Priming the encoder with a burst of frames at REC allocated only 6 of
-     * them and held this thread 200–500 ms, which starved the camera: 2026-10-18/19.) Counting 2 lost frames there switched NR
+     * The pre-roll doesn't count: its stalls are the GPU clocking up and, where a phone doesn't
+     * make them ahead (Recorder.makeBuffers), the encoder's input buffers coming one by one inside
+     * the first draws (ten of 50 MB at 4K), which is what it's there to absorb. (Priming the
+     * encoder with a burst of frames at REC allocated only 6 of them and held this thread
+     * 200–500 ms, which starved the camera: 2026-10-18/19.) Counting 2 lost frames there switched NR
      * off in nearly every X14 4K clip (2026-10-18), where it otherwise runs without losses.
      */
     /** What a recorded frame has taken lately (ms), eased over about ten frames. */

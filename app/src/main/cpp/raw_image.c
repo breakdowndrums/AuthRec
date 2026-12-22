@@ -1,8 +1,10 @@
-// The camera's RAW buffers as GL textures, without a copy (gl/RawBuffers.kt). Only this much is
-// native: Java can't make an EGL image of a HardwareBuffer.
+// The camera's RAW buffers as GL textures, without a copy (gl/RawBuffers.kt), and the encoder's
+// buffers made ahead (record/Recorder.kt). Only this much is native: Java can't make an EGL image
+// of a HardwareBuffer, nor ask a Surface for its buffers.
 #include <jni.h>
 #include <android/hardware_buffer.h>
 #include <android/hardware_buffer_jni.h>
+#include <android/native_window_jni.h>
 #define EGL_EGLEXT_PROTOTYPES
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -33,4 +35,12 @@ JNI(void, show)(JNIEnv *env, jobject self, jlong image) {
 JNI(void, destroy)(JNIEnv *env, jobject self, jlong image) {
     PFNEGLDESTROYIMAGEKHRPROC destroy = (PFNEGLDESTROYIMAGEKHRPROC) eglGetProcAddress("eglDestroyImageKHR");
     if (destroy) destroy(eglGetCurrentDisplay(), (EGLImageKHR) image);
+}
+
+/** Every buffer [surface] may need, made now: takes as long as that takes. Android calls it a hint. */
+JNIEXPORT void JNICALL Java_com_authrec_record_Recorder_allocate(JNIEnv *env, jobject self, jobject surface) {
+    ANativeWindow *window = ANativeWindow_fromSurface(env, surface);
+    if (!window) return;
+    ANativeWindow_tryAllocateBuffers(window);
+    ANativeWindow_release(window);
 }

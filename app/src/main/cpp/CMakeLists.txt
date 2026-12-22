@@ -6,7 +6,7 @@
 #   everything plays; its own configure/make, run here as an external project.
 # - SVT-AV1 (third_party/svt-av1, BSD-3-Clause-Clear + AOM patent licence, v4.2.0): AV1.
 # And, each in its own library: raw_image.c, our few lines between the camera's
-# buffers and GL; llama.cpp (third_party/llama.cpp, MIT, v1.2.0, CPU backend only) for
+# buffers, the encoder's and GL; llama.cpp (third_party/llama.cpp, MIT, v1.2.0, CPU backend only) for
 # the look-from-words prototype (lookgen/, com.authrec.lookgen).
 cmake_minimum_required(VERSION 3.22)
 project(authrec_codecs C CXX)
@@ -73,7 +73,7 @@ target_include_directories(authrec_codecs PRIVATE third_party/x265/source ${CMAK
     ${X264_PREFIX}/include third_party/svt-av1/Source/API)
 target_link_libraries(authrec_codecs PRIVATE x265-static x264 SvtAv1Enc log)
 
-# The camera's RAW buffers as textures (gl/RawBuffers.kt).
+# The camera's RAW buffers as textures (gl/RawBuffers.kt), the encoder's made ahead (record/Recorder.kt).
 add_library(authrec_raw SHARED raw_image.c)
 target_link_libraries(authrec_raw PRIVATE EGL GLESv3 android nativewindow)
 
