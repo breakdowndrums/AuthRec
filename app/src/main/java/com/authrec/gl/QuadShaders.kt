@@ -48,12 +48,9 @@ internal object QuadShaders {
     """.trimIndent()
 
     /**
-     * RAW → the image of quads, drawn: normalised, hot and dead pixels repaired, lens shading and white
-     * balance, clipped neutral, as [PipelineShaders.prepFixDefects] (the same tests in RAW counts;
-     * FIX left out: [PipelineShaders.prep]). Written as fixed point over exactly the range the
-     * values can have (uPack): in a 16-bit float image the light next to a lamp came out up to 21
-     * codes off, the demosaic taking large values from each other there. On the X14 0.57× what the
-     * compute pass into R32F cost.
+     * A quad of the RAW (the one under this fragment, a target pixel a quad): normalised, hot and dead pixels
+     * repaired, lens shading and white balance, clipped neutral, as [PipelineShaders.prepFixDefects] (the
+     * same tests in RAW counts; FIX left out: [PipelineShaders.prep]).
      *
      * The fix looks at the two neighbours in a pixel's own rows first, which nearly every pixel passes, and
      * at the other six only where they don't clear it: the same picture, and what makes reading the
@@ -61,18 +58,16 @@ internal object QuadShaders {
      * though each looked cheaper: all four straight neighbours first (1.12×), one shading read a
      * quad and its slope (1.14×).
      */
-    val prep = HEAD.trimIndent() + "\n" + """
+    private val prepared = """
         #define FIX
         $ORDER
         layout(binding = 0) uniform highp usampler2D uRaw;
-        layout(binding = 1) uniform mediump sampler2D uShading;  // R, G_even, G_odd, B gains
+        layout(binding = 2) uniform mediump sampler2D uShading;  // R, G_even, G_odd, B gains
         uniform vec4 uBlack;    // R, G_even, G_odd, B
         uniform float uWhite;
         uniform vec4 uWb;
-        uniform vec2 uPack;     // value * x + y fills the image's 0..1
-        layout(location = 0) out highp vec4 oQuad;
         #define BLOCK(x, y) textureGatherOffset(uRaw, uv, ivec2(x, y)).ORDER
-        void main() {
+        vec4 prepared() {
             vec2 texel = 1.0 / vec2(textureSize(uRaw, 0));
             vec2 uv = gl_FragCoord.xy * 2.0 * texel;
             mediump uvec4 q = BLOCK(0, 0);
@@ -94,14 +89,27 @@ internal object QuadShaders {
             vec2 t = 0.5 * vec2(TOWARD) * texel;
             vec4 g0 = texture(uShading, uv - t) * uWb, g1 = texture(uShading, uv + vec2(t.x, -t.y)) * uWb;
             vec4 g2 = texture(uShading, uv + vec2(-t.x, t.y)) * uWb, g3 = texture(uShading, uv + t) * uWb;
-            v = min(v * vec4(g0.x, g1.y, g2.z, g3.w), vec4(min(min(g0.x, g0.y), min(g0.z, g0.w)), min(min(g1.x, g1.y), min(g1.z, g1.w)),
-                                                         min(min(g2.x, g2.y), min(g2.z, g2.w)), min(min(g3.x, g3.y), min(g3.z, g3.w))));
-            oQuad = v * uPack.x + uPack.y;
+            return min(v * vec4(g0.x, g1.y, g2.z, g3.w), vec4(min(min(g0.x, g0.y), min(g0.z, g0.w)), min(min(g1.x, g1.y), min(g1.z, g1.w)),
+                                                            min(min(g2.x, g2.y), min(g2.z, g2.w)), min(min(g3.x, g3.y), min(g3.z, g3.w))));
         }
+    """.trimIndent() + "\n"
+
+    /** A pass that reads the RAW, without the pixel fix (clean-up off). */
+    fun plain(source: String) = source.replace("#define FIX", "")
+
+    /**
+     * RAW → the image of quads, drawn. Written as fixed point over exactly the range the values can
+     * have (uPack): in a 16-bit float image the light next to a lamp came out up to 21 codes off, the
+     * demosaic taking large values from each other there. On the X14 0.57× what the compute pass into R32F cost.
+     */
+    val prep = HEAD.trimIndent() + "\n" + prepared + """
+        uniform vec2 uPack;     // value * x + y fills the image's 0..1
+        layout(location = 0) out highp vec4 oQuad;
+        void main() { oQuad = prepared() * uPack.x + uPack.y; }
     """.trimIndent()
 
-    /** [prep] without the pixel fix (clean-up off). */
-    val prepPlain get() = prep.replace("#define FIX", "")
+    /** [prep] without the pixel fix. */
+    val prepPlain get() = plain(prep)
 
     /** Camera colour (as [prep] packed it) → log, all three channels at once ([PipelineShaders]' encodeLog). */
     private val log = """
@@ -528,16 +536,17 @@ internal object QuadShaders {
     """
 
     /**
-     * The dials' last step, drawn like [developView]: [PipelineShaders.photoFinish] on the packed view.
+     * The dials' last step, drawn like [developView]: [PipelineShaders.photoFinish] on the [view] that viewAt
+     * reads there, a picture of [size], with [own], log brightness at the pixel's own scale.
      * Level 1 and [up]'s image lie on one grid, so their B-spline's weights are worked out once
      * (0.89×). Their eight reads are nearly half of this pass; read bilinearly the picture came out
      * up to 11 codes off, and made at half size first it was no faster.
      */
-    val finish = HEAD.trimIndent() + "\n" + PACKED.trimIndent() + "\n" + PYRAMID.trimIndent() + "\n" +
+    private fun finish(view: String, size: String, own: String) = HEAD.trimIndent() + "\n" + view.trimIndent() + "\n" + PYRAMID.trimIndent() + "\n" +
         PipelineShaders.FINISH_COMMON.trimIndent() + "\n" + PipelineShaders.DIALS.trimIndent() + "\n" + """
         void main() {
             ivec2 p = uMap.xy + uMap.zw * ivec2(gl_FragCoord.xy);
-            vec2 uv = (vec2(p) + 0.5) / vec2(textureSize(uL0, 0) * 2);
+            vec2 uv = (vec2(p) + 0.5) / vec2($size);
             // PipelineShaders' smoothRead, for both images at once.
             vec2 size = vec2(textureSize(uL1, 0));
             vec2 x = uv * size - 0.5;
@@ -555,9 +564,13 @@ internal object QuadShaders {
             vec4 k = vec4(g0.x * g0.y, g1.x * g0.y, g0.x * g1.y, g1.x * g1.y);
             float b1 = dot(k, vec4(texture(uL1, h0).r, texture(uL1, h10).r, texture(uL1, h01).r, texture(uL1, h1).r));
             vec4 coarse = k.x * texture(uCoarse, h0) + k.y * texture(uCoarse, h10) + k.z * texture(uCoarse, h01) + k.w * texture(uCoarse, h1);
-            oColour = vec4(dials(clamp(viewAt(p), 0.0, 1.0), texture(uL0, uv).r, b1, coarse.xy, coarse.gba), 1.0);
+            vec3 c = clamp(viewAt(p), 0.0, 1.0);
+            oColour = vec4(dials(c, $own, b1, coarse.xy, coarse.gba), 1.0);
         }
     """.trimIndent()
+
+    /** On the packed view. */
+    val finish = finish(PACKED, size = "textureSize(uL0, 0) * 2", own = "texture(uL0, uv).r")
 
     /**
      * The viewfinder's image, about as large as it's shown: a colour per quad ([PipelineShaders]'
@@ -594,7 +607,65 @@ internal object QuadShaders {
         }
     """.trimIndent()
 
-    /** An image as it is, pixel by pixel ([QuadPath.compare]: the long way's picture without the resampling of a draw). */
+    // ---- A 2K clip without colour NR: a colour a quad, no demosaic, so no image of quads either ----
+
+    /**
+     * RAW → the frame, in one draw into the image that the encoder and the screen both take: a quad's
+     * colour as [PipelineShaders]' superpixelMain bins it, developed. Over the image of quads it was written and
+     * read once more, then as a view in half floats (recording log: and a log). On the X14 0.80× the GPU
+     * time of that with a look, 0.70× recording log, 0.81× with the dials, and 0.59×, 0.57× and 0.69× the long
+     * way's; next to nothing (a code of 1023 on one value in 10000) from the long way's picture, since nothing
+     * is rounded on the way.
+     */
+    private fun superpixel(view: Boolean) = HEAD.trimIndent() + "\n" + prepared + log + (if (view) PipelineShaders.viewCommon else "") + """
+        layout(location = 0) out highp vec4 oColour;
+        void main() {
+            vec4 q = prepared();
+            vec3 c = logOf(vec3(q.x, 0.5 * (q.y + q.z), q.w));
+            oColour = vec4(${if (view) "viewOf(c)" else "c"}, 1.0);
+        }
+    """.trimIndent()
+    val superpixelLog = superpixel(view = false)
+    val superpixelView = superpixel(view = true)
+
+    /** With dials, from that view in half floats: their pyramid's level 1, [PipelineShaders.finishDown]'s level 0 there (the frame is as large as this one's level 0). */
+    val superpixelLevel = """
+        #version 310 es
+        precision highp float;
+        precision highp int;
+        layout(local_size_x = 16, local_size_y = 16) in;
+        layout(binding = 0) uniform highp sampler2D uView;
+        layout(rgba16f, binding = 0) writeonly uniform highp image2D uOut;
+        uniform float uDehaze;
+    """.trimIndent() + "\n" + measure + """
+        void main() {
+            ivec2 o = ivec2(gl_GlobalInvocationID.xy), last = textureSize(uView, 0) - 1;
+            if (o.x >= imageSize(uOut).x || o.y >= imageSize(uOut).y) return;
+            vec4 sum = vec4(0.0);
+            for (int i = 0; i < 4; i++) sum += measured(clamp(texelFetch(uView, min(o * 2 + ivec2(i & 1, i >> 1), last), 0).rgb, 0.0, 1.0));
+            imageStore(uOut, o, 0.25 * sum);
+        }
+    """.trimIndent()
+
+    /** And their last step, from it into the frame. */
+    val superpixelFinish = finish("""
+        layout(binding = 0) uniform highp sampler2D uView;
+        uniform ivec4 uMap;
+        layout(location = 0) out highp vec4 oColour;
+        vec3 viewAt(ivec2 p) { return texelFetch(uView, p, 0).rgb; }
+    """, size = "textureSize(uView, 0)", own = "brightnessAndDark(c).x")
+
+    /** The viewfinder's image of a frame recorded as log. */
+    val superpixelLook = HEAD.trimIndent() + "\n" + """
+        layout(binding = 0) uniform highp sampler2D uLog;
+        layout(location = 0) out highp vec4 oColour;
+        uniform vec2 uSize;     // the target's
+        uniform int uCurve;
+    """.trimIndent() + "\n" + PipelineShaders.viewCommon + """
+        void main() { oColour = vec4(viewOf(texture(uLog, gl_FragCoord.xy / uSize).rgb), 1.0); }
+    """.trimIndent()
+
+    /** An image as it is, pixel by pixel ([QuadPath.compare]: the long way's picture without the resampling of a draw; a 2K clip's frame on its way to the encoder). */
     val copy = HEAD.trimIndent() + "\n" + """
         layout(binding = 0) uniform highp sampler2D uImage;
         uniform ivec4 uMap;
@@ -639,6 +710,7 @@ internal object QuadShaders {
     val revision by lazy {
         val long = PipelineShaders.run { listOf(prepFixDefects, develop, developFast, developSuperpixel, developQuads(false), developQuads(true), coarseColour, colourChange, finishDown, finishUp, photoFinish) }
         (listOf(prep, developLog, developView, developForDials(0, oneTable = true), blocks, developNr(0, oneTable = true, fast = false, onLog = false, dials = true),
-            developNr(0, oneTable = true, fast = true, onLog = true, dials = false), measureQuads, down, up, finish, unpacked, unpackedView, viewfinder, pattern) + long).hashCode()
+            developNr(0, oneTable = true, fast = true, onLog = true, dials = false), measureQuads, down, up, finish, unpacked, unpackedView, viewfinder,
+            superpixelLog, superpixelView, superpixelLevel, superpixelFinish, superpixelLook, copy, pattern) + long).hashCode()
     }
 }

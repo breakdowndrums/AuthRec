@@ -4319,6 +4319,7 @@ class CameraActivity : Activity() {
      * the GL thread's own time per stage),
      * quads = false (full-size clips, and without colour NR the viewfinder between clips, take the longer way through
      * the GPU of before 2026-12-22; quadsidle = false: only the viewfinder does; quadsnr = false: only clips with colour NR;
+     * quads2k = false: only 2K clips without colour NR, as those with it do;
      * quadshalf = false: 2K clips and the viewfinder with colour NR take all of it, not only its last passes),
      * pulsems = ms (`--ei`: the REC dot's steps; 16 = at the display's rate, as before 2026-12-22),
      * quadcheck = true (the next viewfinder frame developed both ways; the event log says what they differ by),
@@ -4501,6 +4502,7 @@ class CameraActivity : Activity() {
         if (extras.containsKey("quadsidle")) renderer?.quadsIdle = extras.getBoolean("quadsidle")
         if (extras.containsKey("quadsnr")) renderer?.quadsNr = extras.getBoolean("quadsnr")
         if (extras.containsKey("quadshalf")) renderer?.quadsHalf = extras.getBoolean("quadshalf")
+        if (extras.containsKey("quads2k")) renderer?.quads2k = extras.getBoolean("quads2k")
         if (extras.containsKey("quadcheck")) renderer?.quadCheck = extras.getBoolean("quadcheck")
         if (extras.containsKey("rawcopy")) renderer?.rawCopy = extras.getBoolean("rawcopy")
         if (extras.containsKey("knock")) renderer?.knock = extras.getInt("knock")

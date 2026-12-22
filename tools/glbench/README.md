@@ -7,9 +7,10 @@ HyperOS refuses a second app over adb), takes a job file and writes a result fil
 - `input.py <out dir> <look.cube> [raw.bin meta.json]` makes the input: a synthetic 4096×3072 RAW (gradients, fine
   stripes at all angles, clipped lamps, hot pixels, noise), or a real one (`cmd=refshot` writes it), with a shading map
   and a look.
-- `check.py <input dir> <out dir>` holds the short way of a full-size clip (`QuadPath`) against the long one, for all
-  log curves, Bayer orders and Dehaze signs, at 4096 and 4080 pixels, without colour NR and with both kinds of it, in
-  10-bit codes. **Run it after touching either's shaders.** `check.py … cost` compares what they cost.
+- `check.py <input dir> <out dir>` holds the short way of a clip (`QuadPath`) against the long one, in full size and in
+  2K, for all log curves, Bayer orders and Dehaze signs, at 4096 and 4080 pixels, without colour NR and (full size) with
+  both kinds of it, in 10-bit codes. **Run it after touching either's shaders.** `check.py … cost` compares what they
+  cost.
 - `bench.py` is for trying things: a `Job` holds the app's own passes (`@name`, `@QuadShaders.name`) for both ways; add
   your own (`j.programs["mine"] = {"cs": "path/mine.comp"}`, `j.pass_(…)`, `j.chain(…)`), then `j.cmp`, `j.duel` or
   `j.time`, and `run(j, name, out)`.

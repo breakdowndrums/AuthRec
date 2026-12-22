@@ -108,7 +108,7 @@ class Job:
         for name, src in (("developForDials", f"developForDials({self.curve},true)"), ("developForDialsAny", "developForDials"), ("down", "down"), ("up", "up")):
             self.programs["q_" + name] = {"cs": q + src, "red": list(self.red)}
         for name in ("prep", "prepPlain"):
-            self.pass_("q" + name[0].upper() + name[1:], "q_" + name, tex={0: "rawCamera", 1: "shading"}, target="quads",
+            self.pass_("q" + name[0].upper() + name[1:], "q_" + name, tex={0: "rawCamera", 2: "shading"}, target="quads",
                        u={"uBlack": black, "uWhite": u["uWhite"], "uWb": u["uWb"], "uPack": [scale, low * scale]})
         m, gain = u["uCamToTarget"], u["uExposure"]     # column by column
         colour = {"uCamToTarget": [v * gain / scale for v in m], "uCamOffset": [-low * gain * (m[r] + m[r + 3] + m[r + 6]) for r in range(3)], "uCurve": self.curve}
@@ -137,6 +137,60 @@ class Job:
         self.chain("short dials exact, any look", ["qPrep", "qDevelopForDialsAny"] + self.pyramid + ["qFinish"])
         self.unpack = [1 / scale, -low]
         self.quad_colour = colour
+
+    def superpixel_ways(self):
+        """2K clips without colour NR: "long 2K log", "short 2K log" (and " exact"), and so for "baked" and "dials", each up to the
+        encoder's image and the screen's; "quads 2K ...", the way they go with colour NR (the short way's first pass, then the long way's)."""
+        u, g, t = self.u, groups, self.tex
+        w, h = W // 2, H // 2
+        for name in ("spView", "spLog", "spFin"): t(name, "RGBA16F", w, h, linear=True)
+        for name in ("enc2", "whole"): t(name, "RGB10_A2", w, h, linear=True)
+        sizes = self.levels[1:] + [tuple((s + 1) // 2 for s in self.levels[5])]
+        for k in range(6):
+            for x in "bg": t(f"sp_{x}{k}", "RGBA16F", *sizes[k], linear=True)
+        for name in ("spCoarse", "spCoarseGlow"): t(name, "RGBA16F", *sizes[0], linear=True)
+        off, half = {"uTnr": 0, "uTnrOnLog": 0}, [g(w), g(h)]
+        self.programs.update({"superpixel": {"cs": "@developSuperpixel"}, "superpixelQuads": {"cs": "@developQuads(true)"}})
+        for name, log in (("Baked", 0), ("Log", 1)):
+            for prog, src, more in (("superpixel", "linear", {}), ("superpixelQuads", "quads", {"uUnpack": self.unpack})):
+                self.pass_(prog + name, prog, tex={0: src, 1: "lut", 2: "nohist", 3: "nohist"}, img={0: ("spView", "RGBA16F"), 1: ("spLog", "RGBA16F"), 2: ("nohist", "RGBA16F")},
+                           ssbo={0: "motion"}, u={**self.look, **self.colour, "uWriteLog": log, "uWriteView": 1, **off, **more}, groups=half)
+        for k in range(6):
+            self.pass_(f"spDown{k}", "finishDown", tex={0: "spView" if k == 0 else f"sp_b{k-1}", 1: "spView" if k == 0 else f"sp_g{k-1}"},
+                       img={0: (f"sp_b{k}", "RGBA16F"), 1: (f"sp_g{k}", "RGBA16F")}, u={"uLevel": k}, groups=[g(sizes[k][0]), g(sizes[k][1])])
+        # The levels as blurred as the full size's 1, 3 and 5: one lower here (Renderer's finishLevel).
+        self.pass_("spUp", "finishUp", tex={0: "sp_b2", 1: "sp_b4", 2: "sp_g0", 3: "sp_g1", 4: "sp_g2", 5: "sp_g3", 6: "sp_g4"},
+                   img={0: ("spCoarse", "RGBA16F"), 1: ("spCoarseGlow", "RGBA16F")}, u={"uGlow": 1 if self.dials[2] < 0 else 0}, groups=[g(sizes[0][0]), g(sizes[0][1])])
+        knobs = {"uTexture": self.dials[0], "uClarity": self.dials[1], "uDehaze": self.dials[2]}
+        self.pass_("spFinish", "photoFinish", tex={0: "spView", 1: "sp_b0", 2: "sp_b0", 3: "spCoarse", 4: "spCoarseGlow"}, img={0: ("spFin", "RGBA16F")}, u={"uB0Self": 1, **knobs}, groups=half)
+        dials = [f"spDown{k}" for k in range(6)] + ["spUp", "spFinish"]
+        whole, flipped = {"uImage": 0, "uRotation": 0, "uCrop": [0, 0, 1, 1]}, [0, h - 1, 1, -1]
+        for name, src, shown in (("Dials", "spFin", "spFin"), ("Baked", "spView", "spView"), ("Log", "spLog", "spView"), ("Whole", "whole", "whole")):
+            self.pass_("spEnc" + name, "display", tex={0: src}, target="enc2", u=whole)
+            self.pass_("spScreen" + name, "display", tex={0: shown}, target="screen", u=whole)
+            self.pass_("spCopy" + name, "copy", tex={0: src}, target="enc2", u={"uMap": flipped})
+        for way, prep, dev in (("long", "prepFix", "superpixel"), ("quads", "qPrep", "superpixelQuads")):
+            for name, passes in (("Log", []), ("Baked", []), ("Dials", dials)):
+                first = [prep, dev + ("Log" if name == "Log" else "Baked")] + passes
+                self.chain(f"{way} 2K {name.lower()}", first + ["spEnc" + name, "spScreen" + name])
+                self.chain(f"{way} 2K {name.lower()} exact", first + ["spCopy" + name])
+        # ---- QuadPath.superpixel and superpixelDials ----
+        q = "@QuadShaders."
+        for name in ("superpixelLog", "superpixelView", "superpixelFinish", "superpixelLook"):
+            self.programs["q_" + name] = {"vs": q + "vertex", "fs": q + name, "red": list(self.red)}
+        self.programs["q_superpixelLevel"] = {"cs": q + "superpixelLevel"}
+        raw = {k: v for k, v in self.passes["qPrep"]["u"].items() if k != "uPack"}
+        colour = {"uCamToTarget": [v * u["uExposure"] for v in u["uCamToTarget"]], "uCamOffset": [0, 0, 0], "uCurve": self.curve}
+        self.pass_("qSpLog", "q_superpixelLog", tex={0: "rawCamera", 2: "shading"}, target="whole", u={**raw, **colour})
+        for name, target in (("qSpView", "whole"), ("qSpHalf", "spView")):
+            self.pass_(name, "q_superpixelView", tex={0: "rawCamera", 1: "lut", 2: "shading"}, target=target, u={**raw, **colour, **self.look})
+        self.pass_("qSpLevel", "q_superpixelLevel", tex={0: "spView"}, img={0: ("l1", "RGBA16F")}, u={"uDehaze": self.dials[2]}, groups=[g(sizes[0][0]), g(sizes[0][1])])
+        self.pass_("qSpFinish", "q_superpixelFinish", tex={0: "spView", 6: "l1", 7: "surround"}, target="whole", u={**knobs, "uMap": [0, 0, 1, 1]})
+        self.pass_("qSpLook", "q_superpixelLook", tex={0: "whole", 1: "lut"}, target="small", u={**self.look, "uCurve": self.curve, "uSize": [1600, 1200]})
+        for name, passes, screen in (("log", ["qSpLog"], ["qSpLook", "qScreen"]), ("baked", ["qSpView"], ["spScreenWhole"]),
+                                     ("dials", ["qSpHalf", "qSpLevel"] + self.pyramid[1:] + ["qSpFinish"], ["spScreenWhole"])):
+            self.chain(f"short 2K {name}", passes + ["spCopyWhole"] + screen)
+            self.chain(f"short 2K {name} exact", passes + ["spCopyWhole"])
 
     def nr_ways(self, fast=False, frames=("raw", "raw2", "raw"), noise=(1.3e-3, 4.8e-6)):
         """Colour NR both ways, as Renderer runs it: the chains "long nr log exact", "short nr log exact", and so for
@@ -172,7 +226,7 @@ class Job:
                        u={"uWb": u["uWb"], "uNoiseRaw": list(noise), "uFresh": 0 if f else 1, "uSlot": slot, "uRawSize": [W, H]}, groups=[g(W // 4), g(H // 4)])
             pre = {**{k: u[k] for k in ("uBlack", "uWhite", "uWb")}, "uRedOffset": list(self.red)}
             self.pass_(f"prepFix{f}", "prepFix", tex={0: raw, 1: "shading"}, img={0: ("linear", "R32F")}, u=pre, groups=[g(W // 2), g(H // 2)])
-            self.passes[f"qPrep{f}"] = {**self.passes["qPrep"], "tex": {"0": raw, "1": "shading"}}
+            self.passes[f"qPrep{f}"] = {**self.passes["qPrep"], "tex": {"0": raw, "2": "shading"}}
             for name, on_log, dials in (("log", 1, False), ("baked", 0, False), ("dials", 0, True)):
                 self.pass_(f"nr {name}{f}", "developNr", tex={0: "linear", 1: "lut", 2: hr, 3: "keep"},
                            img={0: ("view", "RGBA16F"), 1: ("log", "RGBA16F"), 2: (hw, "RGBA16F")}, ssbo={0: "motion"},
