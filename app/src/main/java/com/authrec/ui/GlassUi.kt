@@ -174,6 +174,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         })
     }
     private var lensKeys = emptyList<String>()
+    /** Which lens of the list each chip stands for, in the chips' order ([rebuildLenses]). */
+    private var chipOrder = emptyList<Int>()
     /** Which of [fakeLensLabels] is "in use" (their chips are keyed -1, -2, …). */
     private var fakeLens = -2
     /** The digital zoom a drag sets on [fakeLensLabels]' lens in use (nothing behind it: for the ruler and the chip's label). */
@@ -1872,13 +1874,24 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     private fun rebuildLenses() {
         val fake = fakeLensLabels
         val order = fake?.indices?.map { -1 - it } ?: a.lensOrder().filter { !a.lenses[it].front }
-        val keys = fake?.map { "fake $it" } ?: order.map { a.lenses[it].key }
+        val keys = fake?.map { "fake $it" } ?: order.map { a.lenses[it].sensorId }
         fun label(i: Int) = if (i < 0) fake!![-1 - i] else a.lenses[i].label
         fun pick(i: Int) {
             if (i < 0) { fakeLens = i; fakeZoom = 1f; update() } else lensChipTapped(i) // the lens in use while zoomed: back to its whole frame
         }
-        if (keys == lensKeys && lensChips.size == order.size) return
+        if (keys == lensKeys && lensChips.size == order.size) {
+            // A lens opened the other way it has (camera.LensRoutes) is another one in the list, and the same
+            // to the controls: its chip stays, or a zoom drag that changed the lens would lose the chip under the finger.
+            if (order != chipOrder) {
+                val chips = chipOrder.map { lensChips.getValue(it) }
+                lensChips.clear()
+                order.forEachIndexed { n, i -> lensChips[i] = chips[n] }
+                chipOrder = order
+            }
+            return
+        }
         lensKeys = keys
+        chipOrder = order
         lensColumn.reset()
         lensColumn.removeAllViews()
         lensChips.clear()
@@ -1924,7 +1937,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             setShadowLayer(3f, 0f, 1f, 0x80000000.toInt())
             gravity = Gravity.CENTER
             maxLines = 1
-            setOnClickListener { pick(i) }
+            val place = order.indexOf(i)
+            setOnClickListener { pick(chipOrder[place]) }
             setOnLongClickListener { a.showLensMenu(it); true }
             UiKit.pressAnimation(this)
             zoomDrag(this)

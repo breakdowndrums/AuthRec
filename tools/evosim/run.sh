@@ -6,6 +6,9 @@
 #   tools/evosim/run.sh dump <hist.txt> [file.cube [expects [dehaze]]]
 #                                          a scene measured on a phone (adb hook evodump=true, the
 #                                          EVOHIST line from logcat): where each strength settles
+#   tools/evosim/run.sh level [trace]      the brightness over a lens change (LevelSim.java)
+#   tools/evosim/run.sh af [trace]         whether a lens focuses by itself (AfSim.java)
+#   tools/evosim/run.sh ae [trace]         the app's own auto exposure on such a lens (AeSim.java)
 # Needs Android Studio's JDK; builds the Kotlin first (the classes Gradle leaves in app/build).
 R=${0:a:h:h:h}
 export JAVA_HOME="${JAVA_HOME:-/Applications/Android Studio.app/Contents/jbr/Contents/Home}"
@@ -13,4 +16,7 @@ export JAVA_HOME="${JAVA_HOME:-/Applications/Android Studio.app/Contents/jbr/Con
 STDLIB=$(find ~/.gradle/caches/modules-2 -name "kotlin-stdlib-2*.jar" | sort | tail -1)
 CP="$R/app/build/intermediates/built_in_kotlinc/debug/compileDebugKotlin/classes:$STDLIB"
 if [ "$1" = white ]; then "$JAVA_HOME/bin/java" -cp "$CP" ${0:a:h}/WhiteSim.java "$2"
+elif [ "$1" = level ]; then "$JAVA_HOME/bin/java" -cp "$CP" ${0:a:h}/LevelSim.java "$@"
+elif [ "$1" = af ]; then "$JAVA_HOME/bin/java" -cp "$CP" ${0:a:h}/AfSim.java "$@"
+elif [ "$1" = ae ]; then T=$(mktemp -d); "$JAVA_HOME/bin/javac" -cp "$CP" -d $T ${0:a:h}/AeSim.java ${0:a:h}/LevelSim.java && "$JAVA_HOME/bin/java" -cp "$CP:$T" AeSim "$@"; rm -r $T
 else "$JAVA_HOME/bin/java" -cp "$CP" ${0:a:h}/EvoSim.java "$@"; fi

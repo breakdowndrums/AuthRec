@@ -76,6 +76,8 @@ enum class AeMode { AUTO, LOCKED, MANUAL, PRIORITY }
 data class CaptureSettings(
     val fps: Int = 30,
     val ae: AeMode = AeMode.AUTO,
+    /** AUTO and LOCKED, but it's the app that sets [iso] and [exposureNs] (gl/AutoExposure). */
+    val byApp: Boolean = false,
     /** Exposure compensation in [SensorInfo.evStep] units (AUTO and LOCKED). */
     val evSteps: Int = 0,
     /** Manual mode only. */
@@ -85,6 +87,8 @@ data class CaptureSettings(
     val af: AfMode = AfMode.CONTINUOUS,
     /** Tapped spot in the image (0..1 on both axes) that AF and AE are weighted to; null = whole scene. */
     val focusPoint: PointF? = null,
+    /** On a lens opened by itself ([RawCamera.focusMiddle]): continuous autofocus looks at more than the middle ([FocusArea]). */
+    val focusWide: Boolean = false,
     /** MANUAL only: 0 = infinity, [SensorInfo.minFocusDiopters] = closest. */
     val focusDiopters: Float = 0f,
     /** Photo mode: MANUAL's shutter may stay open past a frame (to [RawCamera.PHOTO_LONGEST_NS]); the frame lasts as long. */
@@ -121,6 +125,8 @@ class FrameMeta(
     val noise: FloatArray? = null,
     /** SENSOR_TIMESTAMP of the capture, to match the RAW image it belongs to. */
     val timestamp: Long = 0L,
+    /** The f-number (0: not reported). A few phones' main lenses have more than one, and use them to expose. */
+    val aperture: Float = 0f,
 )
 
 /**
@@ -162,9 +168,15 @@ class RawCamera(
 
     /** Capture results in the current session, and when the current open was requested (elapsedRealtime). */
     @Volatile var resultsSeen = 0
+        private set
     private var activeLens: String? = null
     private var activeLensChanges = 0
-        private set
+    /**
+     * On a zoom route: its results have named another lens as the active one for long while this
+     * one's RAW came, so the combined camera runs both (see [LensRoutes]). Camera thread, once a session.
+     */
+    @Volatile var onTwoSensors: ((active: String) -> Unit)? = null
+    private var otherActive = 0
     @Volatile var openRequestedMs = 0L
         private set
     /** A [referenceCapture] has the session: no preview frames until it's done. */
@@ -339,7 +351,8 @@ class RawCamera(
         this.settings = settings
         // Set here too, so the watchdog never compares against an older open while this one queues.
         openRequestedMs = SystemClock.elapsedRealtime()
-        handler.post { if (!opened) openNow() }
+        resultsSeen = 0
+        handler.post { if (!opened && !gone) openNow() }
     }
 
     private val name get() = "lens ${lens?.key ?: info.cameraId}${lens?.zoomRatio?.takeIf { it != 1f }?.let { " @%.2fx".format(it) } ?: ""}"
@@ -354,6 +367,8 @@ class RawCamera(
         resultsSeen = 0
         metaLookups = 0
         metaMatched = 0
+        otherActive = 0
+        aeSettled = false
         referenceCapturing = false // one cut short by a close never finished
         capturesFailed = 0
         openRequestedMs = SystemClock.elapsedRealtime()
@@ -504,12 +519,12 @@ class RawCamera(
             set(CaptureRequest.CONTROL_AWB_LOCK, st.awbLock)
             // Logical multi-cameras pick their active lens (and run that lens's native AF) from the zoom ratio.
             lens?.zoomRatio?.takeIf { it != 1f }?.let { set(CaptureRequest.CONTROL_ZOOM_RATIO, it) }
-            when (st.ae) {
+            when (if (st.byApp) AeMode.PRIORITY else st.ae) {
                 AeMode.AUTO, AeMode.LOCKED -> {
                     set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                     set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(st.fps, st.fps))
                     set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, st.evSteps.coerceIn(info.evRange.lower, info.evRange.upper))
-                    set(CaptureRequest.CONTROL_AE_LOCK, st.ae == AeMode.LOCKED)
+                    set(CaptureRequest.CONTROL_AE_LOCK, st.ae == AeMode.LOCKED && aeSettled)
                 }
                 AeMode.MANUAL, AeMode.PRIORITY -> {
                     // Exposure can't be longer than the frame, unless Photo mode lets the frame last longer.
@@ -526,11 +541,16 @@ class RawCamera(
             when {
                 // Fixed-focus lenses (ultrawide, front) only accept AF off.
                 info.minFocusDiopters <= 0f -> set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                debugAfDead && !zoomRouted && (st.af == AfMode.CONTINUOUS || st.af == AfMode.TAP) -> {
+                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    set(CaptureRequest.LENS_FOCUS_DISTANCE, 0f)
+                }
                 // Continuous AF follows the tapped spot, if any; AUTO focuses there once and holds (a lock).
                 st.af == AfMode.CONTINUOUS || st.af == AfMode.TAP -> {
                     set(CaptureRequest.CONTROL_AF_MODE,
                         if (st.af == AfMode.TAP) CaptureRequest.CONTROL_AF_MODE_AUTO else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-                    if (region != null && info.maxAfRegions > 0) set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+                    val area = region ?: if (focusMiddle) box(if (st.focusWide) WIDE else MIDDLE) else null
+                    if (area != null && info.maxAfRegions > 0) set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(area))
                 }
                 else -> {
                     set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
@@ -601,7 +621,25 @@ class RawCamera(
         return MeteringRectangle(x, y, 2 * half, 2 * half, MeteringRectangle.METERING_WEIGHT_MAX)
     }
 
+    /**
+     * For a lens opened by itself instead of through its combined camera: continuous autofocus is told
+     * where to look, at [MIDDLE] or [WIDE]. Left to itself the X14's telephoto came to rest far out of
+     * focus, and called it in focus, in 23 of 32 tries from four distances (a dim room, without and with
+     * the torch); with a box of 30 to 70 % of the frame in none of 64 (2026-12-22). The whole frame is
+     * worse again (2 of 16), and lets a busy background win over what's in the middle.
+     */
+    @Volatile var focusMiddle = false
+
+    /** Left, top, right, bottom in 0..1 of our image. */
+    private fun box(b: FloatArray): MeteringRectangle {
+        val a = requestArray
+        return MeteringRectangle(a.left + (b[0] * a.width()).toInt(), a.top + (b[1] * a.height()).toInt(),
+            ((b[2] - b[0]) * a.width()).toInt(), ((b[3] - b[1]) * a.height()).toInt(), MeteringRectangle.METERING_WEIGHT_MAX)
+    }
+
     @Volatile private var settings = CaptureSettings()
+    /** Auto exposure has settled in this session: only then is it locked, if it's to be. Locked from the first request it has nothing to lock. */
+    private var aeSettled = false
 
     /**
      * Debug/calibration: briefly swaps the session for RAW + JPEG, lets 3A settle, then captures
@@ -751,7 +789,14 @@ class RawCamera(
     fun close() = handler.post { closeNow() }
 
     /** Closes the device and the readers; the camera object can't be used after this. */
-    fun release() = handler.post {
+    fun release(): Boolean {
+        gone = true
+        return handler.post { closeForGood() }
+    }
+    /** Released: an [open] still waiting its turn behind a close doesn't open it any more (the next lens's camera would find it in use). */
+    @Volatile private var gone = false
+
+    private fun closeForGood() {
         closeNow()
         reader.close()
         metering?.close()
@@ -801,12 +846,29 @@ class RawCamera(
                 if (++activeLensChanges <= 20) EventLog.log("$name: the logical camera went from lens $activeLens to $active (frame $resultsSeen, ${sinceOpenMs()} ms after opening)")
                 activeLens = active
             }
+            if (zoomRouted && active != null && active != lens?.physicalId) {
+                if (++otherActive >= LensRoutes.RESULTS_TO_TELL && metaLookups >= LensRoutes.RESULTS_TO_TELL) {
+                    onTwoSensors?.invoke(active)
+                    onTwoSensors = null
+                }
+            } else otherActive = 0
+            if (settings.ae == AeMode.AUTO && !settings.byApp) result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { noteFlicker(it) }
+            if (!aeSettled) {
+                val ae = result.get(CaptureResult.CONTROL_AE_STATE)
+                if (ae == CaptureResult.CONTROL_AE_STATE_CONVERGED || ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED || resultsSeen >= 45) {
+                    aeSettled = true
+                    if (settings.ae == AeMode.LOCKED) applySettings(triggerAf = false)
+                }
+            }
             val now = SystemClock.elapsedRealtime()
             if (now - afLogged > (if (afVerbose) 0 else 2000)) {
                 afLogged = now
                 Log.d(TAG, "AF lens=${lens?.key ?: info.cameraId} mode=${result.get(CaptureResult.CONTROL_AF_MODE)} " +
                     "state=${result.get(CaptureResult.CONTROL_AF_STATE)} lensState=${result.get(CaptureResult.LENS_STATE)} " +
-                    "focus=${result.get(CaptureResult.LENS_FOCUS_DISTANCE)} active=${result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)}")
+                    "focus=${result.get(CaptureResult.LENS_FOCUS_DISTANCE)} ae=${result.get(CaptureResult.CONTROL_AE_STATE)} " +
+                    "iso=${result.get(CaptureResult.SENSOR_SENSITIVITY)}x${result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.div(100_000)?.div(10.0)} ms " +
+                    "boost=${result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)} " +
+                    "wb=${result.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let { "%.2f/%.2f".format(it.red / it.greenEven, it.blue / it.greenEven) }} awb=${result.get(CaptureResult.CONTROL_AWB_STATE)} active=${result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)}")
             }
             // A physical lens's own white balance, matrix and shading arrive in its physical result.
             val physical = lens?.physicalId?.let { result.physicalCameraTotalResults[it] }
@@ -892,11 +954,15 @@ class RawCamera(
             lensMoving = result.get(CaptureResult.LENS_STATE) == CaptureResult.LENS_STATE_MOVING,
             timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L,
             noise = noise,
+            aperture = result.get(CaptureResult.LENS_APERTURE)?.takeIf { it > 0f } ?: onlyAperture,
         )
     }
 
     private var loggedSources = false
     private val calibration = ColorCalibration.from(characteristics)
+    /** The f-number, on a lens that has just one (0: it doesn't say); also for results that leave it out. */
+    val aperture get() = onlyAperture
+    private val onlyAperture = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.singleOrNull() ?: 0f
 
     /**
      * For [reader]'s listener alone: the RAW stream lets only its newest frame wait ([RawMark]), so one is lost
@@ -909,6 +975,27 @@ class RawCamera(
         private const val TAG = "AuthRec"
         /** Debug: this many upcoming opens fail right after opening (exercises the retry ladder). */
         @Volatile var debugFailOpens = 0
+        /** Debug (adb afdead): lenses opened by themselves have no autofocus, as on phones where it doesn't run for apps. */
+        @Volatile var debugAfDead = false
+
+        /** One period of the lamps' flicker (ns), by the shutters the phones' own exposure keeps to: 1/100 s and its multiples, or 1/120 s. */
+        @Volatile var flickerNs = 1e7
+            private set
+        private var otherFlicker = 0
+        private fun noteFlicker(ns: Long) {
+            if (ns < 8_000_000 || ns > 45_000_000) return
+            fun off(period: Double) = (ns / period).let { abs(it - Math.round(it)) }
+            val other = if (flickerNs == 1e7) 1e9 / 120 else 1e7
+            // For a second on end: the X14's goes to 1/120 for a few frames now and then.
+            otherFlicker = if (off(other) < 0.02 && off(flickerNs) > 0.1) otherFlicker + 1 else 0
+            if (otherFlicker >= 30) {
+                flickerNs = other
+                otherFlicker = 0
+            }
+        }
+        /** The part of the picture that counts for focus when nothing is tapped (left, top, right, bottom in 0..1), and what does if that shows nothing. */
+        val MIDDLE = floatArrayOf(0.3f, 0.3f, 0.7f, 0.7f)
+        val WIDE = floatArrayOf(0.15f, 0.15f, 0.85f, 0.85f)
         /** Photo mode's longest manual shutter: a few frames of it still fit a ~2 s burst. */
         const val PHOTO_LONGEST_NS = 500_000_000L
         /** Capture results remembered: after a stall of the GL thread the reader holds its oldest 12 frames, not the newest. */
