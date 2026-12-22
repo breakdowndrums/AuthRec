@@ -13,5 +13,6 @@ while [ $i -lt $N ]; do
   s="$up $b $t $c0 $c2 $c5 $c7 $g $((u1+u2+u3+u6+u7))"
   used "$app"; s="$s $u"
   for p in $O; do used $p; s="$s $u"; done
+  [ -n "$METER" ] && s="$s $(cmd battery get -f current_now)"
   echo "$s"; sleep 0.5; i=$((i+1))
 done

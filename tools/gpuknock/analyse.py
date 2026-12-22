@@ -1,5 +1,5 @@
 """analyse.py <dir> <label>... [-c]: GPU busy %, clock and busy x MHz per knock-out step, from run.sh's files (no numpy
-needed); -c: also what the clocks were allowed and who used the CPU."""
+needed); -c: also what the clocks were allowed, who used the CPU and (METER=1) the battery's current."""
 import sys
 FLAGS=[a for a in sys.argv if a=='-c']; sys.argv=[a for a in sys.argv if a!='-c']
 K=(sys.argv.pop(1).rstrip('/')+'/')
@@ -67,16 +67,17 @@ def mean_clock(ev,a,b):
     return acc/(b-a)
 for label in sys.argv[1:]:
     ev=clock(label)
-    rows=[l.split() for l in open(K+label+'.busy.txt') if len(l.split()) in (3,15)]
+    rows=[l.split() for l in open(K+label+'.busy.txt') if len(l.split()) in (3,15,16)]
     samp=[(float(r[0]),int(r[1]),int(r[2])) for r in rows]
-    more=[(float(r[0]),[int(x) for x in r[3:]]) for r in rows if len(r)==15]
+    more=[(float(r[0]),[int(x) for x in r[3:]]) for r in rows if len(r)>=15]
     def also(a,b):
         """The clocks' caps over [a,b] (GPU level; MHz of the four CPU clusters) and the CPU time each took, % of a core."""
         m=[r for r in more if a<=r[0]<=b]
         if len(m)<3: return ''
         t=m[-1][0]-m[0][0]; caps=[sum(r[1][i] for r in m)/len(m) for i in range(5)]
         use=[(m[-1][1][5+i]-m[0][1][5+i])/t for i in range(len(CPU))]
-        return '      caps: GPU level %.1f, CPU %s MHz; CPU: %s'%(caps[4],'/'.join('%.0f'%(c/1000) for c in caps[:4]),', '.join('%s %.0f'%x for x in zip(CPU,use)))
+        ma=[r[1][12]/1000 for r in m if len(r[1])>12]
+        return '      caps: GPU level %.1f, CPU %s MHz; CPU: %s'%(caps[4],'/'.join('%.0f'%(c/1000) for c in caps[:4]),', '.join('%s %.0f'%x for x in zip(CPU,use)))+('; battery %.0f mA'%(sum(ma)/len(ma)) if ma else '')
     steps=[];thread={}
     for l in open(K+label+'.steps.txt'):
         p=l.split()

@@ -7,6 +7,8 @@
 # Any am start during a recording stops the clip, so nothing is sent between rec and stop.
 # ORDER="0,63,191,0" sets the steps (default: Renderer.KNOCK_ORDER, 16 of them); EXTRA="--es codec HEVC_8" adds settings,
 # EXTRA="--ez bake true --ei texture 30 --ei clarity 10 --ei dehaze -66" bakes the look and the dials in.
+# METER=1 samples the battery's current too (a process each time, ~3 % of a core): on a USB port that gives less
+# than the phone uses, its change times ~4 V is the change in what the whole phone uses.
 K=$1; L=$2; C=$3; ADB=($HOME/Library/Android/sdk/platform-tools/adb ${4:+-s} $4)
 HERE=${0:a:h}; mkdir -p $K
 n=0; go() { n=$((n+1)); $ADB shell am start -n com.authrec/.CameraActivity "$@" --el t $(date +%s)0$n >/dev/null 2>&1; }
@@ -18,7 +20,7 @@ sleep 2
 # Twice a second, without starting a process for it: the GPU's busy time, what the clocks are allowed (the CPU
 # clusters' caps, the GPU's cooling level 0-11), and the CPU time (jiffies) used by all, the app, the camera's
 # two processes, the encoder's, the compositor and the system server.
-$ADB shell "N=$((N*2-6)); $(cat $HERE/sampler.sh)" > $K/$L.busy.txt &
+$ADB shell "N=$((N*2-6)); METER=$METER; $(cat $HERE/sampler.sh)" > $K/$L.busy.txt &
 go --ez photo false --ez simple false --ez bake false --ez superpixel false --es source RAW --ei clean $C --ez nrfast true --ez audio false --ei turn 0 ${=EXTRA}; sleep 6
 go --ez pipetiming false --ez knockcycle true ${ORDER:+--es} ${ORDER:+knockorder} $ORDER; sleep 2
 $ADB logcat -c; go --es cmd rec; sleep $((STEPS*6+4))
