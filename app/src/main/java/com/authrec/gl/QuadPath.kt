@@ -7,10 +7,10 @@ import java.nio.ByteOrder
 import kotlin.math.abs
 
 /**
- * A full-size recording's shorter way through the GPU: the passes of [QuadShaders] and their images,
- * for clips without colour NR. [Renderer] decides per frame whether it goes this way; every other
- * case (colour NR, 2K, an encoder that takes a smaller frame, photos, a GPU without 16-bit
- * fixed-point images) keeps the passes it had. GL thread, main context.
+ * The shorter way through the GPU without colour NR, for full-size recordings and for the viewfinder
+ * between recordings: the passes of [QuadShaders] and their images. [Renderer] decides per frame
+ * whether it goes this way; every other case (colour NR, 2K clips, an encoder that takes a smaller
+ * frame, photos, a GPU without 16-bit fixed-point images) keeps the passes it had. GL thread, main context.
  */
 internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<Int, Int>) {
 
@@ -24,7 +24,7 @@ internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<
     }
 
     /** What this path runs, in the order they're compiled ([compileNext]). */
-    private enum class Pass { PREP, PREP_PLAIN, LOG, VIEW, VIEWFINDER, FOR_DIALS, DOWN, UP, FINISH }
+    private enum class Pass { PREP, PREP_PLAIN, VIEWFINDER, MEASURE, DOWN, UP, LOG, VIEW, FOR_DIALS, FINISH }
 
     /** The programs by pass; [Pass.FOR_DIALS] apart, as it has a clip's settings written in. */
     private val programs = HashMap<Pass, Program>()
@@ -36,6 +36,7 @@ internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<
         Pass.LOG -> QuadShaders.developLog
         Pass.VIEW -> QuadShaders.developView
         Pass.VIEWFINDER -> QuadShaders.viewfinder
+        Pass.MEASURE -> QuadShaders.measureQuads
         Pass.FOR_DIALS -> error("see forDials")
         Pass.DOWN -> QuadShaders.down
         Pass.UP -> QuadShaders.up
@@ -174,12 +175,11 @@ internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<
 
     /** With dials, before [draw]: the frame developed into the packed view and the pyramid's level 0. */
     fun developForDials(c: Colour, dials: Dials) {
-        if (viewA == 0) images("the dials' images") {
+        if (viewA == 0) images("the packed view") {
             viewA = Gl.texture2D(GLES30.GL_RGBA32UI, w / 2, h / 2, linear = false)
             viewB = Gl.texture2D(GLES30.GL_RGBA16F, w / 2, h / 2, linear = false)
-            for (k in 0 until LEVELS) levels[k] = Gl.texture2D(GLES30.GL_RGBA16F, levelW[k], levelH[k], linear = true)
-            coarse = Gl.texture2D(GLES30.GL_RGBA16F, levelW[1], levelH[1], linear = true)
         }
+        needLevels()
         val p = forDials(c.curve, c.oneTable)
         GLES30.glUseProgram(p.id)
         Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, quads)
@@ -192,7 +192,27 @@ internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<
         GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT)
     }
 
-    /** With dials, after [developForDials]: the pyramid's other levels, and the coarse ones blended ([QuadShaders.up]). */
+    private fun needLevels() {
+        if (coarse == 0) images("the dials' pyramid") {
+            for (k in 0 until LEVELS) levels[k] = Gl.texture2D(GLES30.GL_RGBA16F, levelW[k], levelH[k], linear = true)
+            coarse = Gl.texture2D(GLES30.GL_RGBA16F, levelW[1], levelH[1], linear = true)
+        }
+    }
+
+    /** With dials between clips, before [pyramid] and [viewfinder]: the pyramid's level 0 from the quads. */
+    fun measure(c: Colour, dials: Dials) {
+        needLevels()
+        val p = program(Pass.MEASURE)
+        GLES30.glUseProgram(p.id)
+        Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, quads)
+        GLES31.glBindImageTexture(0, levels[0], 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
+        setColour(p, c, view = true)
+        GLES30.glUniform1f(p["uDehaze"], dials.dehaze)
+        GLES31.glDispatchCompute((w / 2 + 7) / 8, (h / 2 + 7) / 8, 1)
+        GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT)
+    }
+
+    /** With dials, after [developForDials] or [measure]: the pyramid's other levels, and the coarse ones blended ([QuadShaders.up]). */
     fun pyramid(dials: Dials) {
         val down = program(Pass.DOWN)
         GLES30.glUseProgram(down.id)
@@ -312,13 +332,20 @@ internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
     }
 
+    private fun copy(image: Int, map: IntArray) {
+        if (copyProgram == 0) copyProgram = Gl.renderProgram(QuadShaders.vertex, QuadShaders.copy)
+        GLES30.glUseProgram(copyProgram)
+        Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, image)
+        GLES30.glUniform4iv(Gl.uniform(copyProgram, "uMap"), 1, map, 0)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+    }
+
     /**
      * This frame drawn both ways at 10 bits, over the [width]×[height] pixels at ([x], [y]): [other],
-     * the long way's image, as it is, against [draw]'s; what they differ by goes [into] the count.
-     * Waits for the GPU: never during a clip.
+     * the long way's image, as it is, against [draw]'s, or against the image [short] of the same size;
+     * what they differ by goes [into] the count. Waits for the GPU: never during a clip.
      */
-    fun compare(into: Difference, other: Int, c: Colour, view: Boolean, dials: Dials?, x: Int, y: Int, width: Int, height: Int) {
-        if (copyProgram == 0) copyProgram = Gl.renderProgram(QuadShaders.vertex, QuadShaders.copy)
+    fun compare(into: Difference, other: Int, short: Int, c: Colour, view: Boolean, dials: Dials?, x: Int, y: Int, width: Int, height: Int) {
         clearErrors()
         val target = Gl.texture2D(GLES30.GL_RGB10_A2, width, height, linear = false)
         val map = intArrayOf(x, y, 1, 1)
@@ -328,13 +355,10 @@ internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<
             return out.asIntBuffer()
         }
         bindTarget(target, width, height)
-        GLES30.glUseProgram(copyProgram)
-        Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, other)
-        GLES30.glUniform4iv(Gl.uniform(copyProgram, "uMap"), 1, map, 0)
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+        copy(other, map)
         val a = read()
         bindTarget(target, width, height)
-        draw(c, view, dials, map)
+        if (short == 0) draw(c, view, dials, map) else copy(short, map)
         val b = read()
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glDeleteTextures(1, intArrayOf(target), 0)
@@ -342,8 +366,17 @@ internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<
         into.add(a, b, width * height)
     }
 
-    /** Frees the images; the programs stay for the next clip. */
+    /** Frees what only a clip with dials needs. */
+    fun releaseView() {
+        if (viewA == 0) return
+        GLES30.glDeleteTextures(2, intArrayOf(viewA, viewB), 0)
+        viewA = 0
+        viewB = 0
+    }
+
+    /** Frees the images; the programs stay. */
     fun release() {
+        if (framebuffer == 0) return // nothing drawn, nothing made
         val all = intArrayOf(quads, viewA, viewB, coarse, small) + levels
         GLES30.glDeleteTextures(all.size, all, 0) // 0s are ignored
         quads = 0
@@ -361,7 +394,7 @@ internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<
         private const val GL_RGBA16 = 0x805B
         /** The dials' levels, down to 1/64 of the frame (as [Renderer]'s FinishTarget). */
         private const val LEVELS = 6
-        private val COMPUTE = setOf(Pass.DOWN, Pass.UP)
+        private val COMPUTE = setOf(Pass.MEASURE, Pass.DOWN, Pass.UP)
         private val PASSES = Pass.entries
         private val ATTACHMENT = intArrayOf(GLES30.GL_COLOR_ATTACHMENT0)
         private val WHOLE = intArrayOf(0, 0, 1, 1)

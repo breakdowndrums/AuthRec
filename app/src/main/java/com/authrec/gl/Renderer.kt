@@ -740,6 +740,7 @@ class Renderer(
     private fun logStages() {
         if (!pipeTiming || ++stageFrames < 60) return
         val t = developTarget()
+        android.util.Log.i("AuthRec", if (quadFrame) "the short way" else "the long way")
         android.util.Log.i("AuthRec", "pipeline %s%s%s%s: CPU reads %.1f, upload %.1f, prep %.1f, change test %.1f, develop %.1f, encode %.1f (hand-over %.1f of it) ms".format(
             when (t.program) {
                 superpixelProgram, fastSuperpixelProgram -> "superpixel"
@@ -1564,10 +1565,7 @@ class Renderer(
             sharpness = measureSharpness(image, it)
             sharpnessTimestamp = timestamp
         }
-        if (recording == null) {
-            dropQuads()
-            tryQuads(meta)
-        }
+        if (recording == null) tryQuads(meta)
         frameCounter++
         pickKnock()
         stage(0)
@@ -1993,7 +1991,8 @@ class Renderer(
         val prepWb = FloatArray(4) { wb[it] * shift[it] }
 
         quadFrame = quadsFor(recording)
-        if (quadFrame && runQuads(meta, prepWb, recording!!)) return
+        if (quadFrame && runQuads(meta, prepWb, recording)) return
+        if (recording == null) quadPath?.release()
 
         prepRaw(meta, prepWb)
         stage(2)
@@ -2057,10 +2056,12 @@ class Renderer(
         if (activeCleanup() >= 2) logColourNrMotion()
     }
 
-    // ---- A full-size clip's short way, without colour NR (see QuadPath) ----
+    // ---- The short way without colour NR: a full-size clip, and the viewfinder between clips (see QuadPath) ----
 
     /** Debug (adb quads=false): such clips take the passes they had before 2026-12-22, to compare. */
     @Volatile var quadsOn = true
+    /** Debug (adb quadsidle=false): only clips go the short way, not the viewfinder between them. */
+    @Volatile var quadsIdle = true
     /** Debug (adb quadcheck=true): the next viewfinder frame developed both ways at full size; the event log says what they differ by. */
     @Volatile var quadCheck = false
     private var quadPath: QuadPath? = null
@@ -2079,20 +2080,23 @@ class Renderer(
     /** On a made-up RAW ([tryQuads]): not at the gain the scene in front of the camera has. */
     private var trying = false
 
-    /** What a clip needs the short way to have been tried for. */
-    private enum class QuadKind { LOG, VIEW, DIALS }
+    /** What the short way is tried for: the viewfinder, and a clip's log, look, and look with dials. */
+    private enum class QuadKind { FINDER, LOG, VIEW, DIALS }
     private var quadCompileNs = 0L
     /** Per [QuadKind], once asked: see [quadVerdict]. */
     private val quadOk = arrayOfNulls<Boolean>(QuadKind.entries.size)
 
     /**
-     * Whether [rec]'s frame can go the short way: full size, no colour NR, and tried on this phone
-     * before ([tryQuads]). Asked for every frame, so a clip can change over (colour NR shed when hot).
+     * Whether this frame can go the short way: no colour NR, tried on this phone before ([tryQuads]),
+     * and between clips ([rec] null) only for the viewfinder, in a clip at full size. Asked for
+     * every frame, so a clip can change over (colour NR shed when hot).
      */
     private fun quadsFor(rec: Recording?): Boolean {
-        if (rec == null || !quadsOn || quadsOut || rec.failed || rec.superpixel || rec.scaled || photo != null || activeCleanup() >= 2 ||
-            knockNow and KNOCK_LONG_WAY != 0) return false
-        if (quadVerdict(if (!rec.bakeLut) QuadKind.LOG else if (finishOn()) QuadKind.DIALS else QuadKind.VIEW) != true) return false
+        if (!quadsOn || quadsOut || photo != null || activeCleanup() >= 2 || knockNow and KNOCK_LONG_WAY != 0 || quadVerdict(QuadKind.FINDER) != true) return false
+        if (rec == null) {
+            if (!quadsIdle || !activeSuperpixel() || pendingLogCapture != null) return false
+        } else if (rec.failed || rec.superpixel || rec.scaled ||
+            quadVerdict(if (!rec.bakeLut) QuadKind.LOG else if (finishOn()) QuadKind.DIALS else QuadKind.VIEW) != true) return false
         // Usually compiled between clips; not for a clip that comes from another lens, or whose log
         // profile changes: one program a frame then (~1 ms each from the driver's cache), the frame going the long way.
         return try {
@@ -2103,24 +2107,26 @@ class Renderer(
     }
 
     private fun quadsFailed(e: Exception): Boolean {
-        EventLog.log("The short way through the GPU doesn't work here: full-size clips go the long one", e)
+        EventLog.log("The short way through the GPU doesn't work here: the long one from now on", e)
         quadsOut = true
         quadFrame = false
         return false
     }
 
-    /** The passes of the short way up to the encoder's draw; false (and never again) when they fail here. */
-    private fun runQuads(meta: FrameMeta?, prepWb: FloatArray, rec: Recording): Boolean = try {
+    /** The passes of the short way up to the draws into the encoder's surface and the viewfinder's image; false (and never again) when they fail here. */
+    private fun runQuads(meta: FrameMeta?, prepWb: FloatArray, rec: Recording?): Boolean = try {
         val q = quadPath!!
         val colour = quadColours(meta)
-        val dials = if (rec.bakeLut && finishOn()) currentDials() else null
+        // Recording log: none on the viewfinder either.
+        val dials = if (rec?.bakeLut != false && finishOn()) currentDials() else null
+        if (rec == null) q.releaseView()
         quadColour = colour
         quadDials = dials
         quadWhole = false
         if (knockNow and 2 == 0) quadPrep(q, meta, prepWb)
         stage(2)
         if (dials != null) {
-            if (knockNow and 8 == 0) q.developForDials(colour, dials)
+            if (knockNow and 8 == 0) if (rec == null) q.measure(colour, dials) else q.developForDials(colour, dials)
             if (knockNow and KNOCK_PYRAMID == 0) q.pyramid(dials)
         }
         stage(3)
@@ -2161,14 +2167,6 @@ class Renderer(
         return intArrayOf(if (back) x + rec.outW - 1 else x, if (turned) y else y + rec.outH - 1, if (back) -1 else 1, if (turned) 1 else -1)
     }
 
-    /** Between clips: the images freed at the first frame after one (until then the screen may be drawn from them again). */
-    private fun dropQuads() {
-        if (!quadFrame) return
-        quadFrame = false
-        quadWhole = false
-        quadPath?.release()
-    }
-
     /** What trying the short way for [kind] gave on this phone: whether the pictures were the same; null: not tried. */
     private fun quadVerdict(kind: QuadKind) = quadOk[kind.ordinal] ?: quadKey(kind).let { key ->
         quadStore?.takeIf { it.contains(key) }?.getBoolean(key, false)
@@ -2186,11 +2184,11 @@ class Renderer(
      * frame's own upload: it uses the same images.
      */
     private fun tryQuads(meta: FrameMeta?) {
-        if (meta == null || quadsOut || photo != null || photoMode || superpixel) return
+        if (meta == null || quadsOut || photo != null) return
         val t0 = SystemClock.elapsedRealtimeNanos()
         try {
             val q = quadPath ?: if (QuadPath.possible(w, h)) QuadPath(w, h, sensor.redOffset).also { quadPath = it } else {
-                EventLog.log("Full-size clips go the long way through the GPU: it has no 16-bit fixed-point images")
+                EventLog.log("Everything goes the long way through the GPU: it has no 16-bit fixed-point images")
                 quadsOut = true
                 return
             }
@@ -2207,9 +2205,10 @@ class Renderer(
             q.drawPattern(rawTex, meta.blackLevel, meta.whiteLevel)
             val wb = floatArrayOf(2f, 1f, 1f, 1.8f)
             // Dehaze below 0 is a bloom, other maths than above.
-            val tried = (if (kind == QuadKind.DIALS) listOf(-0.66f, 0.5f) else listOf(0f)).map { compareWays(kind, meta, wb, QuadPath.Dials(0.3f, 0.2f, it), 768, 768) }
+            val tried = (if (kind == QuadKind.DIALS || kind == QuadKind.FINDER) listOf(-0.66f, 0.5f) else listOf(0f))
+                .map { compareWays(kind, meta, wb, QuadPath.Dials(0.3f, 0.2f, it), 768, 768) }
             val same = tried.all { it.same }
-            EventLog.log("Short way through the GPU for full-size clips, tried for $kind: ${tried.joinToString("; ")}: ${if (same) "used" else "NOT used"} (${(SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000} ms)")
+            EventLog.log("Short way through the GPU, tried for $kind: ${tried.joinToString("; ")}: ${if (same) "used" else "NOT used"} (${(SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000} ms)")
             quadOk[kind.ordinal] = same
             quadStore?.let { store ->
                 val edit = store.edit()
@@ -2232,34 +2231,44 @@ class Renderer(
         if (recording != null || photo != null || quadPath?.compileNext(profile.shaderId) != false) return
         quadCheck = false
         for (kind in QuadKind.entries) {
-            val found = runCatching { compareWays(kind, meta, FloatArray(4) { meta.wbGains[it] * wbShift[it] }, currentDials(), w - 4, h - 4) }
+            val found = runCatching { compareWays(kind, meta, FloatArray(4) { meta.wbGains[it] * wbShift[it] }, currentDials(), w, h) }
             EventLog.log("Short way against long way, this frame at gain ${"%.2f".format(currentGain())}, $kind: ${found.getOrElse { "failed: $it" }}")
         }
         quadPath?.release()
     }
 
-    /** The RAW in rawTex with [meta] and white balance [prepWb], developed at full size both ways as a clip of [kind] would be; compared over the [cw]×[ch] pixels in its middle. */
+    /**
+     * The RAW in rawTex with [meta] and white balance [prepWb], developed both ways as [kind] would
+     * be; compared over the [cw]×[ch] pixels in the middle, but for the image's outermost two.
+     */
     private fun compareWays(kind: QuadKind, meta: FrameMeta, prepWb: FloatArray, dials: QuadPath.Dials, cw: Int, ch: Int): QuadPath.Difference {
         val q = quadPath!!
         var finished: FinishTarget? = null
         comparing = true
         try {
             prepRaw(meta, prepWb)
-            develop(meta, DevelopTarget(if (fastNr()) fastDevelopProgram else developProgram, viewTex, logTex, w, h))
-            if (kind == QuadKind.DIALS) finished = FinishTarget(w, h).also { applyFinish(viewTex, it, viewOctave = 0, dials) }
+            val half = kind == QuadKind.FINDER
+            val target = if (half) DevelopTarget(if (fastNr()) fastSuperpixelProgram else superpixelProgram, spViewTex, spLogTex, w / 2, h / 2)
+            else DevelopTarget(if (fastNr()) fastDevelopProgram else developProgram, viewTex, logTex, w, h)
+            develop(meta, target)
+            if (half || kind == QuadKind.DIALS) finished = FinishTarget(target.width, target.height).also { applyFinish(target.view, it, viewOctave = if (half) 1 else 0, dials) }
             val colour = quadColours(meta)
             quadPrep(q, meta, prepWb)
-            if (finished != null) {
-                q.developForDials(colour, dials)
+            val withDials = if (finished != null) dials else null
+            if (withDials != null) {
+                if (half) q.measure(colour, dials) else q.developForDials(colour, dials)
                 q.pyramid(dials)
             }
+            if (half) q.viewfinder(colour, dials, w / 2, h / 2)
             val difference = QuadPath.Difference()
-            val image = finished?.out ?: if (kind == QuadKind.LOG) logTex else viewTex
-            val withDials = if (finished != null) dials else null
-            for (y in 0 until ch step COMPARE_ROWS) {
-                q.compare(difference, image, colour, kind != QuadKind.LOG, withDials, (w - cw) / 2, (h - ch) / 2 + y, cw, minOf(COMPARE_ROWS, ch - y))
+            val image = finished?.out ?: if (kind == QuadKind.LOG) target.log else target.view
+            val width = minOf(cw, target.width - 4)
+            val height = minOf(ch, target.height - 4)
+            for (y in 0 until height step COMPARE_ROWS) {
+                q.compare(difference, image, if (half) q.small else 0, colour, kind != QuadKind.LOG, withDials,
+                    (target.width - width) / 2, (target.height - height) / 2 + y, width, minOf(COMPARE_ROWS, height - y))
             }
-            q.tryDrawInto(image, colour, kind != QuadKind.LOG, withDials) // what a zoomed clip does
+            if (!half) q.tryDrawInto(image, colour, kind != QuadKind.LOG, withDials) // what a zoomed clip does
             return difference
         } finally {
             comparing = false
@@ -2274,8 +2283,9 @@ class Renderer(
      */
     private fun quadViewSize(place: Placement, quarter: Boolean): Pair<Int, Int> {
         val shown = if (quarter) place.h / place.showY else place.w / place.showX
-        // Peaking looks at the image's own pixels: the size it's used to.
-        if (zoom > 1.0005f || peaking || shown >= w / 2 || beatsWithNoise(w / 2 / shown)) return w / 2 to h / 2
+        // Peaking looks at the image's own pixels: the size it's used to. Between clips too: made at the
+        // shown size its noise is averaged before the look rather than after, with a steep one 5-10 % more grain.
+        if (recording == null || zoom > 1.0005f || peaking || shown >= w / 2 || beatsWithNoise(w / 2 / shown)) return w / 2 to h / 2
         return shown.roundToInt() to (shown * h / w).roundToInt()
     }
 
@@ -2532,7 +2542,7 @@ class Renderer(
         // The dials on the viewfinder (the photo just taken: its own finished image, once; a
         // recording with the look baked in: the frame it records; recording log: none, its GPU
         // time goes to the clip).
-        val finished = photoFinish?.takeIf { photo?.done == true } ?: recFinish?.takeIf { !quadFrame } ?: if (again) viewFinish else if (finishOn() && recording == null && !fromLog) {
+        val finished = photoFinish?.takeIf { photo?.done == true } ?: recFinish?.takeIf { !quadFrame } ?: if (again) viewFinish else if (finishOn() && recording == null && !fromLog && !quadFrame) {
             viewFinish?.takeIf { it.width != texW || it.height != texH }?.let { it.release(); viewFinish = null }
             val octave = kotlin.math.log2(w.toFloat() / texW).roundToInt().coerceIn(0, 2)
             (viewFinish ?: FinishTarget(texW, texH).also { viewFinish = it }).also { applyFinish(target.view, it, viewOctave = octave) }

@@ -234,6 +234,24 @@ internal object QuadShaders {
         return source.replace("uniform $uniform;", "const $uniform = $value;")
     }
 
+    /**
+     * The viewfinder between clips with the dials on: level 0 of their pyramid from a colour per
+     * quad, as [viewfinder] shows it (its own brightness, as [PipelineShaders.photoFinish]'s uB0Self at half size).
+     */
+    val measureQuads = HEAD.trimIndent() + "\n" + """
+        layout(local_size_x = 8, local_size_y = 8) in;
+        layout(binding = 0) uniform highp sampler2D uQuads;
+        layout(rgba16f, binding = 0) writeonly uniform highp image2D uOutLevel;
+        uniform float uDehaze;
+    """.trimIndent() + "\n" + log + PipelineShaders.viewCommon + measure + """
+        void main() {
+            ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+            if (o.x >= imageSize(uOutLevel).x || o.y >= imageSize(uOutLevel).y) return;
+            vec4 q = texelFetch(uQuads, o, 0);
+            imageStore(uOutLevel, o, measured(viewOf(logOf(vec3(q.x, 0.5 * (q.y + q.z), q.w)))));
+        }
+    """.trimIndent()
+
     /** Each level past 0 from the one below: [PipelineShaders.finishDown]'s [1 3 3 1] each way, for all channels at once. */
     val down = """
         #version 310 es
@@ -333,9 +351,9 @@ internal object QuadShaders {
     """.trimIndent()
 
     /**
-     * The viewfinder's image during such a clip, about as large as it's shown: a colour per quad, as
-     * the viewfinder between recordings bins the RAW ([PipelineShaders]' superpixelMain), and the
-     * dials from the clip's own pyramid (bilinear reads: finer than the screen shows).
+     * The viewfinder's image, about as large as it's shown: a colour per quad ([PipelineShaders]'
+     * superpixelMain bins the RAW like this), and the dials from the clip's own pyramid or
+     * [measureQuads]' (bilinear reads: finer than the screen shows).
      */
     val viewfinder = HEAD.trimIndent() + "\n" + """
         layout(binding = 0) uniform highp sampler2D uQuads;
@@ -396,5 +414,5 @@ internal object QuadShaders {
     """.trimIndent()
 
     /** Changes when any of these sources does: what was found out about them on a phone no longer counts then. */
-    val revision by lazy { listOf(prep, developLog, developView, developForDials(0, oneTable = true), down, up, finish, viewfinder, pattern).hashCode() }
+    val revision by lazy { listOf(prep, developLog, developView, developForDials(0, oneTable = true), measureQuads, down, up, finish, viewfinder, pattern).hashCode() }
 }
