@@ -35,8 +35,12 @@ import kotlin.math.roundToInt
 /** The settings sheet's side padding (dp). */
 private const val SHEET_PAD_DP = 18
 
-/** How long the zoom ruler stays after the finger lifts, before it fades out. */
-private const val RULER_HOLD_MS = 700L
+/**
+ * How long the zoom ruler stays after the finger lifts, before it fades out: long enough to move
+ * the thumb from the lens track over to it (owner, 2026-12-22: "it doesnt instantly go away"). A
+ * touch anywhere else sends it off at once.
+ */
+private const val RULER_HOLD_MS = 1500L
 
 /**
  * How long a zoom drag keeps the lens from changing as the ruler comes: time for the camera to
@@ -120,7 +124,12 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
 
     // ---- Right: lenses, record, flip ----
     private val recordButton = RecordButton(a) { a.toggleRecording() }
-    private val lensColumn = SelectionLayout(a).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
+    private val lensColumn = SelectionLayout(a).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER_HORIZONTAL
+        // In landscape it's at the screen's edge: a drag towards the picture is a zoom there, not Back.
+        addOnLayoutChangeListener { v, l, t, r, b, _, _, _, _ -> v.systemGestureExclusionRects = listOf(android.graphics.Rect(0, 0, r - l, b - t)) }
+    }
     private val flipButton = roundChip("") { flipCamera() }.apply {
         foreground = FlipIcon(this, a.dp(2).toFloat())
         contentDescription = "Front / back camera"
@@ -170,8 +179,13 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     /** The digital zoom a drag sets on [fakeLensLabels]' lens in use (nothing behind it: for the ruler and the chip's label). */
     private var fakeZoom = 1f
     private val lensChips = mutableMapOf<Int, TextView>()
-    /** Beside the lens track while a drag along it zooms; [rulerShown] is how far it has faded in. */
-    private val zoomRuler = ZoomRuler(a).apply { visibility = View.GONE }
+    /** Beside the lens track while a drag along it zooms, and a drag on itself; [rulerShown] is how far it has faded in. */
+    private val zoomRuler = ZoomRuler(a).apply {
+        visibility = View.GONE
+        onTurn = { zoomBy(Math.pow(2.0, it.toDouble()).toFloat()) }
+        onHeld = { held -> if (held) fadeRuler(true) else postDelayed(hideRuler, RULER_HOLD_MS) }
+        onTap = { fadeRuler(false, 120) }
+    }
     private var rulerShown = 0f
     /** The ruler is coming or up (not fading out): the control it lies over stays out meanwhile. */
     private var rulerUp = false
@@ -819,6 +833,13 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             region.op(box.left.toInt(), box.top.toInt(), box.right.toInt(), box.bottom.toInt(), android.graphics.Region.Op.DIFFERENCE)
             return true
         }
+
+        /** The zoom ruler goes as soon as anything else is touched: the control it lies over is wanted back. */
+        override fun dispatchTouchEvent(e: android.view.MotionEvent): Boolean {
+            if (e.actionMasked == android.view.MotionEvent.ACTION_DOWN && rulerUp &&
+                listOf(zoomRuler, lensColumn).none { e.x >= it.left && e.x < it.right && e.y >= it.top && e.y < it.bottom }) fadeRuler(false, 120)
+            return super.dispatchTouchEvent(e)
+        }
     }
     /** The pose the controls are laid out for: quarter turns clockwise from the screen's landscape. */
     private var turn = 0
@@ -840,8 +861,9 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         // over the image it covered Pro's statistics (owner, 2026-10-21).
         // The hint after the EV slider: the slider's view reaches 130 px left of its capsule (room
         // for its number) and takes touches from 40 px left of it, which is where the hint's ✕ is.
-        listOf(a.info, recPill, modeBox, leftColumn, settingsChip, a.exposureSlider, hint, zoomRuler, recordButton, lensColumn,
-            flipButton, pauseButton, snapButton, galleryButton, mirrorButton, torchButton, proBarScroll,
+        // The zoom ruler after both controls it can lie over (EV slider, Pro bar), for its drags.
+        listOf(a.info, recPill, modeBox, leftColumn, settingsChip, a.exposureSlider, hint, recordButton, lensColumn,
+            flipButton, pauseButton, snapButton, galleryButton, mirrorButton, torchButton, proBarScroll, zoomRuler,
             aePanel, isoPanel, shutterPanel, wbPanel, fpsPanel, a.focusBar, a.priorityPanel, adjustPanel, settingsSheet, lookSheet,
         ).forEach { controls.addView(it) }
         listOf(aePanel, isoPanel, shutterPanel, wbPanel, fpsPanel).forEach { it.visibility = View.GONE }
@@ -893,6 +915,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         rulerFade?.cancel()
         zoomRuler.removeCallbacks(hideRuler)
         rulerUp = false
+        zoomRuler.grabbable = false
         setRulerShown(0f)
         if (upright) arrangeUpright(w, h) else arrangeLandscape()
         lensKeys = emptyList()
@@ -1699,7 +1722,10 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     /**
      * A drag that starts on a lens chip zooms: along the chips (up in landscape, towards the end
      * of the row upright), a doubling every 90 dp, with the zoom ruler up beside the track until
-     * shortly after the finger lifts. A touch that stays put is still the chip's tap or long press.
+     * shortly after the finger lifts. In landscape towards the picture zooms in as well: the track
+     * is at the screen's top, where a drag up soon runs out of glass (four lenses, 15 Ultra: 1×
+     * to 1.2× from the upper row). Whichever way a drag sets out, it keeps to. A touch that stays
+     * put is still the chip's tap or long press.
      */
     @android.annotation.SuppressLint("ClickableViewAccessibility")
     private fun zoomDrag(chip: View) {
@@ -1707,10 +1733,11 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         var startY = 0f
         var last = 0f
         var dragging = false
+        var sideways = false
         val slop = android.view.ViewConfiguration.get(a).scaledTouchSlop
         chip.setOnTouchListener { v, e ->
-            // The finger's travel along the chips, in screen pixels (raw: the chip itself may be turned).
-            fun along() = if (upright) e.rawX - startX else startY - e.rawY
+            // The finger's travel towards more zoom, in screen pixels (raw: the chip itself may be turned).
+            fun along() = if (upright) e.rawX - startX else if (sideways) startX - e.rawX else startY - e.rawY
             when (e.actionMasked) {
                 android.view.MotionEvent.ACTION_DOWN -> {
                     startX = e.rawX
@@ -1720,6 +1747,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
                     v.animate().scaleX(0.94f).scaleY(0.94f).setDuration(70).start()
                 }
                 android.view.MotionEvent.ACTION_MOVE -> {
+                    if (!dragging) sideways = abs(e.rawX - startX) > abs(e.rawY - startY)
                     val d = along()
                     if (!dragging && kotlin.math.abs(d) > slop) {
                         dragging = true
@@ -1780,8 +1808,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         onZoom()
     }
 
-    /** The ruler fades in as a drag starts and out [RULER_HOLD_MS] after it ends. */
-    private fun fadeRuler(show: Boolean) {
+    /** The ruler fades in as a drag starts and out [RULER_HOLD_MS] after it ends (quicker when a touch sends it off). */
+    private fun fadeRuler(show: Boolean, ms: Long = if (show) 140 else 280) {
         zoomRuler.removeCallbacks(hideRuler)
         // Upright the Looks sheet (or a tall settings tab) reaches down over the ruler's place: no
         // ruler under it; the zoom still works and the chip under the finger shows it.
@@ -1790,6 +1818,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         // without its glass ([setRulerShown]).
         if (show && !rulerUp) a.holdLensChange(RULER_GLASS_MS)
         rulerUp = show
+        zoomRuler.grabbable = show
         val target = if (show) 1f else 0f
         if (rulerShown == target && rulerFade?.isRunning != true) {
             setRulerShown(target)
@@ -1798,7 +1827,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         if (show) updateRuler()
         rulerFade?.cancel()
         rulerFade = ValueAnimator.ofFloat(rulerShown, target).apply {
-            duration = if (show) 140 else 280
+            duration = ms
             addUpdateListener { setRulerShown(it.animatedValue as Float) }
             start()
         }
@@ -1807,7 +1836,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     /**
      * The ruler at [f] (0..1), and the control it lies over: the EV slider beside the track in
      * landscape (the readout sits over its top), upright the Pro bar along the image's foot; neither
-     * is in use while a finger zooms on the track. That control leaves at once as the ruler comes,
+     * is in use while a finger zooms, and a touch on what still shows of them sends the ruler off. That control leaves at once as the ruler comes,
      * its glass with it, and comes back with the ruler's fade-out. Faded out alongside the ruler, it
      * left its glass behind (owner, 2026-12-21: "the elements can overlap … reproducible when lens
      * is switching"): the GL glass changes only with the camera's next frame, and a lens change
