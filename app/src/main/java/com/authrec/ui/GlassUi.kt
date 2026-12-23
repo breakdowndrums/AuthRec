@@ -1463,6 +1463,13 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         choice("Bitrate (Mbps)", true, (CameraActivity.BITRATES_2K + CameraActivity.BITRATES_4K).distinct().sorted().map { "$it" to it },
             { a.bitrateMbps }, offered = { it in a.bitrateOptions() }) { a.setBitrate(it) }
         choice("Audio", false, listOf("On" to true, "Off" to false), { a.audioOn }) { if (it != a.audioOn) a.toggleAudio() }
+        // Which microphone, what the phone does to its sound, level and low cut (SoundDialog).
+        val soundRow = kit.action("") { a.openSound() }
+        into.addView(soundRow)
+        settingsRows += {
+            (soundRow.getChildAt(0) as TextView).text = a.soundText()
+            soundRow.alpha = if (a.audioOn) 1f else 0.5f
+        }
 
         // Photo (in the first tab's place in Photo mode).
         into = photo.content

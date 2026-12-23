@@ -45,6 +45,11 @@ balance, colour matrix, lens shading).
 - Temporal colour noise reduction (Quality or Fast) with hot pixel fix
 - Torch for video and photos
 
+**Sound**
+- Any microphone Android knows (built in, USB, headset, Bluetooth) and any of the phone's audio sources,
+  from unprocessed to voice call: all tried as the list opens, with a level meter; level, low cut, mono,
+  and a delay to make up for with each external microphone
+
 **Photo mode**
 - A burst aligned and merged in RAW, colour noise reduction on the merged frame, the look
   applied; JPEG (+ optional DNG); manual shutter up to ½ s

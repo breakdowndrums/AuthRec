@@ -508,6 +508,12 @@ class CameraActivity : Activity() {
         mirrorFront = prefs.getBoolean("mirrorFront", false)
         superpixel = prefs.getBoolean("superpixel", false)
         audioOn = prefs.getBoolean("audio", true)
+        sound = com.authrec.record.SoundChoice().let { d ->
+            com.authrec.record.SoundChoice(prefs.getInt("sound.source", d.source), prefs.getString("sound.device", null), prefs.getInt("sound.gain", 0),
+                prefs.getInt("sound.lowcut", 0), prefs.getBoolean("sound.mono", false),
+                // "15 11|Name|": ms, then the microphone (Sound.keyOf).
+                prefs.getStringSet("sound.earlier", null).orEmpty().mapNotNull { e -> e.substringBefore(' ').toIntOrNull()?.let { e.substringAfter(' ') to it } }.toMap())
+        }
         capture = capture.copy(fps = prefs.getInt("fps", 30), longExposure = photo)
         exposureEv = prefs.getFloat("exposureEv", 0f)
         limits = PriorityLimits(
@@ -556,6 +562,9 @@ class CameraActivity : Activity() {
             .putBoolean("mirrorFront", mirrorFront)
             .putBoolean("superpixel", superpixel)
             .putBoolean("audio", audioOn)
+            .putInt("sound.source", sound.source).putString("sound.device", sound.device).putInt("sound.gain", sound.gainDb)
+            .putInt("sound.lowcut", sound.lowCutHz).putBoolean("sound.mono", sound.mono)
+            .putStringSet("sound.earlier", sound.earlier.map { (key, ms) -> "$ms $key" }.toSet())
             .putInt("fps", capture.fps)
             .putFloat("exposureEv", exposureEv)
             .putLong("prioFastestNs", limits.fastestNs)
@@ -3031,6 +3040,7 @@ class CameraActivity : Activity() {
         runCatching { unregisterReceiver(batteryReceiver) }
         getSystemService(PowerManager::class.java).removeThermalStatusListener(thermalListener)
         orientationListener.disable()
+        soundDialog?.dismiss() // it listens
         stopRecording() // also cancels a warm-up
         // A burst under way is finished with the frames it has; saving goes on in the background.
         if (photoBusy) renderer?.finishPhotoNow()
@@ -3061,6 +3071,26 @@ class CameraActivity : Activity() {
         settingsChanged()
         // The ISP source's stream is the recorded size: it is asked for anew.
         if (ispRunning && recorder == null && !stopping && !scanning) restartPipeline()
+    }
+
+    /** Which microphone a clip's sound comes from, and what is done to it. */
+    internal var sound = com.authrec.record.SoundChoice()
+        private set
+    internal fun setSound(s: com.authrec.record.SoundChoice) {
+        if (s == sound || recorder != null) return
+        val slider = s.copy(earlier = sound.earlier) == sound
+        sound = s
+        if (slider) saveSoon() else settingsChanged()
+    }
+    internal fun soundText() = com.authrec.record.Sound.let { s ->
+        "Microphone:  " + (sound.device?.let { key -> s.inputs(this).firstOrNull { s.keyOf(it) == key }?.let { s.nameOf(it) } ?: "${s.nameOfKey(key)} (not connected)" } ?: "Automatic") +
+            ", " + s.nameOf(sound.source).lowercase()
+    }
+    private var soundDialog: android.app.Dialog? = null
+    internal fun openSound() {
+        if (recorder != null || stopping || soundDialog?.isShowing == true) return
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_PERMISSIONS)
+        soundDialog = com.authrec.ui.SoundDialog.show(this, kit, ui.heldTurn, { sound }) { setSound(it) }
     }
 
     internal fun toggleAudio() {
@@ -3376,7 +3406,7 @@ class CameraActivity : Activity() {
         val (w, h) = debugRecSize ?: if (debugRecScale in 30..99) (boxW * debugRecScale / 100 / 16 * 16) to (boxH * debugRecScale / 100 / 16 * 16) else boxW to boxH
         preRollExtended = false
         val turn = recordingRotation()
-        val config = RecordConfig(recCodec, bitrateMbps, capture.fps, audioOn, cam.info.timestampsAreBoottime, turn, encoderHeadroom(recCodec))
+        val config = RecordConfig(recCodec, bitrateMbps, capture.fps, audioOn, cam.info.timestampsAreBoottime, turn, encoderHeadroom(recCodec), sound)
         val rec = try {
             Recorder(this, config, w, h)
         } catch (e: Exception) {
@@ -3683,7 +3713,7 @@ class CameraActivity : Activity() {
         val (w, h) = encoderBox?.let { (bw, bh) -> Recorder.fitInside(fitW, fitH, bw, bh) } ?: (fitW to fitH)
         preRollExtended = false
         val turn = recordingRotation()
-        val config = RecordConfig(recCodec, bitrateMbps, capture.fps, audioOn, cam.timestampsAreBoottime, turn, encoderHeadroom(recCodec))
+        val config = RecordConfig(recCodec, bitrateMbps, capture.fps, audioOn, cam.timestampsAreBoottime, turn, encoderHeadroom(recCodec), sound)
         val rec = try {
             Recorder(this, config, w, h)
         } catch (e: Exception) {

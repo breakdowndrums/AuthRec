@@ -1,9 +1,7 @@
 package com.authrec.record
 
-import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
-import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTimestamp
 import android.media.MediaCodec
@@ -12,7 +10,6 @@ import android.media.MediaCodecInfo.CodecProfileLevel
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaMuxer
-import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Environment
 import android.os.Handler
@@ -49,6 +46,8 @@ data class RecordConfig(
     val orientationHint: Int = 0,
     /** Ask the encoder for more speed than the frame rate needs ([Recorder.pace]): for a caller that tries a clip failing at its start again without. */
     val headroom: Boolean = false,
+    /** Which microphone, and what is done to its sound. */
+    val sound: SoundChoice = SoundChoice(),
 )
 
 /**
@@ -202,7 +201,7 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
         videoCodec.setCallback(videoCallback, handler)
         // Before the encoder starts: its callbacks ask whether there will be a sound track.
         audio = if (config.audio) {
-            runCatching { AudioCapture() }
+            runCatching { AudioCapture(context) }
                 .onFailure { Log.w(TAG, "audio unavailable, recording video only", it) }
                 .getOrNull()
         } else {
@@ -475,21 +474,22 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
     }
 
     /** Mic → AAC on its own thread; encoded packets are copied over to the muxer thread. */
-    private inner class AudioCapture {
-        private val sampleRate = 48_000
-        private val channels = 2
-        private val record: AudioRecord
+    private inner class AudioCapture(context: Context) {
+        private val sampleRate = Sound.RATE
+        // CameraActivity only enables audio with RECORD_AUDIO granted.
+        private val mic = Sound.openOrUsual(context, config.sound)
+        private val channels = mic.channels
+        private val record = mic.record
+        private val shape = SoundShape(config.sound, channels)
         private val codec: MediaCodec
         @Volatile private var running = false
+        /** When [stop] was called; sound that is late (below) is still on its way then. */
+        @Volatile private var stopMs = 0L
+        /** The microphone's own delay ([SoundChoice.earlierBy]), once it's known which one records. */
+        private var earlyMs: Int? = null
         private var worker: Thread? = null
 
         init {
-            val channelMask = AudioFormat.CHANNEL_IN_STEREO
-            val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
-            @SuppressLint("MissingPermission") // CameraActivity only enables audio with RECORD_AUDIO granted
-            val r = AudioRecord(MediaRecorder.AudioSource.CAMCORDER, sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT, minBuf * 4)
-            check(r.state == AudioRecord.STATE_INITIALIZED) { "AudioRecord init failed" }
-            record = r
             codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
             codec.configure(MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels).apply {
                 setInteger(MediaFormat.KEY_AAC_PROFILE, CodecProfileLevel.AACObjectLC)
@@ -506,14 +506,14 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
         }
 
         fun stop() {
+            stopMs = SystemClock.elapsedRealtime()
             running = false
         }
 
         fun release() {
             running = false
             worker?.join(1000)
-            runCatching { record.stop() }
-            record.release()
+            mic.release()
             runCatching { codec.stop() }
             codec.release()
         }
@@ -534,12 +534,19 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
                     if (n < 0) Thread.sleep(5) // a read error, not data: don't spin on it
                     if (n > 0) {
                         // Capture time of this chunk's first sample, on the camera's clock.
-                        val startNs = if (record.getTimestamp(ts, timebase) == AudioRecord.SUCCESS) {
+                        if (earlyMs == null) earlyMs = record.routedDevice?.let { config.sound.earlierBy(it) }
+                        val heardNs = if (record.getTimestamp(ts, timebase) == AudioRecord.SUCCESS) {
                             ts.nanoTime + (framesRead - ts.framePosition) * 1_000_000_000L / sampleRate
                         } else {
                             val now = if (config.timestampsAreBoottime) SystemClock.elapsedRealtimeNanos() else System.nanoTime()
                             now - (n / bytesPerFrame) * 1_000_000_000L / sampleRate
                         }
+                        // On its way through a wireless link: it was said that much before.
+                        val startNs = heardNs - (earlyMs ?: 0) * 1_000_000L
+                        if (framesRead == 0L) EventLog.log("Sound: ${Sound.nameOf(record.audioSource)} from ${mic.from()}, $channels channel(s)" +
+                            (if (shape.idle) "" else ", level ${config.sound.gainDb} dB, low cut ${config.sound.lowCutHz} Hz${if (config.sound.mono) ", mono" else ""}") +
+                            (earlyMs?.takeIf { it != 0 }?.let { ", $it ms earlier" } ?: ""))
+                        shape.apply(chunk, n)
                         framesRead += n / bytesPerFrame
                         val first = firstVideoNs
                         val paused = if (first >= 0 && startNs >= first) pauses.shift(startNs) else null
@@ -551,7 +558,7 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
                         }
                     }
                     // Until it's taken: a lost end of stream left this loop waiting for good.
-                    if (!running) eosQueued = queue(chunk, 0, nextUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    if (!running && (stopMs == 0L || SystemClock.elapsedRealtime() - stopMs >= (earlyMs ?: 0))) eosQueued = queue(chunk, 0, nextUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                 }
                 if (drain(info, if (eosQueued) 10_000 else 0)) break
             }

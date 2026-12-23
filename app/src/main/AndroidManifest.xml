@@ -3,6 +3,8 @@
 
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- A Bluetooth microphone is only on while the app has asked for its call channel (record/Sound; granted without asking). -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- The short tap when recording starts / stops / pauses and when a photo is taken. -->
     <uses-permission android:name="android.permission.VIBRATE" />
     <!-- The gallery: clips an earlier install made (this install's own clips and photos need nothing). -->
