@@ -182,7 +182,12 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     private val zoomRuler = ZoomRuler(a).apply {
         visibility = View.GONE
         onTurn = { zoomBy(Math.pow(2.0, it.toDouble()).toFloat()) }
-        onHeld = { held -> if (held) fadeRuler(true) else postDelayed(hideRuler, RULER_HOLD_MS) }
+        onHeld = { held ->
+            if (held) {
+                if (fakeLensLabels == null) a.zoomMayStart()
+                fadeRuler(true)
+            } else postDelayed(hideRuler, RULER_HOLD_MS)
+        }
         onTap = { fadeRuler(false, 120) }
     }
     private var rulerShown = 0f
@@ -228,7 +233,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     /** EVO, with eDR (owner: "where eDR is"): lit while on, showing its shift while it acts. */
     private val evoChip = kit.button("EVO") { a.setEvo(!a.evoOn) }
     private val adjustChip = kit.button("Adjust") { toggle(adjustPanel) }
-    private val resChip = kit.button("") { a.setSuperpixel(!a.superpixel) }
+    /** RAW or ISP, where 4K / 2K was (fork, 2026-12-22; that is in Settings → Video, Resolution). */
+    private val sourceChip = kit.button("") { a.cycleSource() }
     private var evTappedMs = 0L
     /** The exposure compensation while it isn't 0, as the sun that sets it goes by itself: a tap brings that back (without focusing), a double-tap or a long press sets 0. */
     private val evChip: Button = kit.button("") {
@@ -595,6 +601,22 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     private val lookMarks = mutableListOf<Pair<Button, () -> Boolean>>()
     /** What the list was built from: rebuilt when it changes (a LUT imported, a profile saved). */
     private var lookKey: List<Any?> = emptyList()
+    /** With the ISP source: how much of the phone's own picture (fork, 2026-12-23: on top of this menu), as in Settings → Video. */
+    private val ispPicture = CameraActivity.IspLook.entries.let { all -> kit.track(all.map { it.label }) { a.setIspLook(all[it]) } }
+    private val ispPictureNote = kit.label("Native is the phone's own picture: looks apply to the other three.", 11f, dim = true).apply {
+        setPadding(a.dp(4), a.dp(6), a.dp(4), 0)
+    }
+    private fun updateIspPicture() {
+        val isp = a.source == CameraActivity.Source.ISP && !a.photo
+        val native = isp && a.ispLook == CameraActivity.IspLook.NATIVE
+        ispPicture.first.visibility = if (isp) View.VISIBLE else View.GONE
+        // (Not in a clip: the camera's stream may have to be another.)
+        ispPicture.first.alpha = if (a.recording || a.warmingUp || a.stopping) 0.4f else 1f
+        ispPicture.second(a.ispLook.ordinal)
+        ispPictureNote.visibility = if (native) View.VISIBLE else View.GONE
+        lookPager.alpha = if (native) 0.45f else 1f
+    }
+
     private val lookSheet: View = LinearLayout(a).apply {
         orientation = LinearLayout.VERTICAL
         background = GlassDrawable(a.dp(24).toFloat(), solid = true).apply { baseColor = 0x99101418.toInt() }
@@ -617,6 +639,10 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             addView(View(a), LinearLayout.LayoutParams(0, 1, 1f))
             addView(kit.button("✕") { toggle(lookSheet) })
         })
+        // (Narrower cells: the four fit the sheet's 320 dp.)
+        addView(ispPicture.first.apply { (0 until childCount).forEach { getChildAt(it).apply { setPadding(a.dp(9), paddingTop, a.dp(9), paddingBottom) } } },
+            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = a.dp(10) })
+        addView(ispPictureNote)
         addView(lookPager, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = a.dp(4) })
         showLookTab(0, animate = false)
     }
@@ -814,7 +840,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     private val leftColumn = LinearLayout(a).apply {
         orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER_VERTICAL
-        listOf(lookChip, edrChip, evoChip, adjustChip, resChip).forEach { addView(it) }
+        listOf(sourceChip, lookChip, edrChip, evoChip, adjustChip).forEach { addView(it) }
     }
     /** The Pro bar scrolls sideways where it's wider than the screen (upright). */
     private val proBarScroll = android.widget.HorizontalScrollView(a).apply {
@@ -1254,7 +1280,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
      * smaller where it's long: "★ Intense-Gre…" said less than the chip has room for (QA, 2026-11-13).
      */
     private fun setLookCaption() {
-        val name = a.currentView()?.let { a.plainName(it) } ?: ""
+        val name = if (a.ispNative) "Native" else a.currentView()?.let { a.plainName(it) } ?: ""
         val room = lookChip.width - lookChip.paddingLeft - lookChip.paddingRight
         val wide = android.graphics.Paint(lookChip.paint).apply { typeface = Typeface.create(lookChip.typeface, Typeface.BOLD) }.measureText(name)
         val fit = if (room > 0 && wide > room) (room / wide).coerceAtLeast(0.8f) else 1f
@@ -1453,7 +1479,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             sourceNote.text = when {
                 !a.ispOffered() -> "ISP needs the camera's own 10-bit HLG video, which this lens doesn't offer."
                 a.source == CameraActivity.Source.ISP -> "The camera's own 10-bit video with your log and look on top: little work for the phone, " +
-                    "but its noise reduction, sharpening and tone are in the picture. Exposure and focus are automatic (EV and the locks work)."
+                    "but its noise reduction, sharpening and tone are in the picture. Exposure and focus are automatic (EV and the locks work)." +
+                    if (a.ispZoomsThrough) " Zooming goes through the lenses without a break, in a clip too." else ""
                 else -> ""
             }
             sourceNote.visibility = if (sourceNote.text.isEmpty() || a.simple) View.GONE else View.VISIBLE
@@ -1463,12 +1490,15 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         val ispLookNote = kit.label("", 11f, dim = true)
         ispRows += choice("ISP picture", true, CameraActivity.IspLook.entries.map { it.label to it }, {
             ispLookNote.text = if (a.source == CameraActivity.Source.ISP) "Natural: the phone's sharpening off, its noise reduction at the least, its colour boost down. " +
-                    "Clean keeps the full noise reduction. Phone's own is the camera's look as it comes." else ""
+                    "Clean keeps the full noise reduction. Phone + log leaves its processing as it is. These three become log, for your look. " +
+                    "Native is the phone's own picture and colours, as its video comes: no log, no look." else ""
             ispLookNote.visibility = if (ispLookNote.text.isEmpty() || a.simple) View.GONE else View.VISIBLE
             a.ispLook
         }, usable = { a.source == CameraActivity.Source.ISP }, note = ispLookNote) { a.setIspLook(it) }
         frame()
         choice("Frame rate", false, listOf("24" to 24, "25" to 25, "30" to 30), { a.capture.fps }) { a.setFps(it) }
+        // Electronic, by the gyroscope: Standard gives up 10 % of the picture on each axis, Strong 20 %.
+        choice("Stabilization", false, CameraActivity.Stab.entries.map { it.label to it }, { a.stab }, usable = { it == CameraActivity.Stab.OFF || a.stabOffered }) { a.setStab(it) }
         val codecNote = kit.label("", 11f, dim = true)
         choice("Codec", true, VideoCodec.entries.map { it.label to it }, {
             codecNote.text = if (a.codec != a.effectiveCodec()) "This phone can't record 10-bit: it records ${a.effectiveCodec().label}." else ""
@@ -1650,7 +1680,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             sourceNote.text = when {
                 !a.ispOffered() -> "ISP needs the camera's own 10-bit HLG video, which this lens doesn't offer."
                 a.source == CameraActivity.Source.ISP -> "The camera's own 10-bit video with your log and look on top: little work for the phone, " +
-                    "but its noise reduction, sharpening and tone are in the picture. Exposure and focus are automatic (EV and the locks work)."
+                    "but its noise reduction, sharpening and tone are in the picture. Exposure and focus are automatic (EV and the locks work)." +
+                    if (a.ispZoomsThrough) " Zooming goes through the lenses without a break, in a clip too." else ""
                 else -> ""
             }
             sourceNote.visibility = if (sourceNote.text.isEmpty() || a.simple) View.GONE else View.VISIBLE
@@ -1660,7 +1691,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         videoRows += ispLookNote
         ispRows += choice("ISP picture", true, CameraActivity.IspLook.entries.map { it.label to it }, {
             ispLookNote.text = if (a.source == CameraActivity.Source.ISP) "Natural: the phone's sharpening off, its noise reduction at the least, its colour boost down. " +
-                    "Clean keeps the full noise reduction. Phone's own is the camera's look as it comes." else ""
+                    "Clean keeps the full noise reduction. Phone + log leaves its processing as it is. These three become log, for your look. " +
+                    "Native is the phone's own picture and colours, as its video comes: no log, no look." else ""
             ispLookNote.visibility = if (ispLookNote.text.isEmpty() || a.simple) View.GONE else View.VISIBLE
             a.ispLook
         }, usable = { a.source == CameraActivity.Source.ISP }, note = ispLookNote) { a.setIspLook(it) }
@@ -1668,6 +1700,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         val viewNote = kit.label("", 11f, dim = true)
         choice("Viewfinder", false, listOf("Fit" to false, "Fill" to true), { viewFillNote(viewNote); a.viewFill }, note = viewNote) { a.setViewFill(it) }
         videoRows += choice("Frame rate", false, listOf("24" to 24, "25" to 25, "30" to 30), { a.capture.fps }) { a.setFps(it) }
+        // Electronic, by the gyroscope: Standard gives up 10 % of the picture on each axis, Strong 20 %.
+        videoRows += choice("Stabilization", false, CameraActivity.Stab.entries.map { it.label to it }, { a.stab }, usable = { it == CameraActivity.Stab.OFF || a.stabOffered }) { a.setStab(it) }
         val codecNote = kit.label("", 11f, dim = true)
         videoRows += codecNote
         videoRows += choice("Codec", true, VideoCodec.entries.map { it.label to it }, {
@@ -1738,12 +1772,13 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
 
     /** A tap on a lens: that lens; on the one in use while zoomed: back to its whole frame. */
     private fun lensChipTapped(i: Int) {
-        if (i != a.lensIndex) a.switchLens(i) else if (a.zoom > 1.005f) a.setZoom(1f)
+        if (i != a.lensIndex) a.switchLens(i) else if (a.zoom > 1.005f && !a.glideTo(i)) a.setZoom(1f)
     }
 
     /**
      * A drag that starts on a lens chip zooms: along the chips (up in landscape, towards the end
-     * of the row upright), a doubling every 90 dp, with the zoom ruler up beside the track until
+     * of the row upright), a doubling every 90 dp or less, so that the screen's edge is never nearer
+     * than the zoom's end: one drag reaches all of it from anywhere, with the zoom ruler up beside the track until
      * shortly after the finger lifts. In landscape towards the picture zooms in as well: the track
      * is at the screen's top, where a drag up soon runs out of glass (four lenses, 15 Ultra: 1×
      * to 1.2× from the upper row). Whichever way a drag sets out, it keeps to. A touch that stays
@@ -1756,6 +1791,15 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         var last = 0f
         var dragging = false
         var sideways = false
+        var startMm = 0f
+        // Held: the ruler comes and the lenses a zoom may need are running; let go without a slide, it's the lens's menu.
+        var held = false
+        chip.setOnLongClickListener {
+            held = true
+            it.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+            if (fakeLensLabels == null) fadeRuler(true)
+            true
+        }
         val slop = android.view.ViewConfiguration.get(a).scaledTouchSlop
         chip.setOnTouchListener { v, e ->
             // The finger's travel towards more zoom, in screen pixels (raw: the chip itself may be turned).
@@ -1766,6 +1810,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
                     startY = e.rawY
                     last = 0f
                     dragging = false
+                    held = false
+                    if (fakeLensLabels == null) a.zoomMayStart()
                     v.animate().scaleX(0.94f).scaleY(0.94f).setDuration(70).start()
                 }
                 android.view.MotionEvent.ACTION_MOVE -> {
@@ -1774,19 +1820,38 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
                     if (!dragging && kotlin.math.abs(d) > slop) {
                         dragging = true
                         last = d
+                        startMm = a.zoomEquivMm() ?: 0f
                         v.cancelLongPress()
                         v.isPressed = false
                         v.parent?.requestDisallowInterceptTouchEvent(true)
                         fadeRuler(true)
                     }
                     if (dragging) {
-                        zoomBy(Math.pow(2.0, ((d - last) / a.dp(90)).toDouble()).toFloat())
-                        last = d
+                        val range = if (fakeLensLabels == null && startMm > 0f) a.zoomRangeMm() else null
+                        if (range == null) {
+                            zoomBy(Math.pow(2.0, ((d - last) / a.dp(90)).toDouble()).toFloat())
+                            last = d
+                        } else {
+                            // From where the drag set out ([last]) to the edge ahead of it, less a thumb's width.
+                            val on = d - last
+                            val screen = a.windowManager.currentWindowMetrics.bounds
+                            val more = if (upright) screen.width() - startX else if (sideways) startX else startY
+                            val less = if (upright) startX else if (sideways) screen.width() - startX else screen.height() - startY
+                            val end = if (on >= 0) range.endInclusive else range.start
+                            val room = ((if (on >= 0) more else less) - kotlin.math.abs(last) - a.dp(28)).coerceAtLeast(a.dp(48).toFloat())
+                            val doublings = kotlin.math.abs(kotlin.math.log2(end / startMm))
+                            val perDoubling = minOf(a.dp(90).toFloat(), room / doublings.coerceAtLeast(0.01f))
+                            a.zoomToMm((startMm * Math.pow(2.0, (on / perDoubling).toDouble()).toFloat()).coerceIn(range))
+                        }
                     }
                 }
                 android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
                     v.animate().scaleX(1f).scaleY(1f).setDuration(140).start()
                     if (dragging) zoomRuler.postDelayed(hideRuler, RULER_HOLD_MS)
+                    else if (held) {
+                        fadeRuler(false, 120)
+                        if (e.actionMasked == android.view.MotionEvent.ACTION_UP) a.showLensMenu(v)
+                    }
                 }
             }
             // A drag keeps the touch from becoming the chip's click.
@@ -1946,7 +2011,6 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             gravity = Gravity.CENTER
             maxLines = 1
             setOnClickListener { pick(i) }
-            setOnLongClickListener { a.showLensMenu(it); true }
             UiKit.pressAnimation(this)
             zoomDrag(this)
             lensChips[i] = this
@@ -2014,6 +2078,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         modeButtons.forEach { it.isEnabled = !busy }
         setLookCaption()
         kit.setOn(lookChip, lookSheet.visibility == View.VISIBLE)
+        updateIspPicture()
         if (lookSheet.visibility == View.VISIBLE) {
             if (currentLookKey() != lookKey) rebuildLooks()
             lookMarks.forEach { (b, current) -> kit.setOn(b, current()) }
@@ -2025,11 +2090,12 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         edrChip.text = if (short) "eDR" else if (a.edrOn) "eDR  on" else "eDR  off"
         updateEvoChip()
         kit.setOn(adjustChip, adjustPanel.visibility == View.VISIBLE)
-        resChip.text = if (a.effectiveSuperpixel()) "2K" else "4K"
-        // Beside the image its place is kept in Pro and Photo, so the chips above it don't move
+        sourceChip.text = a.source.label
+        sourceChip.contentDescription = "Source: ${a.source.label}"
+        // Beside the image its place is kept in Photo (always RAW), so the chips above it don't move
         // when the mode changes (they jumped half a chip: QA, 2026-11-13).
-        resChip.visibility = if (a.simple) View.VISIBLE else if (upright) View.GONE else View.INVISIBLE
-        resChip.isEnabled = !busy && a.fourKOffered()
+        sourceChip.visibility = if (!a.photo) View.VISIBLE else if (upright) View.GONE else View.INVISIBLE
+        sourceChip.isEnabled = !busy && !a.scanning && (a.source == CameraActivity.Source.ISP || a.ispOffered())
         settingsChip.isEnabled = !busy
         kit.setOn(settingsChip, settingsSheet.visibility == View.VISIBLE)
         if (busy && settingsSheet.visibility == View.VISIBLE) settingsSheet.visibility = View.GONE
@@ -2160,7 +2226,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         if (a.photo) videoRows.forEach { it.visibility = View.GONE }
         else videoRows.forEach { if (it is LinearLayout && it !in proSettings) it.visibility = View.VISIBLE }
         photoRows.forEach { it.visibility = if (a.photo) View.VISIBLE else View.GONE }
-        ispRows.forEach { it.visibility = if (pro && !a.photo && a.source == CameraActivity.Source.ISP) View.VISIBLE else View.GONE }
+        ispRows.forEach { it.visibility = if (!a.photo && a.source == CameraActivity.Source.ISP) View.VISIBLE else View.GONE }
     }
 
     /** ISO / shutter chips and dials: the camera's own values while auto exposure runs. */

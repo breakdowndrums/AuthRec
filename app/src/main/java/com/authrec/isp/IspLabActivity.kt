@@ -251,7 +251,7 @@ class IspLabActivity : Activity() {
         cam = IspCamera(this, cameraHandler, r.openId, r.physicalId, r.zoom, streamSize) { reason ->
             main.post { if (camera === cam) onFailure(reason) }
         }
-        val ren = IspRenderer(streamSize.width, streamSize.height, cam.timestampsAreBoottime, wantY2y, recCodec.tenBit) { stats ->
+        val ren = IspRenderer(streamSize.width, streamSize.height, cam.timestampsAreBoottime, wantY2y, tenBit = recCodec.tenBit) { stats ->
             main.post {
                 lastStats = stats
                 showInfo()

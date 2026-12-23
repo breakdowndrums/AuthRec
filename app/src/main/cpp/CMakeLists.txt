@@ -77,6 +77,10 @@ target_link_libraries(authrec_codecs PRIVATE x265-static x264 SvtAv1Enc log)
 add_library(authrec_raw SHARED raw_image.c)
 target_link_libraries(authrec_raw PRIVATE EGL GLESv3 android nativewindow)
 
+# How two lenses' pictures lie to each other during a lens change (stab/LensMatch.kt).
+add_library(authrec_match SHARED lens_match.c)
+target_link_libraries(authrec_match PRIVATE m)
+
 # llama.cpp for "Describe a look" (lookgen/): its ggml with the CPU backend only, and its llama
 # library built from our own lines here (its top-level CMakeLists pulls in tools and vendored
 # libraries we don't ship). Armv8.2 with dot products: every Android 12+ phone with Cortex-A55/A75

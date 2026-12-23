@@ -7,6 +7,8 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- The short tap when recording starts / stops / pauses and when a photo is taken. -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Stabilization reads the gyroscope 500 times a second (200 at most without this; granted without asking). -->
+    <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
     <!-- The gallery: clips an earlier install made (this install's own clips and photos need nothing). -->
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <!-- Only for fetching the look model on request (lookgen.ModelStore, through the system's
@@ -83,6 +85,14 @@
             android:launchMode="singleTask"
             android:screenOrientation="landscape"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
+        <!-- Which ways of keeping the next lens warm this phone allows, adb only (tools/mac.sh lenstest). -->
+        <activity
+            android:name=".camera.WarmLensActivity"
+            android:exported="true"
+            android:taskAffinity="com.authrec.lenstest"
+            android:label="AuthRec lens test"
+            android:launchMode="singleTask"
+            android:screenOrientation="portrait" />
         <activity
             android:name=".bench.BenchActivity"
             android:exported="true"

@@ -375,6 +375,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
         menu.menu.add(0, 7, 5, if (a.haptics) "Haptics: on" else "Haptics: off")
         menu.menu.add(0, 8, 5, if (a.lutSoften) "Hard looks: softened" else "Hard looks: as made")
         menu.menu.add(0, 9, 5, if (a.zoomLens) "Zoom changes lens: on" else "Zoom changes lens: off")
+        if (a.stabOffered) menu.menu.add(0, 12, 5, "Stabilization: ${a.stab.label.lowercase()}")
         menu.menu.add(0, 11, 5, "Info on screen: ${a.infoLevel.label.lowercase()}")
         // The recorded frame as large as the screen allows, or the whole image (Glass: Settings → Viewfinder).
         menu.menu.add(0, 10, 5, if (a.viewFill) "Viewfinder: fill" else "Viewfinder: fit")
@@ -392,6 +393,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
                 9 -> a.setZoomLens(!a.zoomLens)
                 10 -> a.setViewFill(!a.viewFill)
                 11 -> a.cycleInfoLevel()
+                12 -> a.setStab(CameraActivity.Stab.entries[(a.stab.ordinal + 1) % CameraActivity.Stab.entries.size])
             }
             true
         }

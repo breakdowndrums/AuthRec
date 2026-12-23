@@ -1915,6 +1915,98 @@ internal object PipelineShaders {
         void main() { fragColor = uColor; }
     """.trimIndent()
 
+    /**
+     * [displayVertex] on a mesh, for the other lens's picture: each corner looks up where what this
+     * lens shows there lies in the other's (stab.LensMatch.Fit).
+     */
+    val blendVertex = """
+        #version 300 es
+        out highp vec2 vUv;
+        out highp vec2 vOwn;     // the place in this lens's picture
+        uniform int uRotation;
+        uniform vec4 uCrop;      // x, y, width, height of this lens's image that is shown
+        uniform highp float uShare;  // the middle part of the other's picture that was compared
+        uniform bool uMirror;
+        uniform highp float uZoom;   // this lens's zoom at which the two were compared
+        uniform highp vec3 uWhole;   // x, y apart, times as large
+        uniform highp vec2 uBend[${com.authrec.stab.LensMatch.GX * com.authrec.stab.LensMatch.GY}];
+        const ivec2 GRID = ivec2(${com.authrec.stab.LensMatch.GX}, ${com.authrec.stab.LensMatch.GY});
+        const ivec2 CELLS = ivec2(18, 14);
+        vec2 bend(vec2 v) {
+            vec2 g = clamp(v, 0.0, 1.0) * vec2(GRID - 1);
+            ivec2 i = min(ivec2(g), GRID - 2);
+            vec2 f = g - vec2(i);
+            f = f * f * (3.0 - 2.0 * f);
+            int k = i.y * GRID.x + i.x;
+            return mix(mix(uBend[k], uBend[k + 1], f.x), mix(uBend[k + GRID.x], uBend[k + GRID.x + 1], f.x), f.y);
+        }
+        void main() {
+            int cell = gl_VertexID / 6;
+            int corner = gl_VertexID - cell * 6;
+            ivec2 at = ivec2(cell % CELLS.x, cell / CELLS.x);
+            if (corner == 1 || corner == 4 || corner == 5) at.x += 1;
+            if (corner == 2 || corner == 3 || corner == 5) at.y += 1;
+            vec2 pos = vec2(at) / vec2(CELLS) * 2.0 - 1.0;
+            gl_Position = vec4(pos, 0.0, 1.0);
+            vec2 uv = vec2(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5);
+            if (uMirror) uv.x = 1.0 - uv.x;
+            for (int i = 0; i < uRotation; i++) uv = vec2(uv.y, 1.0 - uv.x);
+            vOwn = uCrop.xy + uv * uCrop.zw;
+            vec2 v = 0.5 + (vOwn - 0.5) * uZoom;
+            vUv = 0.5 + (v - 0.5 - uWhole.xy - bend(v)) / uWhole.z * uShare;
+        }
+    """.trimIndent()
+    const val BLEND_VERTICES = 18 * 14 * 6
+
+    /**
+     * Another lens's live picture (a SurfaceTexture's) over this one's, at uAlpha. Where it ends
+     * inside the frame it runs out softly: a wider lens shows more around it. Its colours are
+     * brought to this lens's on the way (times uGain, plus uOffset).
+     */
+    val blendFragment = """
+        #version 300 es
+        #extension GL_OES_EGL_image_external_essl3 : require
+        precision mediump float;
+        in highp vec2 vUv;
+        in highp vec2 vOwn;
+        uniform samplerExternalOES uImage;
+        uniform highp mat4 uMatrix;
+        uniform highp vec4 uCover;    // middle and half size of what this lens's own picture covers: outside it the other's stays
+        uniform highp float uFeather; // how softly it ends; 0: it covers everything
+        uniform float uAlpha;
+        uniform highp float uSoft;  // how far in the soft edge reaches (share of the picture); 0: none
+        uniform highp vec3 uGain;
+        uniform highp vec3 uOffset;
+        out vec4 fragColor;
+        void main() {
+            highp vec2 q = clamp(vUv, 0.0, 1.0);
+            highp vec2 in01 = min(vUv, 1.0 - vUv);
+            highp vec2 soft = uSoft > 0.0 ? smoothstep(0.0, uSoft, in01) : vec2(1.0);
+            // The picture comes in with its first row at the top; the matrix counts from the bottom.
+            highp vec3 c = texture(uImage, (uMatrix * vec4(q.x, 1.0 - q.y, 0.0, 1.0)).xy).rgb;
+            float a = uAlpha * soft.x * soft.y;
+            if (uFeather > 0.0) {
+                highp vec2 own = smoothstep(0.0, uFeather, uCover.zw - abs(vOwn - uCover.xy));
+                a = 1.0 - (1.0 - a) * own.x * own.y;
+            }
+            fragColor = vec4(clamp(c * uGain + uOffset, 0.0, 1.0), a);
+        }
+    """.trimIndent()
+
+    /** A picture over the one drawn before it, at uAlpha; nothing where it doesn't reach. */
+    val fadeFragment = """
+        #version 300 es
+        precision mediump float;
+        in highp vec2 vUv;
+        uniform sampler2D uImage;
+        uniform float uAlpha;
+        out vec4 fragColor;
+        void main() {
+            bool inside = vUv.x >= 0.0 && vUv.x <= 1.0 && vUv.y >= 0.0 && vUv.y <= 1.0;
+            fragColor = vec4(texture(uImage, vUv).rgb, inside ? uAlpha : 0.0);
+        }
+    """.trimIndent()
+
     /** Draws a pipeline image; on the preview only, optional focus peaking marks sharp edges red. */
     val displayFragment = """
         #version 300 es
@@ -1923,6 +2015,7 @@ internal object PipelineShaders {
         uniform sampler2D uImage;
         uniform bool uPeaking;
         uniform bool uSmooth;  // B-spline instead of bilinear (scales where noise beats)
+        uniform bool uSharp;   // Catmull-Rom: a stabilized frame, read between its pixels at another place every time
         uniform vec2 uTexel;  // one source pixel in uv units
         out vec4 fragColor;
 
@@ -1960,6 +2053,30 @@ internal object PipelineShaders {
             return g0.y * r0 + g1.y * r1 + g2.y * r2;
         }
 
+        /**
+         * Catmull-Rom in 9 bilinear taps. Bilinear would soften a stabilized clip, and not evenly:
+         * a frame that happens to fall on the pixels stays sharp and the next one doesn't.
+         */
+        vec3 catmullRom(highp vec2 uv) {
+            highp vec2 size = vec2(textureSize(uImage, 0));
+            highp vec2 t = uv * size;
+            highp vec2 c = floor(t - 0.5) + 0.5;
+            highp vec2 f = t - c;
+            highp vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+            highp vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+            highp vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+            highp vec2 w3 = f * f * (-0.5 + 0.5 * f);
+            highp vec2 m = w1 + w2;
+            highp vec2 p0 = (c - 1.0) / size;
+            highp vec2 p1 = (c + w2 / m) / size;
+            highp vec2 p3 = (c + 2.0) / size;
+            highp vec3 s = m.x * m.y * texture(uImage, p1).rgb;
+            s += w0.y * (m.x * texture(uImage, vec2(p1.x, p0.y)).rgb + w0.x * texture(uImage, p0).rgb + w3.x * texture(uImage, vec2(p3.x, p0.y)).rgb);
+            s += w3.y * (m.x * texture(uImage, vec2(p1.x, p3.y)).rgb + w0.x * texture(uImage, vec2(p0.x, p3.y)).rgb + w3.x * texture(uImage, p3).rgb);
+            s += m.y * (w0.x * texture(uImage, vec2(p0.x, p1.y)).rgb + w3.x * texture(uImage, vec2(p3.x, p1.y)).rgb);
+            return s;
+        }
+
         float luma(vec2 uv) { return dot(texture(uImage, uv).rgb, vec3(0.2126, 0.7152, 0.0722)); }
 
         /** Luma averaged over ~3×3 source pixels (4 bilinear taps), so sensor noise doesn't read as edges. */
@@ -1970,7 +2087,7 @@ internal object PipelineShaders {
         }
 
         void main() {
-            vec3 c = uSmooth ? bspline(vUv) : texture(uImage, vUv).rgb;
+            vec3 c = uSharp ? catmullRom(vUv) : uSmooth ? bspline(vUv) : texture(uImage, vUv).rgb;
             if (uPeaking) {
                 vec2 d = uTexel * 2.0;
                 float gx = lumaSmooth(vUv + vec2(d.x, 0.0)) - lumaSmooth(vUv - vec2(d.x, 0.0));

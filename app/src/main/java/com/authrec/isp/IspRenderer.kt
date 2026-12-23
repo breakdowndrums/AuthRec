@@ -24,11 +24,15 @@ import com.authrec.gl.GlassRect
 import com.authrec.gl.PipelineShaders
 import com.authrec.gl.Renderer
 import com.authrec.record.Recorder
+import com.authrec.stab.FrameStabilizer
+import com.authrec.stab.LensMatch
+import com.authrec.stab.StabShader
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
@@ -48,8 +52,13 @@ internal class IspRenderer(
     private val timestampsAreBoottime: Boolean,
     /** false: let the driver convert Y'CbCr → R'G'B' even when it can hand over the codes. */
     private val wantY2y: Boolean,
+    /** The phone's own picture as it comes, in the viewfinder and the clip: no log, no look. Its stream is plain 8-bit video. */
+    private val native: Boolean = false,
     /** Bit depth of the one EGL config the viewfinder and the encoder share: the codec's. */
     private val tenBit: Boolean,
+    /** Electronic stabilization by the gyroscope (null: none, the lab), and what the camera says of the frame with a sensor time. */
+    internal val stab: FrameStabilizer? = null,
+    private val shotOf: (Long) -> IspShot? = { null },
     private val onStats: (Stats) -> Unit,
 ) {
     /** [glMs]: this thread's time per frame, of which [latchMs] taking the camera's frame, [encodeMs] the encoder draw + hand-over, [viewMs] the viewfinder draw + swap. */
@@ -78,8 +87,65 @@ internal class IspRenderer(
     @Volatile var viewFill = false
     /** Digital zoom: the middle 1/zoom of the image, in the viewfinder and the recording (as Renderer's, without its easing). */
     @Volatile var zoom = 1f
+    /** What ratio a lens's whole frame is (LogicalZoom.ownRatio). */
+    @Volatile var ownRatio: (String?) -> Float = { 0f }
+    /** The zoom ratio the frame shows: a lens can't show more than its whole frame, whatever is reported. */
+    private var realRatio = 1f
+    /** Where a finger wants the camera's zoom (IspCamera.finger; 0: nowhere), and whether the camera has said what a frame is. */
+    @Volatile var fingerOf: () -> Float = { 0f }
+    @Volatile var hasShot: (Long) -> Boolean = { true }
+    /** The least and the most zoom among the camera's frames still to come (IspCamera.onItsWay). */
+    @Volatile var onItsWay: () -> Pair<Float, Float> = { 1f to 1f }
+    /**
+     * What the frame is enlarged by: a finger is followed here, at once, as the RAW path does it; the camera's own zoom is a
+     * third of a second and more behind. Right only because every frame is asked for by itself: then the ratio reported
+     * with a frame is what it shows, to 0.3 % (with zoom overrides on it was 5 % off, and this overshot; 2026-12-22).
+     */
+    private var madeUp = 1f
+    private var wanted = 0f
+    private val follow = ZoomShown()
+    private var zoomAt = 0L
+    private var ratioBefore = 1f
+    private var ratioStep = 1f
+    /** How fast the camera zooms (natural logarithm a second), evened out. */
+    private var cameraSpeed = 0f
+    private fun stepZoom(timestamp: Long) {
+        val dt = if (zoomAt in 1 until timestamp) ((timestamp - zoomAt) / 1e9f).coerceIn(0.005f, 0.1f) else 0.033f
+        zoomAt = timestamp
+        // What the camera says of a frame can come a few ms after it. Taken for the one before, the picture would
+        // twitch, and a change of lens be seen a frame late.
+        if (fadesLenses && SystemClock.elapsedRealtime() - zoomHintMs < 3000) {
+            var tries = 0
+            while (!hasShot(timestamp) && tries++ < 14) SystemClock.sleep(1)
+        }
+        val shot = shotOf(timestamp)
+        val exact = shot == null || hasShot(timestamp)
+        val ratio = if (exact) shot?.zoomRatio ?: 1f else ratioBefore * ratioStep
+        if (exact) ratioStep = (ratio / ratioBefore).coerceIn(0.8f, 1.25f)
+        ratioBefore = ratio
+        val realBefore = realRatio
+        realRatio = maxOf(ratio, ownRatio(shot?.lens))
+        cameraSpeed += (ln(realRatio / realBefore) / dt - cameraSpeed) * 0.4f
+        val finger = fingerOf()
+        if (finger > 0f && fadesLenses) {
+            if (wanted == 0f) {
+                if (abs(finger / (realRatio * madeUp) - 1f) < 0.002f) { madeUp = 1f; return }
+                wanted = realRatio * madeUp
+                follow.start()
+            }
+            val (least, most) = onItsWay()
+            wanted = follow.step(wanted, finger, realRatio, least, most, cameraSpeed, dt)
+            madeUp = (wanted / realRatio).coerceIn(1f, MOST_MADE_UP)
+            if (wanted == finger && abs(realRatio / finger - 1f) < 0.002f) wanted = 0f
+        } else {
+            wanted = 0f
+            madeUp = if (madeUp < 1.003f) 1f else 1f + (madeUp - 1f) * 0.8f
+        }
+    }
+    /** With the margin stabilization keeps (as Renderer.shownZoom). */
+    private val shownZoom get() = zoom * madeUp * (stab?.zoom ?: 1f)
     private fun zoomed(crop: FloatArray?): FloatArray? {
-        val z = zoom
+        val z = shownZoom
         if (z <= 1.0005f) return crop
         val c = crop ?: FULL
         return floatArrayOf(c[0] + c[2] * (1f - 1f / z) / 2f, c[1] + c[3] * (1f - 1f / z) / 2f, c[2] / z, c[3] / z)
@@ -125,6 +191,11 @@ internal class IspRenderer(
     private var windowSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var viewW = 0
     private var viewH = 0
+    private var plainProgram = 0
+    private var keptProgram = 0
+    /** [plainProgram] through stabilization's correction. */
+    private var stabProgram = 0
+    /** The one [useProgram] set last. */
     private var program = 0
     private var y2y = false
     private var oesTex = 0
@@ -161,7 +232,8 @@ internal class IspRenderer(
         egl = EglCore(preferTenBit = tenBit)
         val extensions = GLES30.glGetString(GLES30.GL_EXTENSIONS).orEmpty()
         y2y = wantY2y && "GL_EXT_YUV_target" in extensions
-        program = Gl.renderProgram(IspShaders.vertex, IspShaders.fragment(y2y))
+        plainProgram = Gl.renderProgram(IspShaders.vertex, IspShaders.fragment(y2y))
+        if (stab != null) stabProgram = Gl.renderProgram(StabShader.vertex("310 es"), IspShaders.fragment(y2y))
         oesTex = IntArray(1).also { GLES30.glGenTextures(1, it, 0) }[0]
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex)
         for (p in intArrayOf(GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_TEXTURE_MAG_FILTER)) {
@@ -255,6 +327,9 @@ internal class IspRenderer(
             check(egl.recordableBits == (if (recorder.config.codec.tenBit) 10 else 8)) { "EGL config doesn't fit the codec's bit depth" }
             recording = Recording(recorder, bake, keep.coerceIn(0.1f, 1f), egl.createWindowSurface(recorder.inputSurface), 1_000_000_000L / fps, onFailed)
             recorder.makeBuffers()
+            egl.makeCurrent(windowSurface)
+            probe("before the clip")
+            probeIn = 45
         } catch (e: Exception) {
             onFailed(e.message ?: e.javaClass.simpleName)
         }
@@ -272,7 +347,8 @@ internal class IspRenderer(
             }
             "ISP recording timing: ${it.dropped} frames lost" + (if (it.gaps.isNotEmpty()) " (at${it.gaps})" else "") +
                 ", average frame %.1f ms, slowest %.0f ms, slowest encoder hand-over %.0f ms, preview showed %d of %d frames"
-                    .format(if (it.clipFrames > 0) it.clipMs / it.clipFrames else 0.0, it.slowestMs, it.slowestSwapMs, it.viewFrames, it.clipFrames)
+                    .format(if (it.clipFrames > 0) it.clipMs / it.clipFrames else 0.0, it.slowestMs, it.slowestSwapMs, it.viewFrames, it.clipFrames) +
+                (stab?.summary() ?: "")
         }
         recording = null
         onStopped(summary)
@@ -327,6 +403,19 @@ internal class IspRenderer(
             Log.i(TAG, "ISP first frame: dataspace 0x%x (%s), transform %s, box %s".format(dataSpace, dataSpaceName(dataSpace),
                 texMatrix.joinToString(" ") { "%.3f".format(it) }, box.joinToString(" ") { "%.4f".format(it) }))
         }
+        // A lens change can bring buffers of another kind.
+        if (android.os.Build.VERSION.SDK_INT >= 33) surfaceTexture.dataSpace.let {
+            if (it != dataSpace) {
+                EventLog.log("ISP picture: dataspace 0x%x (%s) → 0x%x (%s)".format(dataSpace, dataSpaceName(dataSpace), it, dataSpaceName(it)))
+                dataSpace = it
+            }
+        }
+        if (y2y && (native || wantLevels)) {
+            senseRange(timestamp)
+            stepBridge(if (bridgeAt in 1 until timestamp) ((timestamp - bridgeAt) / 1e9f).coerceAtMost(0.2f) else 0.033f)
+            bridgeAt = timestamp
+        }
+        if (probeIn > 0 && --probeIn == 0) probe("in the clip")
         frames++
         lastFrameMs = SystemClock.elapsedRealtime()
         pendingLut?.let {
@@ -335,6 +424,16 @@ internal class IspRenderer(
             pendingLut = null
         }
         capture?.let { takeCapture(it, timestamp) }
+        stepZoom(timestamp)
+        stab?.let {
+            val shot = shotOf(timestamp)
+            it.frame(timestamp, shot?.exposureNs ?: 0L, shot?.skewNs ?: 0L, zoom * madeUp, lensZoom = realRatio)
+        }
+        if (fadesLenses && y2y) runCatching { stepFade(timestamp) }.onFailure {
+            fade = null
+            fadesLenses = false
+            EventLog.log("Lens fades off", it)
+        }
         val rec = recording
         val t2 = SystemClock.elapsedRealtimeNanos()
         if (rec != null) encodeFrame(rec, timestamp)
@@ -351,6 +450,11 @@ internal class IspRenderer(
             lastViewNs = SystemClock.elapsedRealtimeNanos()
             statsViews++
             rec?.let { if (!it.preroll && !it.recorder.pauses.paused) it.viewFrames++ }
+        }
+        if (fadesLenses && y2y) runCatching { keepPicture() }.onFailure {
+            fadesLenses = false
+            fade = null
+            EventLog.log("Lens fades off", it)
         }
         val ns = SystemClock.elapsedRealtimeNanos() - t0
         latchNs += t1 - t0
@@ -395,12 +499,391 @@ internal class IspRenderer(
         box[0] = x0; box[1] = y0; box[2] = x1 - x0; box[3] = y1 - y0
     }
 
-    private fun isFullRange() = fullRange ?: ((dataSpace shr 27) and 7 == 1) // DataSpace.RANGE_FULL
+    // ---- A soft change of lens (LensFade) ----
 
-    /** [out]: IspShaders' uOut. */
-    private fun useProgram(out: Int, rotationQuarterTurns: Int, mirrored: Boolean, crop: FloatArray? = null) {
+    /** The camera changes lenses by itself inside the stream: fade from one to the other. */
+    @Volatile var fadesLenses = false
+    @Volatile private var zoomHintMs = 0L
+    /** The zoom moves: a lens change may be near. */
+    fun zoomMoves() { zoomHintMs = SystemClock.elapsedRealtime() }
+
+    private var fade: LensFade? = null
+    /** The picture on screen as of the last frame, ready to be kept, and the one a fade goes out from: the signal, only what the zoom shows, top row first. */
+    private val keptTex = IntArray(2)
+    private val keptFbo = IntArray(2)
+    private val keptW = minOf(width, 1920)
+    private val keptH = height * keptW / width
+    /** The one of [keptTex] written now. */
+    private var keeping = 0
+    private var keptFrame = -1L
+    private var keptLens: String? = null
+    private var keptZoom = 1f
+    private var fadeAt = 0L
+    private var lastRatio = 1f
+    /** What the last frame was seen at: the lens's ratio and all that enlarges it. */
+    private var lastZoom = 1f
+    /** What the picture on screen came to with everything (up to a fade's own view), and how fast that went (natural logarithm a second). */
+    private var shownBefore = 1f
+    private var pace = 0f
+    private var lookTex = 0
+    private var lookFbo = 0
+    private val lookPx by lazy { List(2) { ByteBuffer.allocateDirect(LensMatch.W * LensMatch.H * LensMatch.OVER * LensMatch.OVER * 4).order(ByteOrder.nativeOrder()) } }
+    private var keptLook: FloatArray? = null
+    private var fadesLogged = 0
+    private var slowestLookMs = 0.0
+
+    /** After a frame is shown: a copy of it, while a lens change may come with the next one. */
+    private fun keepPicture() {
+        val lens = shotOf(surfaceTexture.timestamp)?.lens
+        keptLens = lens
+        if (lens == null || fade == null && SystemClock.elapsedRealtime() - zoomHintMs > 3000) return
+        if (keptProgram == 0) keptProgram = Gl.renderProgram(IspShaders.vertex, IspShaders.fragment(y2y, kept = true))
+        if (keptTex[0] == 0) for (i in 0..1) {
+            keptTex[i] = Gl.texture2D(GLES30.GL_RGB10_A2, keptW, keptH, linear = true)
+            keptFbo[i] = target(keptTex[i])
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, keptFbo[keeping])
+        GLES30.glViewport(0, 0, keptW, keptH)
+        drawPicture(2, 2, true, zoomed(null), stab?.warp)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        keptFrame = frames
+        keptZoom = lastZoom / (fade?.view(shownZoom)?.get(0) ?: 1f)
+    }
+
+    private fun target(tex: Int): Int {
+        val fbo = IntArray(1).also { GLES30.glGenFramebuffers(1, it, 0) }[0]
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, tex, 0)
+        check(GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) == GLES30.GL_FRAMEBUFFER_COMPLETE) { "can't draw into a texture" }
+        return fbo
+    }
+
+    private val wayNoted = StringBuilder()
+    private var wayStill = 0
+    private var wayLens: String? = null
+    private var waysLogged = 0
+    /** The zoom as the camera reports it, frame by frame, for the event log: ratios × 100, the lens where it changes, and frames that came late. */
+    private fun noteWay(shot: IspShot, dt: Float, moves: Boolean) {
+        if (waysLogged >= 200 || !moves && wayNoted.isEmpty()) return
+        wayStill = if (moves) 0 else wayStill + 1
+        if (wayNoted.length < 700) {
+            if (shot.lens != wayLens || wayNoted.isEmpty()) wayNoted.append(" [").append(shot.lens).append(']')
+            wayNoted.append(' ').append((shot.zoomRatio * 100).roundToInt())
+            if (madeUp > 1.003f) wayNoted.append('>').append((realRatio * madeUp * 100).roundToInt())
+            if (dt > 0.05f) wayNoted.append('!')
+        }
+        wayLens = shot.lens
+        if (wayStill >= 8) {
+            waysLogged++
+            EventLog.log("Zoom, frame by frame:$wayNoted")
+            wayNoted.setLength(0)
+        }
+    }
+
+    /** Before a frame is shown. */
+    private fun stepFade(timestamp: Long) {
+        val dt = if (fadeAt in 1 until timestamp) ((timestamp - fadeAt) / 1e9f).coerceAtMost(0.1f) else 0.033f
+        fadeAt = timestamp
+        val shot = shotOf(timestamp) ?: return
+        val seen = realRatio * shownZoom
+        val times = seen / lastZoom
+        lastZoom = seen
+        // Behind a finger it goes at the pace made here, else at the camera's own.
+        val goes = ln(shot.zoomRatio / lastRatio) / dt
+        noteWay(shot, dt, abs(goes * dt) > 0.002f)
+        val paceBefore = pace
+        val shownNow = seen / (fade?.view(shownZoom)?.get(0) ?: 1f)
+        pace = ln(shownNow / shownBefore) / dt
+        shownBefore = shownNow
+        if (abs(shot.zoomRatio / lastRatio - 1f) > 0.002f) zoomMoves()
+        lastRatio = shot.zoomRatio
+        val lens = shot.lens
+        if (lens != null && keptLens != null && lens != keptLens) {
+            if (keptFrame == frames - 1) {
+                // By the second, not by the frame: the first frame of another lens can come 8 ms after the last one's.
+                // (Taken for a halt, that made the picture shoot 30 % past the finger's place and come back; fork, 2026-12-22.)
+                if (wanted > 0f) {
+                    // Behind a finger the zoom shown goes evenly by itself.
+                    startFade(shot, keptLens, timestamp, follow.speed * dt, 0f)
+                    pace = follow.speed
+                } else {
+                    val by = paceBefore.coerceIn(-5f, 5f)
+                    // Only a lens that stood still at its whole frame needs a start: the camera is faster, the same way.
+                    val stood = goes * by >= 0f && abs(goes) > abs(by)
+                    startFade(shot, keptLens, timestamp, by * dt, if (stood) (goes - by).coerceIn(-4f, 4f) else 0f)
+                    pace = by
+                }
+                shownBefore = seen / (fade?.view(shownZoom)?.get(0) ?: 1f)
+            }
+            else if (++fadesLogged <= 120) EventLog.log("Lens $keptLens → $lens without a fade: no zoom before it")
+            fade?.step(dt)
+            return
+        }
+        val f = fade ?: return
+        f.step(dt)
+        if (f.over) { fade = null; return }
+        if (f.fading) {
+            val by = f.size * times
+            val fit = if (slowestLookMs < 25) look(by, LensMatch.Offset(f.x * times / by, f.y * times / by, 1f, 0f)) else null
+            if (fit != null) f.found(by, fit) else f.assume(times)
+            fadeNoted.append(if (fit != null) " %.3f".format(fit.whole.scale) else " -")
+        } else {
+            f.assume(times)
+            if (fadeNoted.isNotEmpty()) {
+                // Around 1: the new lens's pictures zoom as the camera says. A step here is one on the screen.
+                if (fadesLogged <= 120) EventLog.log("Lens fade, size against the reported zoom:$fadeNoted, slowest comparison %.0f ms".format(slowestLookMs))
+                fadeNoted.setLength(0)
+            }
+        }
+    }
+    private val fadeNoted = StringBuilder()
+
+    private fun startFade(shot: IspShot, from: String?, timestamp: Long, pace: Float, rush: Float) {
+        val t0 = SystemClock.elapsedRealtimeNanos()
+        keeping = 1 - keeping // what was just written stays
+        lookAt(0) { drawKept(2, 0, false, FULL, null, 1f) }
+        keptLook = LensMatch.brightness(lookPx[0])
+        var by = lastZoom / keptZoom
+        var best: LensMatch.Fit? = null
+        fun tryAll(sizes: List<Float>) {
+            for (g in sizes) {
+                if (worth(best) > 0.95f) return
+                val fit = look(g, null) ?: continue
+                if (worth(fit) > worth(best)) { best = fit; by = g }
+            }
+        }
+        // A longer lens shows a little less than its number says (3–8 % on the X14, the most near by).
+        val first = by * if (ownRatio(shot.lens) > ownRatio(from)) 1.04f else 0.95f
+        tryAll(listOf(first))
+        if (worth(best) < 0.75f) tryAll(listOf(first * 1.09f, first / 1.09f))
+        val at = best?.whole
+        if (at != null && by != lookedBy) lookNew(by) // its pixels, for the colours
+        val tint = LensMatch.colour(lookPx[0], lookPx[1], at)
+        fade = LensFade(by * (at?.scale ?: 1f), by * (at?.dx ?: 0f), by * (at?.dy ?: 0f), tint, best?.bend, pace, rush, shownZoom).also { f -> best?.let { f.found(by, it) } }
+        if (++fadesLogged <= 120) EventLog.log(("Lens fade $from → ${shot.lens} at zoom %.2f: " + (if (at == null) "no match, by the zoom's numbers" else "match %.2f, %.0f %% seen") +
+            ", size %.3f, off %.1f / %.1f %%, tint %s, %.0f ms%s").format(*listOfNotNull<Any>(shot.zoomRatio, at?.score, best?.let { it.sure * 100 },
+            by * (at?.scale ?: 1f), by * (at?.dx ?: 0f) * 100, by * (at?.dy ?: 0f) * 100, tint?.joinToString("/") { "%.2f".format(it) } ?: "none",
+            (SystemClock.elapsedRealtimeNanos() - t0) / 1e6, if (shot.timestamp == timestamp) "" else ", the frame's own data late").toTypedArray()))
+        // Lenses' pictures that lie apart: what the phone went by. And now and then where they don't, to compare.
+        val apart = maxOf(abs(by * (at?.dx ?: 0f)), abs(by * (at?.dy ?: 0f)))
+        if (at != null && (apart > 0.03f && apartLogged++ < 12 || apart < 0.01f && closeLogged++ < 6)) {
+            EventLog.log("Lenses ${if (apart > 0.03f) "apart" else "in line"} by %.1f %%: ".format(apart * 100) + alignment())
+        }
+        slowestLookMs = 0.0
+    }
+    private var apartLogged = 0
+    private var closeLogged = 0
+    /** What the camera says of how it lines its lenses up, for the event log (IspCamera.alignment). */
+    @Volatile var alignment: () -> String = { "" }
+
+    /** A match counts by how alike the pictures are and at how many places: keys of a keyboard also fit one row on, but only a few of them. */
+    private fun worth(fit: LensMatch.Fit?) = fit?.let { it.whole.score + 0.3f * it.sure } ?: 0f
+
+    /** The new lens's picture, the middle [by] of what is shown, against the kept one. */
+    private fun look(by: Float, last: LensMatch.Offset?): LensMatch.Fit? {
+        val t0 = SystemClock.elapsedRealtimeNanos()
+        lookNew(by)
+        val fit = keptLook?.let { LensMatch.fit(it, LensMatch.brightness(lookPx[1]), last) }?.takeIf { it.whole.score > 0.6f || it.sure > 0.4f }
+        slowestLookMs = maxOf(slowestLookMs, (SystemClock.elapsedRealtimeNanos() - t0) / 1e6)
+        return fit
+    }
+
+    /** The size [lookNew] looked at last. */
+    private var lookedBy = 0f
+    private fun lookNew(by: Float) {
+        val c = zoomed(null) ?: FULL
+        lookAt(1) {
+            useProgram(2, 0, false, floatArrayOf(0.5f - c[2] * by / 2, 0.5f - c[3] * by / 2, c[2] * by, c[3] * by), stab?.warp)
+            drawFrame()
+        }
+        lookedBy = by
+    }
+
+    private fun lookAt(i: Int, draw: () -> Unit) {
+        val w = LensMatch.W * LensMatch.OVER
+        val h = LensMatch.H * LensMatch.OVER
+        if (lookFbo == 0) {
+            lookTex = Gl.texture2D(GLES30.GL_RGBA8, w, h, linear = false)
+            lookFbo = target(lookTex)
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, lookFbo)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+        GLES30.glViewport(0, 0, w, h)
+        draw()
+        lookPx[i].rewind()
+        GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, lookPx[i])
+        lookPx[i].rewind()
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+    }
+
+    /** The frame as it's to be seen, with the last lens's picture going out over it. As [useProgram] and [drawFrame]. */
+    private fun drawPicture(out: Int, rotationQuarterTurns: Int, mirrored: Boolean, crop: FloatArray?, warp: FloatArray?) {
+        val f = fade
+        GLES30.glDisable(GLES30.GL_BLEND)
+        if (f == null) {
+            useProgram(out, rotationQuarterTurns, mirrored, crop, warp)
+            drawFrame()
+            return
+        }
+        val room = shownZoom
+        val view = f.view(room)
+        val c = crop ?: FULL
+        useProgram(out, rotationQuarterTurns, mirrored, LensFade.newCrop(c, view, room), warp)
+        f.tint?.let { t ->
+            val k = f.tinted
+            GLES30.glUniform3f(Gl.uniform(program, "uTintGain"), 1 + (t[0] - 1) * k, 1 + (t[1] - 1) * k, 1 + (t[2] - 1) * k)
+            GLES30.glUniform3f(Gl.uniform(program, "uTintAdd"), t[3] * k, t[4] * k, t[5] * k)
+        }
+        if (f.fading) {
+            GLES30.glUniform2fv(Gl.uniform(program, "uBend"), f.bend.size / 2, f.bend, 0)
+            GLES30.glUniform4f(Gl.uniform(program, "uBendAt"), room / f.looked, 0f, 0f, (1f - f.bent) * f.looked / room)
+        }
+        drawFrame()
+        if (!f.fading) return
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFuncSeparate(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA, GLES30.GL_ZERO, GLES30.GL_ONE)
+        drawKept(out, rotationQuarterTurns, mirrored, LensFade.keptCrop(c, view, room, f.size, f.keptX, f.keptY), f, f.alpha)
+        GLES30.glDisable(GLES30.GL_BLEND)
+    }
+
+    private fun drawKept(out: Int, rotationQuarterTurns: Int, mirrored: Boolean, crop: FloatArray, f: LensFade?, alpha: Float) {
+        useProgram(out, rotationQuarterTurns, mirrored, crop, null, kept = true)
+        GLES30.glUniform1f(Gl.uniform(program, "uKept"), alpha)
+        if (f == null) GLES30.glUniform4f(Gl.uniform(program, "uNew"), 0f, 0f, 1f, 1f)
+        else {
+            val room = shownZoom
+            GLES30.glUniform4f(Gl.uniform(program, "uNew"), 0.5f + (f.keptX - f.size / 2) / room, 0.5f + (f.keptY - f.size / 2) / room, f.size / room, f.size / room)
+            val s = f.size / f.looked
+            GLES30.glUniform2fv(Gl.uniform(program, "uBend"), f.bend.size / 2, f.bend, 0)
+            GLES30.glUniform4f(Gl.uniform(program, "uBendAt"), s, f.x / f.looked, f.y / f.looked, -f.bent / s)
+        }
+        drawFrame()
+    }
+
+    // ---- The same brightness across a change of lens, or of who meters ----
+
+    /** What the picture is multiplied by (linear light) while an exposure catches up. */
+    private var lift = 1f
+    private var bridgeLight = 0f
+    private var bridgeS = BRIDGE_S
+    private var shownLight = 0f
+    private var bridgeLens: String? = null
+    private var bridgeAt = 0L
+    /** From here on, for a second and a half, no jump in brightness: the camera is about to be exposed another way. */
+    fun bridge() = post { startBridge() }
+    private fun startBridge() {
+        if (shownLight <= 0f) return
+        bridgeLight = shownLight
+        bridgeS = 0f
+    }
+    private fun stepBridge(dt: Float) {
+        val l = levels ?: return
+        val light = IspExposure.lightOf(l, fullNow, !native)
+        val lens = levelsShot?.lens
+        if (lens != bridgeLens) {
+            if (bridgeLens != null) startBridge()
+            bridgeLens = lens
+        }
+        if (bridgeS < BRIDGE_S) {
+            bridgeS += dt
+            // All of the difference at first, less and less of it in the second half.
+            val t = ((bridgeS / BRIDGE_S - 0.5f) * 2f).coerceIn(0f, 1f)
+            lift = (bridgeLight / light).coerceIn(0.2f, 8f).pow(1f - t * t * (3f - 2f * t))
+        } else lift = 1f
+        shownLight = light * lift
+    }
+
+    private val range = RangeSense(RangeSense.priorOf(android.os.Build.MODEL))
+    /** The native picture's brightness codes at [RangeSense.SHARES], as of the last frame, and whether they are full range (the clip test). */
+    @Volatile var levels: FloatArray? = null
+        private set
+    val fullNow get() = native && range.full
+    /** The lens [levels] came through, and what that frame was exposed with. */
+    @Volatile var levelsShot: IspShot? = null
+        private set
+    /** [levels] of the HLG stream as well. */
+    @Volatile var wantLevels = false
+    private var senseTex = 0
+    private var senseFbo = 0
+    private var sensePx: ByteBuffer? = null
+    private var rangeChanges = 0
+    /** Before a native frame is drawn: which range its codes really have. */
+    private fun senseRange(timestamp: Long) {
+        val w = 64
+        val h = 48
+        if (senseFbo == 0) {
+            senseTex = Gl.texture2D(GLES30.GL_RGBA8, w, h, linear = false)
+            senseFbo = IntArray(1).also { GLES30.glGenFramebuffers(1, it, 0) }[0]
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, senseFbo)
+            GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, senseTex, 0)
+            range.start((dataSpace shr 27) and 7 == 1 || dataSpace == 0x101)
+        }
+        val px = sensePx ?: ByteBuffer.allocateDirect(4 * w * h).order(ByteOrder.nativeOrder()).also { sensePx = it }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, senseFbo)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+        GLES30.glViewport(0, 0, w, h)
+        useProgram(3, 0, false)
+        drawFrame()
+        px.rewind()
+        GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, px)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        val bytes = ByteArray(4 * w * h).also { px.rewind(); px.get(it) }
+        val counts = IntArray(256)
+        for (i in 0 until w * h) counts[bytes[i * 4].toInt() and 255]++
+        val levels = FloatArray(RangeSense.SHARES.size)
+        var sum = 0
+        var k = 0
+        for (c in 0..255) {
+            sum += counts[c]
+            while (k < levels.size && sum >= RangeSense.SHARES[k] * w * h) levels[k++] = c.toFloat()
+        }
+        this.levels = levels
+        val shot = shotOf(timestamp)
+        levelsShot = shot
+        val lens = shot?.lens
+        if (native && range.see(levels, lens, recording != null) && ++rangeChanges <= 20) {
+            EventLog.log("ISP picture: lens $lens now writes ${if (range.full) "full" else "limited"} range (darkest codes %.0f / %.0f)%s".format(levels[0], levels[1], if (recording != null) ", in a clip" else ""))
+        }
+    }
+
+    private fun isFullRange() = fullRange ?: if (native && y2y) range.full else ((dataSpace shr 27) and 7 == 1) // DataSpace.RANGE_FULL
+
+    /** Red's and blue's share of Y', by the standard the buffer names (DataSpace.STANDARD_*). */
+    private fun lumaShares(): Pair<Float, Float> = if (!native) 0.2627f to 0.0593f
+    else if (dataSpace in 0x101..0x103) 0.299f to 0.114f // the names from before Android 7: JFIF, BT.601 (the X14's), BT.601 at 525 lines
+    else when ((dataSpace shr 16) and 63) {
+        2, 3, 4, 5 -> 0.299f to 0.114f // BT.601
+        6, 7 -> 0.2627f to 0.0593f
+        else -> 0.2126f to 0.0722f
+    }
+    /** The signal as it is; made of the codes here, as the driver's own conversion lifted the blacks of the X14's 0.6x in a recording (fork, 2026-12-22). */
+    private val nativeOut get() = if (y2y) 2 else 3
+
+    // What the camera's frames hold, for the event log: as a clip starts and a second into it.
+    private var probeIn = -1
+    private fun probe(whenIs: String) = runCatching {
+        val w = 96
+        val h = 72
+        val px = readTarget(GLES30.GL_RGBA8, w, h, 3, null, GLES30.GL_UNSIGNED_BYTE, 4 * w * h)
+        val first = IntArray(w * h) { px.get(it * 4).toInt() and 255 }.also { it.sort() }
+        EventLog.log("ISP picture $whenIs: ${if (y2y) "brightness" else "red"} codes darkest 1 %% %d, 5 %% %d, middle %d, brightest 1 %% %d; dataspace 0x%x (%s, %s)".format(
+            first[w * h / 100], first[w * h / 20], first[w * h / 2], first[w * h * 99 / 100], dataSpace, dataSpaceName(dataSpace), if (isFullRange()) "full range" else "limited range"))
+    }
+
+    /** The frame with [useProgram]'s program and uniforms. */
+    private fun drawFrame() = if (program == stabProgram) StabShader.draw() else GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+
+    /** [out]: IspShaders' uOut. [warp]: the frame's stabilization, if any. */
+    private fun useProgram(out: Int, rotationQuarterTurns: Int, mirrored: Boolean, crop: FloatArray? = null, warp: FloatArray? = null, kept: Boolean = false) {
+        program = if (kept) keptProgram else if (warp != null) stabProgram else plainProgram
         GLES30.glUseProgram(program)
-        Gl.bindTexture(0, GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex)
+        if (warp != null) StabShader.set(program, warp)
+        if (kept) Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, keptTex[1 - keeping]) else Gl.bindTexture(0, GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex)
+        GLES30.glUniform3f(Gl.uniform(program, "uTintGain"), 1f, 1f, 1f)
+        GLES30.glUniform3f(Gl.uniform(program, "uTintAdd"), 0f, 0f, 0f)
+        GLES30.glUniform4f(Gl.uniform(program, "uBendAt"), 0f, 0f, 0f, 0f)
         GLES30.glUniform1i(Gl.uniform(program, "uTex"), 0)
         Gl.bindTexture(1, GLES30.GL_TEXTURE_3D, lutTex)
         GLES30.glUniform1i(Gl.uniform(program, "uOut"), out)
@@ -408,10 +891,19 @@ internal class IspRenderer(
         GLES30.glUniform1i(Gl.uniform(program, "uMirror"), if (mirrored) 1 else 0)
         val c = crop ?: FULL
         GLES30.glUniform4f(Gl.uniform(program, "uCrop"), c[0], c[1], c[2], c[3])
-        GLES30.glUniform4f(Gl.uniform(program, "uBox"), box[0], box[1], box[2], box[3])
-        GLES30.glUniform1i(Gl.uniform(program, "uFullRange"), if (isFullRange()) 1 else 0)
+        if (kept) GLES30.glUniform4f(Gl.uniform(program, "uBox"), 0f, 0f, 1f, 1f)
+        else GLES30.glUniform4f(Gl.uniform(program, "uBox"), box[0], box[1], box[2], box[3])
+        // An 8-bit code c arrives as c / 255, a 10-bit one as c / 1023.
+        val top = if (native) 255f else 1023f
+        val unit = if (native) 1f else 4f
+        if (isFullRange()) GLES30.glUniform4f(Gl.uniform(program, "uRange"), 0f, 1f, 128f * unit / top, 1f)
+        else GLES30.glUniform4f(Gl.uniform(program, "uRange"), 16f * unit / top, top / (219f * unit), 128f * unit / top, top / (224f * unit))
+        val (kr, kb) = lumaShares()
+        val kg = 1f - kr - kb
+        GLES30.glUniform4f(Gl.uniform(program, "uMatrix"), 2 * (1 - kr), 2 * kb * (1 - kb) / kg, 2 * kr * (1 - kr) / kg, 2 * (1 - kb))
         val p = profile
-        GLES30.glUniform1f(Gl.uniform(program, "uGain"), NOMINAL_GAIN * 2f.pow(gainEv))
+        GLES30.glUniform1f(Gl.uniform(program, "uGain"), NOMINAL_GAIN * 2f.pow(gainEv) * if (kept) 1f else lift)
+        GLES30.glUniform1f(Gl.uniform(program, "uLift"), if (kept) 1f else lift.pow(if (native) 1 / 2.2f else 0.5f))
         GLES30.glUniformMatrix3fv(Gl.uniform(program, "uToTarget"), 1, false,
             ColorMath.toGlColumnMajor(ColorMath.convert(Primaries.REC2020, p.primaries)), 0)
         GLES30.glUniform1i(Gl.uniform(program, "uCurve"), p.shaderId)
@@ -457,8 +949,9 @@ internal class IspRenderer(
         val vh = place.h
         val letterbox = place.rect
         // The part of the image on screen: the zoom's middle, less what Fill puts past the screen.
-        val crop = place.crop(quarter, zoom)
-        val out = if (showLook) 1 else 0
+        val crop = place.crop(quarter, shownZoom)
+        val warp = stab?.warp
+        val out = if (native) nativeOut else if (showLook) 1 else 0
         val rects = glassRects
         drawnRects = rects
         if (rects.isNotEmpty()) {
@@ -471,8 +964,7 @@ internal class IspRenderer(
             ensureViewTarget(tw, th)
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, viewFbo)
             GLES30.glViewport(0, 0, tw, th)
-            useProgram(out, 2, true, crop) // upside down for GL: its row 0 gets the image's top
-            GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+            drawPicture(out, 2, true, crop, warp) // upside down for GL: its row 0 gets the image's top
             val glass = backdrop ?: GlassBackdrop().also { backdrop = it }
             val now = SystemClock.elapsedRealtimeNanos()
             // Every frame behind an open frosted panel, as in Renderer (this source has the time for it in a clip too).
@@ -496,8 +988,7 @@ internal class IspRenderer(
         }
         clearScreen()
         GLES30.glViewport(letterbox[0], letterbox[1], vw, vh)
-        useProgram(out, rotation, mirror, crop)
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+        drawPicture(out, rotation, mirror, crop, warp)
         drawFrameMask(place)
     }
 
@@ -565,8 +1056,7 @@ internal class IspRenderer(
         // Half turns baked in like the RAW path (a front camera is upside down in landscape);
         // the frame's centre band of the image (open gate: all of it).
         val keep = rec.keep
-        useProgram(if (rec.bake) 1 else 0, if (rotation == 2) 2 else 0, mirror, zoomed(floatArrayOf(0f, (1f - keep) / 2f, 1f, keep)))
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+        drawPicture(if (native) nativeOut else if (rec.bake) 1 else 0, if (rotation == 2) 2 else 0, mirror, zoomed(floatArrayOf(0f, (1f - keep) / 2f, 1f, keep)), stab?.warp)
         EGLExt.eglPresentationTimeANDROID(egl.display, rec.surface, timestamp - rec.originNs)
         val s0 = SystemClock.elapsedRealtimeNanos()
         val swapped = EGL14.eglSwapBuffers(egl.display, rec.surface)
@@ -647,7 +1137,7 @@ internal class IspRenderer(
             GLES30.glViewport(0, 0, w, h)
             // Rotation 2 + mirror = upside down: GL's row 0 is the bottom, so the read comes back top first.
             useProgram(out, 2, true, crop)
-            GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+            drawFrame()
             val buf = ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder())
             GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, type, buf)
             Gl.check("ISP capture")
@@ -686,6 +1176,9 @@ internal class IspRenderer(
         private const val TAG = "AuthRec"
         private val FULL = floatArrayOf(0f, 0f, 1f, 1f)
         /** HLG's 18 % grey (signal 0.38, scene light 0.38² / 3) to the log curves' 0.18. */
+        /** For how long a change of lens is evened out. */
+        private const val MOST_MADE_UP = 2.2f
+        private const val BRIDGE_S = 1.5f
         const val NOMINAL_GAIN = 0.18f / (0.38f * 0.38f / 3f)
 
         fun dataSpaceName(d: Int): String {

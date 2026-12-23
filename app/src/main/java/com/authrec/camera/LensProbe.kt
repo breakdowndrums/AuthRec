@@ -48,6 +48,8 @@ data class Lens(
     val zoomRatio: Float = 1f,
     /** The HAL only streams this physical lens's RAW with another stream on the logical camera. */
     val logicalStream: Boolean = false,
+    /** [zoomRatio] is this much more than the lens's own field of view needs (see LogicalZoom.rawLens). */
+    val overZoom: Float = 1f,
 ) {
     /** The id whose characteristics describe this sensor. */
     val sensorId get() = physicalId ?: openId

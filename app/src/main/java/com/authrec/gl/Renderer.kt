@@ -23,6 +23,9 @@ import com.authrec.color.LogProfile
 import com.authrec.color.ViewLut
 import com.authrec.color.Primaries
 import com.authrec.record.Recorder
+import com.authrec.stab.FrameStabilizer
+import com.authrec.stab.LensMatch
+import com.authrec.stab.StabShader
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
@@ -43,7 +46,7 @@ import kotlin.math.sqrt
  * Recording: every frame is processed in order; a frame is only lost if the camera itself has
  * to drop it, which shows up as a timestamp gap and is counted.
  */
-class Renderer(
+class Renderer internal constructor(
     private val sensor: SensorInfo,
     private val reader: ImageReader,
     /** The metadata of the capture with this sensor timestamp (or the latest). */
@@ -54,6 +57,8 @@ class Renderer(
     private val ispBrightness: () -> Float,
     /** Recordings will be 10-bit: the main EGL config is made for that (see EglCore). */
     private val tenBitSurfaces: Boolean,
+    /** Electronic stabilization by the gyroscope; its strength is set from outside. */
+    internal val stab: FrameStabilizer,
     private val onStats: (Stats) -> Unit,
 ) {
     /** [gpuMs]: thread time per frame (submission + any blocking on the GPU or encoder). */
@@ -578,21 +583,633 @@ class Renderer(
      * pixels than the output it is an enlargement). [zoomTarget] is what the user asked for;
      * [zoom] follows it over ~0.1 s so a pinch or a jump between steps never shows as a step.
      */
+    private val zoomQueued = AtomicBoolean(false)
     @Volatile var zoomTarget: Float = 1f
+        set(value) {
+            field = value
+            if (zoomQueued.compareAndSet(false, true)) handler.post(zoomStep)
+        }
     @Volatile var zoom: Float = 1f
         private set
+    /**
+     * This lens has taken over before the zoom has reached what it can show: [zoom] is under 1 until it does, its picture
+     * lies in the middle, and around it the lens before it goes on ([drawBlend]). Ends by itself at 1.
+     */
+    @Volatile var under = false
+    /** While a blend is open: the least [zoom] at which this lens's picture fills the frame, laid on the other's. 1: no sooner than by its focal length. */
+    @Volatile var leastZoom = 1f
+        private set
+    private var reach = 1f
+
     /** Sets the zoom at once (a lens that takes over at a matching field of view mustn't ease into it). */
     fun jumpZoom(z: Float) {
         zoomTarget = z
         zoom = z
     }
 
+    // ---- From one running lens to the other: both live, blended (CameraActivity.deckSwitch) ----
+
+    /** What the lens before this one is blended from: its picture, live, through a Surface it draws into. */
+    private class Blend(val w: Int, val h: Int, /** This lens's [shownZoom] at which it shows what the other's picture does. */ val zoom: Float, /** And the middle part of that picture this is about: all of it (1), or it shows more than this lens can. */ val share: Float, val textures: IntArray, val streams: List<android.graphics.SurfaceTexture>) {
+        val surfaces = streams.map { Surface(it) }
+        val matrices = List(streams.size) { FloatArray(16) }
+        val fresh = BooleanArray(streams.size)
+        val seen = BooleanArray(streams.size)
+        /** How the two pictures lie to each other, followed from frame to frame (LensMatch); [bend] on top of it, place by place. */
+        var dx = 0f
+        var dy = 0f
+        var scale = 1f
+        val bend = FloatArray(LensMatch.GX * LensMatch.GY * 2)
+        var found = 0
+        var worstBend = 0f
+        /** Both pictures small, as read back; the time a comparison takes: reading them (GL thread), and matching. */
+        val pixels = List(2 * streams.size) { ByteBuffer.allocateDirect(LensMatch.W * LensMatch.H * LensMatch.OVER * LensMatch.OVER * 4).order(ByteOrder.nativeOrder()) }
+        var readMs = 0f
+        var matchMs = 0f
+        /** Per stream: how the other's colours come out of this one's ([LensMatch.colour]). */
+        val tint = List(streams.size) { floatArrayOf(1f, 1f, 1f, 0f, 0f, 0f) }
+        val tinted = BooleanArray(streams.size)
+        /** Seconds into the blend; negative: not begun. */
+        var t = -1f
+        var onDone: (String) -> Unit = {}
+        var pace = 1f
+    }
+    private var blend: Blend? = null
+    private var blendProgram = 0
+    /** Every stream of the other lens's picture has arrived. */
+    @Volatile var blendReady = false
+        private set
+
+    /** Makes the Surfaces the other lens is to draw its picture into: with the look, and [withLog] in log as well. */
+    fun openBlend(width: Int, height: Int, withLog: Boolean, atZoom: Float, share: Float = 1f, onReady: (List<Surface>) -> Unit) = post {
+        closeBlend()
+        egl.makeCurrent(windowSurface)
+        val n = if (withLog) 2 else 1
+        val tex = IntArray(n).also { GLES30.glGenTextures(n, it, 0) }
+        val streams = tex.map { t ->
+            Gl.bindTexture(0, OES, t)
+            for (p in intArrayOf(GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_TEXTURE_MAG_FILTER)) GLES30.glTexParameteri(OES, p, GLES30.GL_LINEAR)
+            for (p in intArrayOf(GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_TEXTURE_WRAP_T)) GLES30.glTexParameteri(OES, p, GLES30.GL_CLAMP_TO_EDGE)
+            android.graphics.SurfaceTexture(t).apply { setDefaultBufferSize(width, height) }
+        }
+        val b = Blend(width, height, atZoom, share, tex, streams)
+        streams.forEachIndexed { i, s ->
+            s.setOnFrameAvailableListener({
+                b.fresh[i] = true
+                b.seen[i] = true
+                if (blend === b && b.seen.all { it }) blendReady = true
+            }, handler)
+        }
+        blend = b
+        matching = false
+        onReady(b.surfaces)
+    }
+
+    /** How the other lens's picture lies to this one's, as last measured; and how often that was tried. */
+    @Volatile internal var lensMatch: LensMatch.Offset? = null
+        private set
+    @Volatile var matchTries = 0
+        private set
+    /** A comparison is under way ([MATCHER]). */
+    private var matching = false
+
+    /**
+     * Compares this frame with the other lens's picture as it is right now: the very two that are
+     * blended, so whatever moves between them (the hand, the lens's float, the frames' times) is
+     * in it. Goes on for as long as they are; the outcome counts a frame later.
+     */
+    private fun compareLenses() {
+        val b = blend ?: return
+        reach = StabShader.reach(stab.warp)
+        leastZoom = if (b.found == 0) 1f else
+            (1f / (stab.zoom * (reach - 2 * COVER_EDGE - 2 * maxOf(abs(b.dx), abs(b.dy)) / b.zoom).coerceAtLeast(0.1f))).coerceAtMost(1f)
+        if (!blendReady || matching) return
+        // Made ready ahead of time, it only has to keep up.
+        if (b.t < 0f && b.found >= 3 && frameCounter % 3 != 0L) return
+        matching = true
+        val began = System.nanoTime()
+        val read = runCatching {
+            val z = b.zoom
+            // The log pictures only before the blend, for their colours: that they lie the same way is known.
+            for (stream in b.streams.indices) if (stream == 0 || b.t < 0f) {
+                latchBlend(b, stream)
+                small(b.pixels[2 * stream]) {
+                    val p = feedProgram()
+                    GLES30.glUseProgram(p)
+                    Gl.bindTexture(0, OES, b.textures[stream])
+                    GLES30.glUniform1i(Gl.uniform(p, "uImage"), 0)
+                    GLES30.glUniform1i(Gl.uniform(p, "uRotation"), 0)
+                    GLES30.glUniform1i(Gl.uniform(p, "uMirror"), 0)
+                    GLES30.glUniform4f(Gl.uniform(p, "uCrop"), 0f, 0f, 1f, 1f)
+                    GLES30.glUniform1f(Gl.uniform(p, "uZoom"), 1f)
+                    GLES30.glUniform1f(Gl.uniform(p, "uShare"), b.share)
+                    GLES30.glUniform1f(Gl.uniform(p, "uFeather"), 0f)
+                    GLES30.glUniform3f(Gl.uniform(p, "uWhole"), 0f, 0f, 1f)
+                    GLES30.glUniform2fv(Gl.uniform(p, "uBend"), NO_BEND.size / 2, NO_BEND, 0)
+                    GLES30.glUniformMatrix4fv(Gl.uniform(p, "uMatrix"), 1, false, b.matrices[stream], 0)
+                    GLES30.glUniform1f(Gl.uniform(p, "uAlpha"), 1f)
+                    GLES30.glUniform1f(Gl.uniform(p, "uSoft"), 0f)
+                    GLES30.glUniform3f(Gl.uniform(p, "uGain"), 1f, 1f, 1f)
+                    GLES30.glUniform3f(Gl.uniform(p, "uOffset"), 0f, 0f, 0f)
+                    GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, PipelineShaders.BLEND_VERTICES)
+                }
+                val image = if (stream == 0) viewImage() else logImage()
+                small(b.pixels[2 * stream + 1]) { drawTexture(image, 0, crop = floatArrayOf(0.5f - 0.5f / z, 0.5f - 0.5f / z, 1f / z, 1f / z), warp = stab.warp) }
+            }
+        }.onFailure { EventLog.log("Lens change: pictures not compared", it) }.isSuccess
+        if (!read) return // and never again for this one: [matching] stays
+        val readMs = (System.nanoTime() - began) / 1e6f
+        val last = lensMatch
+        val streams = if (b.t < 0f) b.streams.size else 1
+        MATCHER.execute {
+            val from = System.nanoTime()
+            val fit = runCatching { LensMatch.fit(LensMatch.brightness(b.pixels[0]), LensMatch.brightness(b.pixels[1]), last) }
+                .onFailure { if (b.matchMs == 0f) EventLog.log("Lens change: pictures not matched", it) }.getOrNull()
+            val tints = List(streams) { i -> runCatching { LensMatch.colour(b.pixels[2 * i], b.pixels[2 * i + 1], fit?.whole ?: last) }.getOrNull() }
+            val took = (System.nanoTime() - from) / 1e6f
+            post {
+                if (blend !== b) return@post
+                matching = false
+                matchTries++
+                b.readMs = maxOf(b.readMs, readMs)
+                b.matchMs = maxOf(b.matchMs, took)
+                tints.forEachIndexed { stream, t ->
+                    if (t == null) return@forEachIndexed
+                    val k = if (!b.tinted[stream] && b.t < 0f) 1f else if (b.t < 0f) 0.5f else 0.3f
+                    b.tinted[stream] = true
+                    for (i in t.indices) b.tint[stream][i] += (t[i] - b.tint[stream][i]) * k
+                }
+                if (fit == null) return@post
+                lensMatch = fit.whole
+                // New finds are eased in: one frame's error would show as a twitch.
+                val k = if (b.found++ == 0 && b.t < 0f) 1f else if (b.t < 0f) 0.5f else 0.3f
+                b.dx += (fit.whole.dx - b.dx) * k
+                b.dy += (fit.whole.dy - b.dy) * k
+                b.scale += (fit.whole.scale - b.scale) * k
+                for (i in b.bend.indices) {
+                    b.bend[i] += (fit.bend[i] - b.bend[i]) * k
+                    b.worstBend = maxOf(b.worstBend, abs(b.bend[i]))
+                }
+            }
+        }
+    }
+
+    private fun latchBlend(b: Blend, stream: Int) {
+        if (!b.fresh[stream]) return
+        b.fresh[stream] = false
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        b.streams[stream].updateTexImage()
+        b.streams[stream].getTransformMatrix(b.matrices[stream])
+    }
+    private fun feedProgram(): Int {
+        if (blendProgram == 0) blendProgram = Gl.renderProgram(PipelineShaders.blendVertex, PipelineShaders.blendFragment)
+        return blendProgram
+    }
+
+    /**
+     * Starts with the other lens's picture and goes over to this one's: the old picture bends
+     * to the new one's shape as it fades. This lens is shown moved by as much as the two are
+     * apart, and glides back to its own middle afterwards. [usual]: how they mostly lie, for where it
+     * can't be seen. [onDone] gets a line about it for the event log.
+     */
+    internal fun startBlend(usual: LensMatch.Offset?, gently: Boolean = false, onDone: (String) -> Unit) = post {
+        val b = blend
+        nudgeT = NUDGE_S
+        tintT = TINT_S
+        if (b == null || !blendReady) {
+            onDone("no blend: the other lens's picture didn't come")
+            return@post
+        }
+        if (b.found == 0 && usual != null) {
+            b.dx = usual.dx
+            b.dy = usual.dy
+            b.scale = usual.scale
+        }
+        nudgeX = b.dx / b.zoom
+        nudgeY = b.dy / b.zoom
+        nudgeT = 0f
+        // The lenses enlarge a little differently than their focal lengths say: it starts at the size on the screen, and glides to its own.
+        zoom = (zoom / b.scale).coerceAtLeast(if (under) UNDER_LEAST else 1f)
+        // In the old picture's brightness and colours at first, and from there to its own.
+        tintFrom.forEach { NO_TINT.copyInto(it) }
+        b.tint.forEachIndexed { i, t -> t.copyInto(tintFrom[i]) }
+        tintT = 0f
+        b.t = 0f
+        b.pace = if (gently) 0.65f else 1f // this lens's focus has a last bit to go: under the old picture
+        b.onDone = onDone
+    }
+
+    fun closeBlend() {
+        val b = blend ?: return
+        blend = null
+        blendReady = false
+        if (under) {
+            under = false
+            zoom = zoom.coerceAtLeast(1f)
+        }
+        lensMatch = null
+        matchTries = 0
+        b.streams.forEach { it.setOnFrameAvailableListener(null); it.release() }
+        b.surfaces.forEach { it.release() }
+        GLES30.glDeleteTextures(b.textures.size, b.textures, 0)
+    }
+    fun cancelBlend() = post { closeBlend() }
+
+    /** This lens's picture is moved by this (shares of the image) to lie on the other's, for as long as [nudgeT] runs. */
+    private var nudgeX = 0f
+    private var nudgeY = 0f
+    private var nudgeT = NUDGE_S
+    /** Of [n], what is left now, and no more than the zoom leaves room for. */
+    private fun nudge(n: Float): Float {
+        if (nudgeT >= NUDGE_S) return 0f
+        val t = (nudgeT / NUDGE_S).coerceIn(0f, 1f)
+        val room = if (under) ((1f - 1f / stab.zoom) / 2f) + (1f - zoom).coerceAtLeast(0f) else ((1f - 1f / shownZoom) / 2f).coerceAtLeast(0f)
+        return (n * (1f - t * t * (3f - 2f * t))).coerceIn(-room, room)
+    }
+    private fun nudged(crop: FloatArray?): FloatArray? {
+        if (nudgeT >= NUDGE_S || crop == null) return crop
+        return floatArrayOf(crop[0] + nudge(nudgeX), crop[1] + nudge(nudgeY), crop[2], crop[3])
+    }
+
+    /** Per stream (0: with the look, 1: log): what this lens's picture was multiplied by and shifted by as it took over; it wears off until [TINT_S]. */
+    private val tintFrom = List(2) { floatArrayOf(1f, 1f, 1f, 0f, 0f, 0f) }
+    private var tintT = TINT_S
+    private fun tintNow(stream: Int): FloatArray? {
+        if (tintT >= TINT_S) return null
+        val t = (tintT / TINT_S).coerceIn(0f, 1f)
+        val left = 1f - t * t * (3f - 2f * t)
+        return FloatArray(6) { i -> (if (i < 3) 1f else 0f).let { own -> own + (tintFrom[stream][i] - own) * left } }
+    }
+
+    /** Brings what was just drawn (all of the viewport) to [tintNow]. By GL's blending, so that it's the same for whichever way the picture was drawn. */
+    private fun drawTint(stream: Int) {
+        val t = tintNow(stream) ?: return
+        if (plainProgram == 0) plainProgram = Gl.renderProgram(PipelineShaders.displayVertex, PipelineShaders.solidFragment)
+        GLES30.glUseProgram(plainProgram)
+        val colour = Gl.uniform(plainProgram, "uColor")
+        GLES30.glEnable(GLES30.GL_BLEND)
+        // Twice there × half the gain: a gain may be up to 2.
+        GLES30.glBlendFuncSeparate(GLES30.GL_DST_COLOR, GLES30.GL_SRC_COLOR, GLES30.GL_ZERO, GLES30.GL_ONE)
+        GLES30.glUniform4f(colour, t[0] / 2, t[1] / 2, t[2] / 2, 1f)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+        GLES30.glBlendFuncSeparate(GLES30.GL_ONE, GLES30.GL_ONE, GLES30.GL_ZERO, GLES30.GL_ONE)
+        for (sign in intArrayOf(1, -1)) {
+            val (r, g, b) = List(3) { (t[3 + it] * sign).coerceAtLeast(0f) }
+            if (r + g + b == 0f) continue
+            GLES30.glBlendEquationSeparate(if (sign > 0) GLES30.GL_FUNC_ADD else GLES30.GL_FUNC_REVERSE_SUBTRACT, GLES30.GL_FUNC_ADD)
+            GLES30.glUniform4f(colour, r, g, b, 1f)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+        }
+        GLES30.glBlendEquation(GLES30.GL_FUNC_ADD)
+        GLES30.glDisable(GLES30.GL_BLEND)
+    }
+    private var plainProgram = 0
+
+    /** The blend and the glide after it, [dt] further. */
+    private fun stepBlend(dt: Float) {
+        val b = blend?.takeIf { it.t >= 0f }
+        if (b != null) {
+            // Zoomed out past its edge, the old picture is only a patch in the middle: the further, the sooner it goes.
+            val span = b.zoom * b.share / (shownZoom * b.scale)
+            b.t += dt * b.pace * (1f + ((span - 1f) * 6f).coerceIn(0f, 2.5f))
+            if (under) b.t = minOf(b.t, BLEND_S * 0.97f) // needed around this one's picture still
+            if (b.t >= BLEND_S) {
+                b.onDone("laid over each other %d of %d times, bent by up to %.1f %%, colours ×%.2f/%.2f/%.2f %+.2f/%+.2f/%+.2f, at most %.0f ms to read and %.0f ms to match".format(java.util.Locale.US, b.found, matchTries, b.worstBend * 100, tintFrom[0][0], tintFrom[0][1], tintFrom[0][2], tintFrom[0][3], tintFrom[0][4], tintFrom[0][5], b.readMs, b.matchMs))
+                closeBlend()
+            }
+        } else if (nudgeT < NUDGE_S) nudgeT += dt
+        if (tintT < TINT_S) tintT += dt
+    }
+    private val moving get() = blend?.let { it.t >= 0f } == true || nudgeT < NUDGE_S || tintT < TINT_S
+
+    /** The other lens's picture over what was just drawn of [crop] (image axes); [stream] 0: with the look, 1: log. */
+    private fun drawBlend(stream: Int, crop: FloatArray?, rotationQuarterTurns: Int, mirror: Boolean) {
+        val b = blend?.takeIf { it.t >= 0f && stream < it.streams.size } ?: return
+        latchBlend(b, stream)
+        val t = (b.t / BLEND_S).coerceIn(0f, 1f)
+        fun smooth(x: Float) = x.coerceIn(0f, 1f).let { it * it * it * (it * (6f * it - 15f) + 10f) }
+        val alpha = 1f - smooth(t)
+        if (alpha <= 0.002f && !under) return
+        val shape = smooth(t / 0.45f)
+        val p = feedProgram()
+        GLES30.glUseProgram(p)
+        Gl.bindTexture(0, OES, b.textures[stream])
+        GLES30.glUniform1i(Gl.uniform(p, "uImage"), 0)
+        GLES30.glUniform1i(Gl.uniform(p, "uRotation"), rotationQuarterTurns)
+        GLES30.glUniform1i(Gl.uniform(p, "uMirror"), if (mirror) 1 else 0)
+        val c = crop ?: FULL_FRAME
+        GLES30.glUniform4f(Gl.uniform(p, "uCrop"), c[0], c[1], c[2], c[3])
+        GLES30.glUniform1f(Gl.uniform(p, "uZoom"), b.zoom)
+        GLES30.glUniform1f(Gl.uniform(p, "uShare"), b.share)
+        // Only for where this lens has no picture at all: it takes over once it fills the frame ([leastZoom]), a jolt since then aside.
+        GLES30.glUniform1f(Gl.uniform(p, "uFeather"), if (under) COVER_EDGE else 0f)
+        GLES30.glUniform4f(Gl.uniform(p, "uCover"), 0.5f, 0.5f, reach / 2, reach / 2)
+        GLES30.glUniform3f(Gl.uniform(p, "uWhole"), b.dx, b.dy, b.scale)
+        for (i in bentNow.indices) bentNow[i] = b.bend[i] * shape
+        GLES30.glUniform2fv(Gl.uniform(p, "uBend"), bentNow.size / 2, bentNow, 0)
+        GLES30.glUniformMatrix4fv(Gl.uniform(p, "uMatrix"), 1, false, b.matrices[stream], 0)
+        GLES30.glUniform1f(Gl.uniform(p, "uAlpha"), alpha)
+        // All of the picture goes over at once. (An edge that grew softer inward looked like a patch closing in the middle.)
+        // Soft only where its edge is in the frame, zoomed out past it.
+        GLES30.glUniform1f(Gl.uniform(p, "uSoft"), if (b.zoom * b.share / (shownZoom * b.scale) > 1.01f) 0.03f else 0f)
+        // From the other lens's colours to this one's, and on to those this one is shown in right now.
+        val from = b.tint[stream]
+        val now = tintNow(stream) ?: NO_TINT
+        val g = FloatArray(3) { now[it] / from[it] }
+        GLES30.glUniform3f(Gl.uniform(p, "uGain"), g[0], g[1], g[2])
+        GLES30.glUniform3f(Gl.uniform(p, "uOffset"), now[3] - from[3] * g[0], now[4] - from[4] * g[1], now[5] - from[5] * g[2])
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, PipelineShaders.BLEND_VERTICES)
+        GLES30.glDisable(GLES30.GL_BLEND)
+    }
+    private val bentNow = FloatArray(LensMatch.GX * LensMatch.GY * 2)
+
+    /** The next lens's Surfaces ([openBlend]), into which every frame of this one is drawn as it is shown at [feedZoom]. */
+    private var feeds: List<EGLSurface>? = null
+    private var feedZoom = 1f
+    private var feedW = 0
+    private var feedH = 0
+
+    /** Draws every frame into [to] as well, the middle 1/[zoom] of it; null: no more. */
+    fun feed(to: List<Surface>?, zoom: Float = 1f, width: Int = 0, height: Int = 0) = post {
+        stopFeeding()
+        if (to == null) return@post
+        feedZoom = zoom
+        feedW = width
+        feedH = height
+        feeds = runCatching {
+            to.map { s ->
+                egl.createWindowSurface(s).also {
+                    egl.makeCurrent(it)
+                    EGL14.eglSwapInterval(egl.display, 0) // never waits for the other lens's thread
+                }
+            }
+        }.onFailure { EventLog.log("Lens change: no blend", it) }.getOrNull()
+        egl.makeCurrent(windowSurface)
+    }
+
+    private fun stopFeeding() {
+        val old = feeds ?: return
+        feeds = null
+        egl.makeCurrent(windowSurface)
+        old.forEach { egl.destroySurface(it) }
+    }
+
+    private fun drawFeeds() {
+        val to = feeds ?: return
+        val crop = floatArrayOf(0.5f - 0.5f / feedZoom, 0.5f - 0.5f / feedZoom, 1f / feedZoom, 1f / feedZoom)
+        val ok = runCatching {
+            to.forEachIndexed { i, s ->
+                val tex = if (i == 0) viewImage() else logImage()
+                egl.makeCurrent(s)
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+                GLES30.glDisable(GLES30.GL_BLEND)
+                GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+                GLES30.glViewport(0, 0, feedW, feedH)
+                drawTexture(tex, 0, crop = crop, warp = stab.warp)
+                drawTint(i) // as it was on the screen, if it hadn't come to its own colours yet
+                check(EGL14.eglSwapBuffers(egl.display, s)) { "the other lens's Surface is gone" }
+            }
+        }.isSuccess
+        egl.makeCurrent(windowSurface)
+        if (!ok) stopFeeding()
+    }
+
+    /** This frame's picture with the look, at full size where the develop pass didn't make one (GL thread, inside [processFrame]). */
+    private fun viewImage(): Int = if (quadFrame) {
+        quadPath!!.drawInto(viewTex, quadColour!!, view = true, quadDials)
+        viewTex
+    } else recFinish?.out ?: if (viewFromLog()) {
+        // Recording log at full size: the develop pass wrote only the log.
+        GLES30.glUseProgram(viewLogProgram)
+        Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, developTarget().log)
+        GLES31.glBindImageTexture(0, viewTex, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
+        setViewUniforms(viewLogProgram, profile)
+        GLES30.glUniform1i(Gl.uniform(viewLogProgram, "uCurve"), profile.shaderId)
+        GLES31.glDispatchCompute((w + 15) / 16, (h + 15) / 16, 1)
+        GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT)
+        viewTex
+    } else developTarget().view
+
+    private fun logImage(): Int {
+        if (quadFrame) quadPath!!.drawInto(logTex, quadColour!!, view = false, null)
+        return developTarget().log
+    }
+
+    /** What [draw] draws, small, into [px], for [LensMatch]. */
+    private inline fun small(px: ByteBuffer, draw: () -> Unit) {
+        val sw = LensMatch.W * LensMatch.OVER
+        val sh = LensMatch.H * LensMatch.OVER
+        if (smallFbo == 0) {
+            smallTex = Gl.texture2D(GLES30.GL_RGBA8, sw, sh, linear = true)
+            smallFbo = IntArray(1).also { GLES30.glGenFramebuffers(1, it, 0) }[0]
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, smallFbo)
+            GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, smallTex, 0)
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, smallFbo)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+        GLES30.glViewport(0, 0, sw, sh)
+        draw()
+        px.rewind()
+        GLES30.glReadPixels(0, 0, sw, sh, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, px)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+    }
+    private var smallTex = 0
+    private var smallFbo = 0
+
+    // ---- Between two lenses (CameraActivity.bridge) ----
+
+    /** The camera behind this renderer is gone, and its last picture stays on the screen, zooming on, until the next lens is there. GL thread writes. */
+    @Volatile private var holding = false
+    private var heldNs = 0L
+    private var heldZoom = 0f
+
+    /**
+     * Lets go of every camera image and keeps the picture on the screen going from the last
+     * frame's textures: [zoomTarget] still zooms it. False if there is no picture to hold, or the
+     * GL thread is too busy to say so in time (then this renderer must be [release]d as usual).
+     */
+    fun hold(): Boolean {
+        val done = java.util.concurrent.CountDownLatch(1)
+        var ok = false
+        holding = true
+        handler.post {
+            if (!released && recording == null && photo == null && windowSurface != EGL14.EGL_NO_SURFACE && drawnRects != null) {
+                pending.forEach { it.close() }
+                pending.clear()
+                synchronized(arrived) {
+                    arrived.forEach { it.close() }
+                    arrived.clear()
+                }
+                rawBuffers?.release()
+                rawBuffers = null
+                ok = true
+                heldNs = SystemClock.elapsedRealtimeNanos()
+                handler.post(holdStep)
+            }
+            done.countDown()
+        }
+        return done.await(250, java.util.concurrent.TimeUnit.MILLISECONDS) && ok
+    }
+
+    private val holdStep = object : Runnable {
+        override fun run() {
+            if (released || !holding || windowSurface == EGL14.EGL_NO_SURFACE) return
+            val now = SystemClock.elapsedRealtimeNanos()
+            easeZoom(((now - heldNs) / 1e9f).coerceIn(0.001f, 0.05f))
+            heldNs = now
+            if (zoom != heldZoom) {
+                heldZoom = zoom
+                egl.makeCurrent(windowSurface)
+                drawToScreen(again = true)
+                egl.swapWindow()
+            }
+            handler.postDelayed(this, 12)
+        }
+    }
+
+    /** The picture a lens change starts from, as it stood on the screen (rows bottom up), at digital zoom [zoom] of its lens. */
+    class Held internal constructor(internal val pixels: ByteBuffer, internal val w: Int, internal val h: Int, val zoom: Float)
+
+    /** The end of [hold]: hands over the picture and frees the screen for the next renderer. [release] this one afterwards. */
+    fun letGo(copy: Boolean = true): Held? {
+        val done = java.util.concurrent.CountDownLatch(1)
+        var held: Held? = null
+        handler.post {
+            if (!released && windowSurface != EGL14.EGL_NO_SURFACE) {
+                if (copy) held = runCatching { copyShown() }.onFailure { EventLog.log("Lens change: no picture to fade from", it) }.getOrNull()
+                holding = false
+                screen = null
+                releaseWindowSurface()
+            }
+            done.countDown()
+        }
+        done.await(400, java.util.concurrent.TimeUnit.MILLISECONDS)
+        return held
+    }
+
+    private fun copyShown(): Held {
+        egl.makeCurrent(windowSurface)
+        val quarter = rotation % 2 == 1
+        val place = place(if (quarter) h.toFloat() / w else w.toFloat() / h, frameCrop, bandAcross = !quarter, viewW, viewH, viewFill)
+        val cw = place.w.coerceAtLeast(2)
+        val ch = place.h.coerceAtLeast(2)
+        val tex = Gl.texture2D(GLES30.GL_RGBA8, cw, ch, linear = true)
+        val fbo = IntArray(1).also { GLES30.glGenFramebuffers(1, it, 0) }[0]
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, tex, 0)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+        GLES30.glViewport(0, 0, cw, ch)
+        drawTexture(shownTex, rotation, crop = place.crop(quarter, shownZoom), mirror = mirror, warp = stab.warp)
+        val pixels = ByteBuffer.allocateDirect(cw * ch * 4).order(ByteOrder.nativeOrder())
+        GLES30.glReadPixels(0, 0, cw, ch, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixels)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glDeleteFramebuffers(1, intArrayOf(fbo), 0)
+        GLES30.glDeleteTextures(1, intArrayOf(tex), 0)
+        return Held(pixels, cw, ch, zoom)
+    }
+    /** What [drawToScreen] showed last. */
+    private var shownTex = 0
+
+    /** Runs once on the GL thread when this lens has delivered [SETTLED_FRAMES] frames: its exposure and gain have found their place. */
+    @Volatile var onSettled: (() -> Unit)? = null
+
+    @Volatile private var soon: Pair<Long, () -> Unit>? = null
+    /** [then] on the GL thread once [n] more frames are through. */
+    fun afterFrames(n: Int, then: () -> Unit) { soon = frameCounter + n to then }
+
+    private var fadeFrom: Held? = null
+    /** The held picture's field of view over this lens's: at which [zoom] of ours the two show the same. */
+    private var fadeZoom = 1f
+    private var fadeTex = 0
+    private var fadeProgram = 0
+    private var fadeStartNs = 0L
+
+    /** Fades from [held] to this lens's picture as soon as it is on the screen; [lensRatio]: the old lens's focal length over this one's. */
+    fun fadeIn(held: Held, lensRatio: Float) = post {
+        fadeFrom = held
+        fadeZoom = held.zoom * lensRatio
+        fadeStartNs = 0L
+        // Unseen until now, it may have zoomed out further already than the screen has. (A clip has shown it.)
+        if (recording == null) zoom = maxOf(zoom, fadeZoom)
+    }
+
+    /** Over the picture [drawToScreen] has just drawn, in its viewport. */
+    private fun drawFade() {
+        val held = fadeFrom ?: return
+        val now = SystemClock.elapsedRealtimeNanos()
+        if (fadeStartNs == 0L) {
+            fadeStartNs = now
+            fadeTex = Gl.texture2D(GLES30.GL_RGBA8, held.w, held.h, linear = true)
+            Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, fadeTex)
+            held.pixels.rewind()
+            GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, held.w, held.h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, held.pixels)
+        }
+        val t = (now - fadeStartNs) / 1e9f / FADE_S
+        if (t >= 1f || fadeZoom / zoom > 1.004f) { // its edges are never to be seen
+            GLES30.glDeleteTextures(1, intArrayOf(fadeTex), 0)
+            fadeTex = 0
+            fadeFrom = null
+            if (zoom != zoomTarget && zoomQueued.compareAndSet(false, true)) handler.post(zoomStep)
+            return
+        }
+        if (fadeProgram == 0) fadeProgram = Gl.renderProgram(PipelineShaders.displayVertex, PipelineShaders.fadeFragment)
+        GLES30.glUseProgram(fadeProgram)
+        Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, fadeTex)
+        GLES30.glUniform1i(Gl.uniform(fadeProgram, "uImage"), 0)
+        GLES30.glUniform1i(Gl.uniform(fadeProgram, "uRotation"), 0)
+        GLES30.glUniform1i(Gl.uniform(fadeProgram, "uMirror"), 0)
+        val k = fadeZoom / zoom // the share of the old picture that is on the screen now
+        GLES30.glUniform4f(Gl.uniform(fadeProgram, "uCrop"), 0.5f - k / 2, 0.5f + k / 2, k, -k) // its rows run bottom up
+        GLES30.glUniform1f(Gl.uniform(fadeProgram, "uAlpha"), (1f - t) * (1f - t) * (1f + 2f * t))
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+        GLES30.glDisable(GLES30.GL_BLEND)
+    }
+
+    /**
+     * Between clips the zoom moves at the screen's pace, not the camera's: drawn again from the
+     * last frame's textures while it is under way, so that it glides on through the moments a
+     * camera takes to set up another lens. (A clip's zoom goes by its frames' times.)
+     */
+    private val zoomStep = object : Runnable {
+        override fun run() {
+            zoomQueued.set(false)
+            if (released || holding || recording != null || windowSurface == EGL14.EGL_NO_SURFACE || drawnRects == null) return
+            if (SystemClock.elapsedRealtimeNanos() - lastViewNs >= 11_000_000L) {
+                val before = zoom
+                easeZoomNow()
+                if (zoom != before || fadeFrom != null || moving) {
+                    egl.makeCurrent(windowSurface)
+                    drawToScreen(again = true)
+                    egl.swapWindow()
+                    lastViewNs = SystemClock.elapsedRealtimeNanos()
+                }
+            }
+            if ((zoom != zoomTarget.coerceIn(if (under) UNDER_LEAST else 1f, 16f) || fadeFrom != null || moving) && zoomQueued.compareAndSet(false, true)) handler.postDelayed(this, 12)
+        }
+    }
+    private var easedNs = 0L
+    private fun easeZoomNow() {
+        val now = SystemClock.elapsedRealtimeNanos()
+        easeZoom(((now - easedNs) / 1e9f).coerceIn(0.001f, 0.05f))
+        easedNs = now
+    }
+
     private fun easeZoom(dt: Float) {
-        val to = zoomTarget.coerceIn(1f, 16f)
+        stepBlend(dt)
+        // While the lens before this one fades out it fills the screen: zoomed out further its edges would show.
+        val least = if (fadeFrom != null && recording == null) fadeZoom.coerceAtLeast(1f) else if (under) UNDER_LEAST else 1f
+        val to = zoomTarget.coerceIn(least, maxOf(16f, least))
         val z = zoom
         if (z == to) return
         val next = z * (to / z).pow(1f - kotlin.math.exp(-dt / 0.09f))
         zoom = if (abs(next / to - 1f) < 0.002f) to else next
+        if (under && zoom >= 1f) under = false
     }
 
     /** [crop] (x, y, width, height; null = all) narrowed to its middle 1/[zoom]. */
@@ -612,11 +1229,14 @@ class Renderer(
         return floatArrayOf(c[0] + c[2] * (0.02f + dx), c[1] + c[3] * (0.02f + dy), c[2] * 0.96f, c[3] * 0.96f)
     }
 
+    /** The digital zoom together with the margin stabilization keeps: what the crop comes to. */
+    val shownZoom get() = zoom * stab.zoom
+
     private fun zoomed(crop: FloatArray?): FloatArray? {
-        val z = zoom
-        if (z <= 1.0005f) return crop
+        val z = shownZoom
+        if (z <= 1.0005f && !under) return crop
         val c = crop ?: FULL_FRAME
-        return floatArrayOf(c[0] + c[2] * (1f - 1f / z) / 2f, c[1] + c[3] * (1f - 1f / z) / 2f, c[2] / z, c[3] / z)
+        return nudged(floatArrayOf(c[0] + c[2] * (1f - 1f / z) / 2f, c[1] + c[3] * (1f - 1f / z) / 2f, c[2] / z, c[3] / z))
     }
     /**
      * Glass controls over the preview: drawn with a blurred copy of it behind them (see
@@ -858,6 +1478,8 @@ class Renderer(
     private var changeProgram = 0
     private var superpixelProgram = 0
     private var displayProgram = 0
+    /** [displayProgram] through stabilization's correction. */
+    private var stabProgram = 0
 
     private var recording: Recording? = null
 
@@ -1072,12 +1694,26 @@ class Renderer(
     /** Called whenever a RAW frame lands (RawCamera.frameThread), and on every capture result (the camera thread). */
     fun onFrameAvailable() {
         synchronized(arrived) {
-            if (released) return
-            while (true) arrived.addLast(acquireNext() ?: break)
+            if (released || holding) return
+            while (true) {
+                val image = acquireNext() ?: break
+                landed++
+                if (idle && frameCounter >= 6 && ++idled % IDLE_EVERY != 0) image.close() else arrived.addLast(image)
+            }
             if (arrived.isNotEmpty()) frameLanded = true
         }
         if (frameQueued.compareAndSet(false, true)) post { renderFrames() }
     }
+
+    /**
+     * The third lens (CameraActivity.startSpare): its frames come, so that it's there at once, but only every
+     * [IDLE_EVERY]th is worked on, enough to keep up with the light.
+     */
+    @Volatile var idle = false
+    private var idled = 0
+    /** Frames the camera has delivered to this lens so far, worked on or not. */
+    @Volatile var landed = 0
+        private set
 
     /** The camera has delivered: a RAW frame has come out of the reader, drawn or not ([frameCounter]). */
     @Volatile var frameLanded = false
@@ -1313,7 +1949,7 @@ class Renderer(
                 egl.destroySurface(it.surface)
                 if (it.ownContext) egl.destroyContext(it.context)
             }
-            it.timingSummary()
+            it.timingSummary() + stab.summary()
         }
         recording = null
         releaseScaled()
@@ -1357,6 +1993,8 @@ class Renderer(
             releaseScaled()
             backdrop?.release()
             backdrop = null
+            runCatching { stopFeeding() }
+            runCatching { closeBlend() }
             releaseHistory()
             rawBuffers?.release()
             rawBuffers = null
@@ -1392,6 +2030,7 @@ class Renderer(
         // Here rather than at REC, so a clip's start never waits for a shader compile.
         viewLogProgram = Gl.computeProgram(PipelineShaders.viewFromLog)
         displayProgram = Gl.renderProgram(PipelineShaders.displayVertex, PipelineShaders.displayFragment)
+        stabProgram = Gl.renderProgram(StabShader.vertex("300 es"), PipelineShaders.displayFragment)
 
         rawTex = Gl.texture2D(GLES30.GL_R16UI, w, h, linear = false)
         linearTex = Gl.texture2D(GLES30.GL_R32F, w, h, linear = false)
@@ -1408,7 +2047,7 @@ class Renderer(
     private fun renderFrames() {
         frameQueued.set(false)
         // Once [release] has given up waiting for this thread, the camera closes the reader and every image from it.
-        if (releasing) return
+        if (releasing || holding) return
         val t0 = SystemClock.elapsedRealtimeNanos()
         var meta: FrameMeta? = null
         var processed = 0
@@ -1635,7 +2274,8 @@ class Renderer(
         val dt = if (lastTimestamp != 0L) ((timestamp - lastTimestamp) / 1e9f).coerceIn(0.001f, 0.2f) else 1f / 30
         frameBreak = lastTimestamp == 0L || timestamp - lastTimestamp > 500_000_000L || timestamp < lastTimestamp
         lastTimestamp = timestamp
-        easeZoom(dt)
+        if (recording != null) easeZoom(dt) else easeZoomNow()
+        stab.frame(if (meta != null && meta.combinedTimestamp == timestamp && meta.timestamp != 0L) meta.timestamp else timestamp, meta?.exposureNs ?: 0L, meta?.skewNs ?: 0L, zoom, offX = nudge(nudgeX), offY = nudge(nudgeY))
         updateCompLag(frameExposure, dt)
         updateEvo(meta, dt)
         updateSteady(frameExposure, meta?.isOf(timestamp) == true)
@@ -1659,7 +2299,8 @@ class Renderer(
             image.close()
             return null
         }
-        frameCounter++
+        if (++frameCounter == SETTLED_FRAMES) onSettled?.invoke()
+        soon?.let { (at, then) -> if (frameCounter >= at) { soon = null; then() } }
         pickKnock()
         stage(0)
         quadFrame = quadsFor(recording)
@@ -1680,6 +2321,8 @@ class Renderer(
             }
             encodeFrame(it, timestamp)
         }
+        compareLenses()
+        drawFeeds()
         pendingSnap?.let { snap ->
             pendingSnap = null
             snap.onDone(runCatching { takeSnapNow(snap, timestamp, meta) }.onFailure { EventLog.log("Snap failed", it) }.getOrNull())
@@ -1842,9 +2485,13 @@ class Renderer(
             crop = shaken(zoomed(rec.crop), rec, timestamp),
             // A lens whose frame isn't the encoder's size (a clip carried over from another lens):
             // nearly 1:1, where plain bilinear makes the noise beat.
-            smooth = zoom <= 1.0005f && beatsWithNoise(target.width * rec.crop[2] / rec.outW),
+            smooth = shownZoom <= 1.0005f && beatsWithNoise(target.width * rec.crop[2] / rec.outW),
             mirror = rec.mirror,
+            warp = stab.warp,
+            sharp = stab.on,
         )
+        if (!rec.ownContext) drawTint(if (rec.bakeLut) 0 else 1)
+        if (!rec.ownContext) drawBlend(if (rec.bakeLut) 0 else 1, zoomed(rec.crop), rec.quarterTurns, rec.mirror)
         if (Recorder.debugBars) drawTestBars(rec.outW, rec.outH)
         // A second context: the next frame's develop pass rewrites the texture this draw reads, so
         // the main context waits (on the GPU) for the draw; and the texture is unbound again, so
@@ -2329,7 +2976,7 @@ class Renderer(
         if (!quadsOn || QuadPart.ALL in quadsOut || photo != null || knockNow and KNOCK_LONG_WAY != 0 || quadVerdict(QuadKind.FINDER) != true) return false
         val nr = nrNow()
         if (rec == null) {
-            if (!quadsIdle || !activeSuperpixel() || pendingLogCapture != null || nr != 0 && !quadsForBuffers(nr)) return false
+            if (!quadsIdle || !activeSuperpixel() || pendingLogCapture != null || feeds != null || blend != null || nr != 0 && !quadsForBuffers(nr)) return false
         } else if (rec.failed || rec.superpixel || rec.scaled || nr != 0 && !quadsWithNr() ||
             quadVerdict(if (!rec.bakeLut) QuadKind.LOG else if (finishOn()) QuadKind.DIALS else QuadKind.VIEW, nr = nr) != true) return false
         // Usually compiled between clips; not for a clip whose log profile changes: one program a
@@ -2362,7 +3009,7 @@ class Renderer(
 
     /** Whether this frame can be one. A still from the clip or a look's preview wants images that way doesn't make: the frame it's of goes [quadHalf]'s. */
     private fun quadsForSuperpixel(rec: Recording?): Boolean {
-        if (rec == null || photo != null || pendingSnap != null || pendingLogCapture != null || knockNow and KNOCK_LONG_WAY != 0 || !superpixelOn(rec)) return false
+        if (rec == null || photo != null || pendingSnap != null || pendingLogCapture != null || feeds != null || blend != null || knockNow and KNOCK_LONG_WAY != 0 || !superpixelOn(rec)) return false
         return try {
             !(quadPath ?: QuadPath(w, h, sensor.redOffset).also { quadPath = it }).compileNextSuperpixel()
         } catch (e: Exception) {
@@ -2553,7 +3200,7 @@ class Renderer(
      * to one: zoomed, shaken, another lens's size, or drawn in a second context.
      */
     private fun quadMap(rec: Recording): IntArray? {
-        if (rec.ownContext || zoom > 1.0005f || debugShakePx > 0 || rec.quarterTurns % 2 != 0) return null
+        if (rec.ownContext || shownZoom > 1.0005f || under || debugShakePx > 0 || rec.quarterTurns % 2 != 0) return null
         val (cx, cy, cw, ch) = rec.crop
         val w = if (rec.superpixel) w / 2 else w
         val h = if (rec.superpixel) h / 2 else h
@@ -2796,7 +3443,7 @@ class Renderer(
         val shown = if (quarter) place.h / place.showY else place.w / place.showX
         // Peaking looks at the image's own pixels: the size it's used to. Between clips too: made at the
         // shown size its noise is averaged before the look rather than after, with a steep one 5-10 % more grain.
-        if (recording == null || zoom > 1.0005f || peaking || shown >= w / 2 || beatsWithNoise(w / 2 / shown)) return w / 2 to h / 2
+        if (recording == null || shownZoom > 1.0005f || under || peaking || shown >= w / 2 || beatsWithNoise(w / 2 / shown)) return w / 2 to h / 2
         return shown.roundToInt() to (shown * h / w).roundToInt()
     }
 
@@ -3041,7 +3688,8 @@ class Renderer(
         val quarter = rotation % 2 == 1
         val imgAspect = if (quarter) h.toFloat() / w else w.toFloat() / h
         val place = place(imgAspect, frameCrop, bandAcross = !quarter, viewW, viewH, viewFill)
-        val crop = place.crop(quarter, zoom)
+        val crop = nudged(place.crop(quarter, shownZoom, under))
+        val warp = stab.warp
         val target = developTarget()
         // The short way's own image of the frame; zoomed with the look baked in, the clip's (sharper).
         if (quadFrame && !again) {
@@ -3072,6 +3720,7 @@ class Renderer(
         }
         val scene = sceneTexture()
         val tex = if (scene != 0) scene else finished?.out ?: quad?.small ?: if (quadSuper) quadPath!!.whole else if (fromLog) spViewTex else target.view
+        shownTex = tex
         val letterbox = place.rect
         val rects = glassRects
         drawnRects = rects
@@ -3093,7 +3742,8 @@ class Renderer(
             val refresh = !again && (spare && rects.any { r -> GlassBackdrop.frosted(r, viewH) } ||
                 now - lastGlassNs >= if (recording == null) GLASS_REFRESH_IDLE_NS else GLASS_REFRESH_RECORDING_NS)
             if (refresh) lastGlassNs = now
-            it.prepare(tex, texW, texH, rotation, mirror, letterbox, viewW, viewH, place.keep, refresh = refresh, crop = crop)
+            it.prepare(tex, texW, texH, rotation, mirror, letterbox, viewW, viewH, place.keep, refresh = refresh,
+                crop = if (warp != null) StabShader.shifted(crop, warp) else crop)
         }
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
@@ -3104,7 +3754,10 @@ class Renderer(
         // Source pixels per screen pixel: the shown share of the texture across the screen's width.
         val across = (if (quarter) texH else texW) * (crop?.let { if (quarter) it[3] else it[2] } ?: 1f)
         drawTexture(tex, rotation, peakingTexel = if (peaking) w.toFloat() / texW else 0f, crop = crop,
-            smooth = beatsWithNoise(across / place.w), mirror = mirror)
+            smooth = beatsWithNoise(across / place.w), mirror = mirror, warp = warp)
+        drawTint(0)
+        drawFade()
+        drawBlend(0, crop, rotation, mirror)
         drawFrameMask(place)
         glass?.drawShapes(rects, viewW, viewH, density)
         if (timingStart > 0) {
@@ -3215,9 +3868,11 @@ class Renderer(
     /**
      * [peakingTexel] > 0 enables focus peaking, sampling that many full-res pixels apart. [crop]:
      * see Recording. [smooth]: B-spline instead of bilinear sampling (see [beatsWithNoise]).
+     * [warp]: a stabilized frame's correction (stab.Stabilizer); [sharp]: Catmull-Rom sampling.
      */
     private fun drawTexture(tex: Int, rotationQuarterTurns: Int, peakingTexel: Float = 0f, crop: FloatArray? = null,
-                            smooth: Boolean = false, mirror: Boolean = false) {
+                            smooth: Boolean = false, mirror: Boolean = false, warp: FloatArray? = null, sharp: Boolean = false) {
+        val displayProgram = if (warp != null) stabProgram else displayProgram
         GLES30.glUseProgram(displayProgram)
         Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, tex)
         GLES30.glUniform1i(Gl.uniform(displayProgram, "uImage"), 0)
@@ -3226,9 +3881,13 @@ class Renderer(
         GLES30.glUniform4f(Gl.uniform(displayProgram, "uCrop"), c[0], c[1], c[2], c[3])
         GLES30.glUniform1i(Gl.uniform(displayProgram, "uPeaking"), if (peakingTexel > 0) 1 else 0)
         GLES30.glUniform1i(Gl.uniform(displayProgram, "uSmooth"), if (smooth) 1 else 0)
+        GLES30.glUniform1i(Gl.uniform(displayProgram, "uSharp"), if (sharp) 1 else 0)
         GLES30.glUniform1i(Gl.uniform(displayProgram, "uMirror"), if (mirror) 1 else 0)
         GLES30.glUniform2f(Gl.uniform(displayProgram, "uTexel"), peakingTexel / w, peakingTexel / h)
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+        if (warp != null) {
+            StabShader.set(displayProgram, warp)
+            StabShader.draw()
+        } else GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
     }
 
     // ---- Photo mode ----
@@ -3861,7 +4520,7 @@ class Renderer(
         val band = fullH.toFloat() / height
         val top = (1f - band) / 2f
         // Zoomed: the pixels the crop really has (a 12 MP frame at 2× is a 3 MP picture), not an enlargement.
-        val z = zoom.coerceAtLeast(1f)
+        val z = shownZoom.coerceAtLeast(1f)
         val fullW = width
         @Suppress("NAME_SHADOWING") val width = ((fullW / z).roundToInt() / 2 * 2).coerceIn(2, fullW)
         val outH = ((fullH / z).roundToInt() / 2 * 2).coerceIn(2, fullH)
@@ -3874,7 +4533,8 @@ class Renderer(
         GLES30.glViewport(0, 0, width, outH)
         // The band upside down (negative height): glReadPixels returns the bottom row first, so the
         // bitmap comes out upright without a flipped copy of 50 MB.
-        drawTexture(tex, rotationQuarterTurns = if (rotation == 2) 2 else 0, crop = zoomed(floatArrayOf(0f, top + band, 1f, -band)), mirror = mirror)
+        drawTexture(tex, rotationQuarterTurns = if (rotation == 2) 2 else 0, crop = zoomed(floatArrayOf(0f, top + band, 1f, -band)), mirror = mirror,
+            warp = stab.warp, sharp = stab.on)
         val pixels = ByteBuffer.allocateDirect(width * outH * 4).order(ByteOrder.nativeOrder())
         GLES30.glReadPixels(0, 0, width, outH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixels)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
@@ -4032,20 +4692,7 @@ class Renderer(
         val t0 = SystemClock.elapsedRealtimeNanos()
         val target = developTarget()
         // A clip with the look and the dials baked in: what it records.
-        val view = if (quadFrame) {
-            quadPath!!.drawInto(viewTex, quadColour!!, view = true, quadDials)
-            viewTex
-        } else recFinish?.out ?: if (viewFromLog()) {
-            // Recording log at full size: the develop pass wrote only the log.
-            GLES30.glUseProgram(viewLogProgram)
-            Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, target.log)
-            GLES31.glBindImageTexture(0, viewTex, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
-            setViewUniforms(viewLogProgram, profile)
-            GLES30.glUniform1i(Gl.uniform(viewLogProgram, "uCurve"), profile.shaderId)
-            GLES31.glDispatchCompute((w + 15) / 16, (h + 15) / 16, 1)
-            GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT)
-            viewTex
-        } else target.view
+        val view = viewImage()
         val image = readView(view, target.width, target.height, snap.cropHeight)
         val summary = "Snap ${image.width}x${image.height} from the recording at %.1f s, ISO %s 1/%s, read in %.0f ms".format(
             if (rec.firstTimestamp >= 0) (timestamp - rec.firstTimestamp) / 1e9 else 0.0, meta?.iso ?: "-",
@@ -4236,6 +4883,26 @@ class Renderer(
         @Volatile var debugSlowFrameMs = 0
         /** See [shaken]. */
         @Volatile var debugShakePx = 0
+        /** A new lens is shown from this frame on: its exposure starts from nothing and takes a few. */
+        private const val SETTLED_FRAMES = 4L
+        /** How long the old lens's picture takes to fade out over the new one's. */
+        private const val FADE_S = 0.14f
+        /** How long one running lens goes over into the other. */
+        const val BLEND_S = 0.3f
+        /** Compares two lenses' pictures, beside the GL threads. */
+        private val MATCHER = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "lens match").apply { isDaemon = true } }
+        private val NO_BEND = FloatArray(LensMatch.GX * LensMatch.GY * 2)
+        /** How long the new one then takes back to its own middle. */
+        private const val NUDGE_S = 0.9f
+        private const val IDLE_EVERY = 4
+        /** How softly this lens's picture ends where it doesn't fill the frame (share of it). */
+        private const val COVER_EDGE = 0.015f
+        /** The least [zoom] while [under]. */
+        private const val UNDER_LEAST = 0.4f
+        /** How long the new lens takes to its own brightness and colours. */
+        private const val TINT_S = 1.2f
+        private val NO_TINT = floatArrayOf(1f, 1f, 1f, 0f, 0f, 0f)
+        private const val OES = android.opengl.GLES11Ext.GL_TEXTURE_EXTERNAL_OES
         /** Debug (adb photomerge=false): photos without the burst merge. */
         @Volatile var debugPhotoMerge = true
         /** Debug (adb photoalign=false): the burst merged without aligning its frames (as before 2026-11-02). */
@@ -4390,11 +5057,11 @@ class Renderer(
          * image is drawn turned a quarter ([quarter]), and of that the middle 1/[zoom] (the
          * digital zoom). Centred, so a mirror changes nothing. Fit unzoomed: null, as always.
          */
-        fun crop(quarter: Boolean, zoom: Float): FloatArray? {
-            val z = if (zoom <= 1.0005f) 1f else zoom
+        fun crop(quarter: Boolean, zoom: Float, wider: Boolean = false): FloatArray? {
+            val z = if (zoom <= 1.0005f && !wider) 1f else zoom
             val cx = (if (quarter) showY else showX) / z
             val cy = (if (quarter) showX else showY) / z
-            if (cx >= 0.9999f && cy >= 0.9999f) return null
+            if (cx >= 0.9999f && cy >= 0.9999f && !wider) return null
             return floatArrayOf((1f - cx) / 2f, (1f - cy) / 2f, cx, cy)
         }
     }

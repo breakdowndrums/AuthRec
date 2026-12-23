@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.PointF
 import android.graphics.drawable.GradientDrawable
+import android.hardware.camera2.CameraMetadata
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
@@ -36,7 +37,9 @@ import com.authrec.camera.AeMode
 import com.authrec.camera.AfMode
 import com.authrec.camera.CaptureSettings
 import com.authrec.camera.Lens
+import com.authrec.camera.LensDeck
 import com.authrec.camera.LensProbe
+import com.authrec.camera.LogicalZoom
 import com.authrec.camera.RawCamera
 import com.authrec.isp.IspCamera
 import com.authrec.isp.IspModes
@@ -52,6 +55,8 @@ import com.authrec.record.RecordConfig
 import com.authrec.record.Recorder
 import com.authrec.record.RecordingCheck
 import com.authrec.record.VideoCodec
+import com.authrec.stab.FrameStabilizer
+import com.authrec.stab.GyroSource
 import com.authrec.ui.CameraUi
 import com.authrec.ui.ClassicUi
 import com.authrec.ui.Glass
@@ -469,6 +474,7 @@ class CameraActivity : Activity() {
         photoRaw = prefs.getBoolean("photoRaw", false)
         haptics = prefs.getBoolean("haptics", true)
         zoomLens = prefs.getBoolean("zoomLens", true)
+        stab = runCatching { Stab.valueOf(prefs.getString("stab", null)!!) }.getOrDefault(Stab.STANDARD)
         infoLevel = runCatching { InfoLevel.valueOf(prefs.getString("infoLevel", null)!!) }.getOrDefault(InfoLevel.FULL)
         lutSoften = prefs.getBoolean("lutSoften", false)
         photoNr = prefs.getInt("photoNr", 2).coerceIn(0, 3)
@@ -532,6 +538,7 @@ class CameraActivity : Activity() {
             .putBoolean("photoRaw", photoRaw)
             .putBoolean("haptics", haptics)
             .putBoolean("zoomLens", zoomLens)
+            .putString("stab", stab.name)
             .putString("infoLevel", infoLevel.name)
             .putBoolean("lutSoften", lutSoften)
             .putInt("photoNr", photoNr)
@@ -597,11 +604,13 @@ class CameraActivity : Activity() {
                     ispRenderer?.onSwap = null
                     setGlassRects(glassRects)
                 }
+                dropHeld()
                 attachSurface()
                 if (stageReady) stage?.attach(holder.surface, width, height)
             }
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 surface = null
+                dropHeld()
                 renderer?.detachSurface()
                 ispRenderer?.detachSurface()
                 stage?.detach()
@@ -665,6 +674,7 @@ class CameraActivity : Activity() {
         }
         surfaceView.setOnTouchListener { _, e ->
             if (light(e)) return@setOnTouchListener true
+            if (e.actionMasked == MotionEvent.ACTION_POINTER_DOWN) zoomMayStart() // two fingers: a pinch, most likely
             pinch.onTouchEvent(e)
             if (pinch.isInProgress && !pinching) {
                 pinching = true
@@ -1059,6 +1069,7 @@ class CameraActivity : Activity() {
         glassRects = rects
         renderer?.glassRects = rects
         ispRenderer?.glassRects = rects
+        heldRenderer?.glassRects = rects
         stage?.glassRects = rects
     }
 
@@ -1078,6 +1089,8 @@ class CameraActivity : Activity() {
         renderer = null
         camera?.release()
         camera = null
+        deck = null
+        deckCams = emptyMap()
         // The ISP source's pair too (its release waits for its GL thread to let go of the surface).
         ispCamera?.close()
         ispCamera = null
@@ -1169,7 +1182,7 @@ class CameraActivity : Activity() {
         applyPhotoFinish()
         settingsChanged()
         // Photos are developed from RAW whatever the video source is.
-        if (wantIsp() != ispRunning && (camera != null || ispCamera != null) && !scanning) restartPipeline()
+        if ((wantIsp() != ispRunning || wantDeck() != (deck != null)) && (camera != null || ispCamera != null) && !scanning) restartPipeline()
     }
 
     /**
@@ -1188,6 +1201,7 @@ class CameraActivity : Activity() {
 
     private fun applyPhotoFinish() {
         renderer?.photoMode = photo
+        applyStab()
         renderer?.dialsActive = !simple
         renderer?.photoTexture = photoTexture / 100f
         renderer?.photoClarity = photoClarity / 100f
@@ -1227,8 +1241,49 @@ class CameraActivity : Activity() {
     }
 
     internal fun setZoomLens(on: Boolean) {
+        if (on == zoomLens) return
         zoomLens = on
         settingsChanged()
+        // The ISP source opens another camera for it (see [seamlessFor]); in a clip it stays as it is.
+        if ((ispRunning || wantDeck() != (deck != null)) && recorder == null && !stopping && !scanning) restartPipeline()
+    }
+
+    /**
+     * Electronic stabilization of video by the gyroscope, for both sources (stab.Stabilizer): the
+     * share of the picture's width and height given up for it. Photo mode has none.
+     */
+    internal enum class Stab(val label: String, val crop: Float) { OFF("Off", 0f), STANDARD("Standard", 0.10f), STRONG("Strong", 0.20f) }
+    internal var stab = Stab.STANDARD
+        private set
+    private val gyro by lazy { GyroSource(this) }
+    internal val stabOffered get() = gyro.available
+
+    /** Not in a clip: the crop would jump. */
+    internal fun setStab(s: Stab) {
+        if (s == stab || recorder != null || stopping) return
+        val wasOn = stabCrop() > 0f
+        stab = s
+        EventLog.log("Stabilization: ${s.name}")
+        settingsChanged()
+        applyStab()
+        // The camera's own stabilization is settled when its session is made.
+        if (ispRunning && wasOn != (stabCrop() > 0f) && !scanning) restartPipeline()
+        updateUi()
+    }
+
+    private fun stabCrop() = if (photo || !gyro.available) 0f else stab.crop
+
+    /** The setting into whatever runs now: the crop, the gyroscope, and the lens's own stabilization, which must rest meanwhile. */
+    private fun applyStab() {
+        val crop = stabCrop()
+        renderer?.stab?.strength = crop
+        ispRenderer?.stab?.strength = crop
+        if (resumed && crop > 0f) gyro.start() else gyro.stop()
+        val on = renderer?.stab?.on == true
+        if (on != capture.gyroStab) {
+            capture = capture.copy(gyroStab = on)
+            camera?.update(capture)
+        }
     }
 
     /**
@@ -1502,7 +1557,7 @@ class CameraActivity : Activity() {
         var v = (y - (vh - place.y - place.h)) / place.h
         if (u !in 0f..1f || v !in 0f..1f) return
         // The screen shows the image's middle showX × showY (Fill), and of that the middle 1/zoom.
-        val z = renderer?.zoom?.coerceAtLeast(1f) ?: 1f
+        val z = renderer?.shownZoom?.coerceAtLeast(1f) ?: 1f
         u = 0.5f + (u - 0.5f) * place.showX / z
         v = 0.5f + (v - 0.5f) * place.showY / z
         if (mirrored()) u = 1 - u
@@ -2572,7 +2627,7 @@ class CameraActivity : Activity() {
      * the screen for most of a second). [lensChangeDue] looks again once it has passed.
      */
     private var lensChangeHeldUntil = 0L
-    private val lensChangeDue = Runnable { if (resumed) setZoom(zoomWish) }
+    private val lensChangeDue = Runnable { if (resumed && glide == null) setZoom(zoomWish) }
 
     /** Holds zoom's lens changes for [ms]; the digital zoom carries on, and the change comes after if still due. */
     internal fun holdLensChange(ms: Long) {
@@ -2596,12 +2651,26 @@ class CameraActivity : Activity() {
         return (if (total >= 9.95f) "%.0f×" else "%.1f×").format(java.util.Locale.US, total)
     }
 
-    internal fun zoomBy(factor: Float) = setZoom(zoomWish * factor)
+    internal fun zoomBy(factor: Float) {
+        if (!endGlide()) return
+        val cur = lenses.getOrNull(lensIndex)
+        if (ispSeamless != null && cur != null) return zoomToMm((if (oneWay.begun) oneWay.raw else cur.equivFocalMm * zoomWish) * factor)
+        zoomMovedMs = SystemClock.elapsedRealtime()
+        setZoom(zoomWish * factor)
+    }
+    /** The ISP source's zoom under a finger goes one way a slide. */
+    private val oneWay = com.authrec.isp.OneWay()
+    /** The last movement of a finger that zooms. */
+    private var zoomMovedMs = 0L
 
     internal fun setZoom(wish: Float) {
         val cur = lenses.getOrNull(lensIndex) ?: return
         if (photoBusy || scanning) return
-        val z = wish.coerceIn(0.5f, MAX_ZOOM)
+        // With the lenses side by side a tap may ask the longest for the widest one's view.
+        val widest = deckCams.keys.minOfOrNull { lenses[it].equivFocalMm / cur.equivFocalMm * 0.95f } ?: 1f
+        // And one quick slide from the widest lens may go to the longest one's end before that has taken over.
+        val furthest = deckCams.keys.maxOfOrNull { lenses[it].equivFocalMm / cur.equivFocalMm * MAX_ZOOM } ?: MAX_ZOOM
+        val z = wish.coerceIn(minOf(0.5f, widest), furthest)
         // Inside a clip the change is switchLens's lens change, which holds the picture for about
         // a second (the X14 can't run two back cameras at once): so it waits longer before the
         // next one, and going back to the shorter lens takes a firmer pinch out (the wish runs
@@ -2609,28 +2678,74 @@ class CameraActivity : Activity() {
         // crossover would hold the picture again and again. Not while the ISP source records (no
         // lens change there) or a lens change is still under way.
         val inClip = recorder != null
-        val mayChangeLens = zoomLens && !stopping && !warmingUp && !cur.front &&
-            (!inClip || (recording && !ispRunning && pendingHandover == null)) &&
-            SystemClock.elapsedRealtime() - lensHandoverMs > (if (inClip) 2000 else 900) &&
-            SystemClock.elapsedRealtime() >= lensChangeHeldUntil
-        if (mayChangeLens) {
+        ispSeamless?.let { return seamlessZoom(it, cur.equivFocalMm * z) }
+        val now = SystemClock.elapsedRealtime()
+        val mayChangeLens = zoomLens && !stopping && !warmingUp && !cur.front && (!inClip || (recording && !ispRunning && pendingHandover == null))
+        if (mayChangeLens && deck != null) {
+            if (deckZoom(cur.equivFocalMm * z)) return
+        } else if (mayChangeLens) {
+            // The lens this field of view is for: the longest that still shows all of it.
             val back = lensOrder().filter { !lenses[it].front }
-            val pos = back.indexOf(lensIndex)
-            val longer = back.getOrNull(pos + 1)
-            val shorter = back.getOrNull(pos - 1)
-            if (pos >= 0 && longer != null) {
-                val ratio = lenses[longer].equivFocalMm / cur.equivFocalMm
-                if (ratio > 1.05f && z >= ratio && handOverTo(longer, z / ratio)) return
-            }
-            if (pos >= 0 && shorter != null && z < (if (inClip) 0.85f else 0.94f)) {
-                val ratio = cur.equivFocalMm / lenses[shorter].equivFocalMm
-                if (ratio > 1.05f && handOverTo(shorter, z * ratio)) return
+            val mm = cur.equivFocalMm * z
+            val best = back.lastOrNull { lenses[it].equivFocalMm <= mm * 1.002f } ?: back.firstOrNull()
+            val ratio = best?.let { lenses[it].equivFocalMm / cur.equivFocalMm } ?: 1f
+            val longer = ratio > 1.05f
+            if (best != null && best != lensIndex && (longer || ratio < 0.95f && z < (if (inClip) 0.85f else 0.94f))) {
+                // Zooming in, the lens in use can show it all enlarged, live: so the change waits
+                // until the finger rests. Zooming out there is nothing to wait with.
+                val wait = maxOf(
+                    lensHandoverMs + (if (inClip) 2000 else 600) - now,
+                    lensChangeHeldUntil - now,
+                    if (longer && z < MAX_ZOOM * 0.98f) zoomMovedMs + ZOOM_REST_MS - now else 0L,
+                    if (heldRenderer != null) 80L else 0L,
+                )
+                if (wait > 0) {
+                    info.removeCallbacks(lensChangeDue)
+                    info.postDelayed(lensChangeDue, wait + 5)
+                } else if (handOverTo(best, z / ratio)) return
             }
         }
         zoomWish = z
         zoom = z.coerceAtLeast(1f)
         renderer?.zoomTarget = zoom
+        zoomHeld()
         ispRenderer?.zoom = zoom
+        ui.onZoom()
+    }
+
+    /**
+     * Zoom with the ISP source on a logical camera ([LogicalZoom]) to a field of view of [mm]
+     * (35 mm equivalent): one stream through all its lenses, so there is nothing to hand over, in
+     * a clip either. [lensIndex] follows for the controls. A lens the logical camera doesn't
+     * have (an ultrawide it leaves out) still takes a restart, so not in a clip. [glide]: see IspCamera.zoomTo.
+     */
+    private fun seamlessZoom(lz: LogicalZoom, mm: Float, glide: Boolean = false) {
+        val back = lensOrder().filter { !lenses[it].front }
+        val covered = back.filter { lz.covers(lenses[it]) }
+        if (covered.isEmpty()) return
+        val widest = lenses[covered.first()].equivFocalMm
+        if (mm < widest * 0.94f && recorder == null && !stopping) {
+            val shorter = back.getOrNull(back.indexOf(covered.first()) - 1)
+            val now = SystemClock.elapsedRealtime()
+            if (shorter != null && now - lensHandoverMs > 900 && now >= lensChangeHeldUntil && handOverTo(shorter, mm / lenses[shorter].equivFocalMm)) return
+        }
+        val longest = lenses[covered.last()].equivFocalMm * MAX_ZOOM
+        val shown = mm.coerceIn(widest, longest)
+        val index = covered.lastOrNull { lenses[it].equivFocalMm <= shown * 1.002f } ?: covered.first()
+        val l = lenses[index]
+        val changed = index != lensIndex
+        lensIndex = index
+        // Under the widest lens the wish runs on a little, as setZoom's does.
+        zoomWish = (mm.coerceAtMost(longest) / l.equivFocalMm).coerceAtLeast(0.5f)
+        zoom = (shown / l.equivFocalMm).coerceAtLeast(1f)
+        ispRenderer?.zoomMoves()
+        ispCamera?.zoomTo(lz.ratio(shown), glide)
+        ispRenderer?.zoom = lz.digital(shown)
+        if (changed) {
+            rendererLens = l.key
+            prefs.edit().putString("lens", l.key).apply()
+            updateUi()
+        }
         ui.onZoom()
     }
 
@@ -2652,6 +2767,16 @@ class CameraActivity : Activity() {
     internal fun switchLens(index: Int, remember: Boolean = true, keepZoom: Boolean = false) {
         val l = lenses.getOrNull(index) ?: return
         if (photoBusy) return
+        // The ISP source on a camera that has both lenses: it glides there, in a clip too.
+        ispSeamless?.takeIf { it.covers(l) }?.let {
+            if (!stopping) seamlessZoom(it, l.equivFocalMm, glide = true)
+            return
+        }
+        // Lenses side by side: the zoom goes there, and the lens with it.
+        if (deck != null && !deckBlocked && index in deckCams) {
+            if (!stopping && !glideTo(index)) lenses.getOrNull(lensIndex)?.let { setZoom(l.equivFocalMm / it.equivFocalMm) }
+            return
+        }
         // While a clip records: the recording is taken off this lens's renderer and the next
         // lens's carries it on (back lenses only: the front camera is mounted the other way round).
         if (recorder != null) {
@@ -2666,12 +2791,15 @@ class CameraActivity : Activity() {
             zoom = 1f
             zoomWish = 1f
         }
+        // From one back lens to another in the viewfinder: the old one's picture stays, live to the zoom.
+        val from = lenses.getOrNull(lensIndex)
+        val bridge = recorder == null && !stopping && !photo && !ispRunning && from != null && !from.front && !l.front
         lensIndex = index
         if (remember) prefs.edit().putString("lens", l.key).apply()
         cameraFailures = 0
         sessionVariant = 0
         layoutFailures = 0
-        restartPipeline()
+        restartPipeline(bridgeFrom = if (bridge) from else null)
         // The lens didn't come up (no camera, no renderer): the clip ends with what it has.
         pendingHandover?.let {
             it.drop()
@@ -2712,15 +2840,36 @@ class CameraActivity : Activity() {
         info.removeCallbacks(retryCamera)
         retryPending = false
         rememberAutoGain()
+        warmRenderer?.let { r ->
+            deckCams[warmIndex]?.reader?.setOnImageAvailableListener(null, null)
+            warmRenderer = null
+            warmIndex = -1
+            r.release() // before its reader closes
+        }
+        glide = null
+        info.removeCallbacks(judgeTrio)
+        trioFrom = emptyList()
+        spareRenderer?.let { r ->
+            deckCams[spareIndex]?.reader?.setOnImageAvailableListener(null, null)
+            spareRenderer = null
+            spareIndex = -1
+            r.release()
+        }
+        info.removeCallbacks(coolDown)
+        ready = null
+        goIndex = -1
         camera?.reader?.setOnImageAvailableListener(null, null)
         renderer?.release()
         camera?.release()
         camera = null
         renderer = null
+        deck = null
+        deckCams = emptyMap()
         val isp = ispCamera
         val ispR = ispRenderer
         ispCamera = null
         ispRenderer = null
+        ispSeamless = null
         isp?.close()
         ispR?.release()
     }
@@ -2740,10 +2889,67 @@ class CameraActivity : Activity() {
         if (r.autoGainTrusted && !r.autoGainEv.isNaN()) prefs.edit().putFloat(autoGainKey(lens), r.autoGainEv).apply()
     }
 
-    private fun restartPipeline() {
+    /**
+     * The renderer of the lens before this one, holding its last picture on the screen until the
+     * new lens has one ([Renderer.hold]); and that lens's focal length (35 mm equivalent).
+     */
+    private var heldRenderer: Renderer? = null
+    private var heldMm = 0f
+    private var heldSinceMs = 0L
+    private val heldTooLong = Runnable { showNewLens() }
+
+    /** The held picture follows the zoom. */
+    private fun zoomHeld() {
+        val held = heldRenderer ?: return
+        zoomEquivMm()?.let { held.zoomTarget = (it / heldMm).coerceAtLeast(1f) }
+    }
+
+    /** The new lens's picture takes the screen over, faded in from the held one. */
+    private fun showNewLens() {
+        val old = heldRenderer ?: return
+        heldRenderer = null
+        info.removeCallbacks(heldTooLong)
+        val picture = old.letGo()
+        if (deck != null && warmRenderer == null && heldIndex in deckCams && resumed) {
+            // A zoom often turns back: the lens left behind runs on for a while.
+            warmRenderer = old
+            warmIndex = heldIndex
+            info.removeCallbacks(coolDown)
+            info.postDelayed(coolDown, WARM_MS)
+        } else Thread { old.release() }.start()
+        val r = renderer
+        val mm = lenses.getOrNull(lensIndex)?.equivFocalMm
+        if (picture != null && r != null && mm != null) r.fadeIn(picture, heldMm / mm)
+        attachSurface()
+        EventLog.log("Lens change: ${lenses.getOrNull(lensIndex)?.label} on the screen after ${SystemClock.elapsedRealtime() - heldSinceMs} ms")
+    }
+
+    /** Lets a held picture go without a successor for it. */
+    private fun dropHeld() {
+        val old = heldRenderer ?: return
+        heldRenderer = null
+        info.removeCallbacks(heldTooLong)
+        old.release()
+        if (warmIndex >= 0) runLenses(warmIndex, lensIndex) else runLenses(lensIndex) // nobody reads that lens's frames any more
+    }
+
+    /** [bridgeFrom]: the lens now on the screen, whose picture is to stay there until the next one's is ready. */
+    private fun restartPipeline(bridgeFrom: Lens? = null) {
         softAf?.cancel()
         val t0 = SystemClock.elapsedRealtime()
+        val old = renderer
+        if (bridgeFrom == null) dropHeld()
+        else if (heldRenderer == null && old != null && surface != null && old.hold()) {
+            rememberAutoGain()
+            heldRenderer = old
+            heldMm = bridgeFrom.equivFocalMm
+            heldSinceMs = t0
+            renderer = null // not the teardown's to release
+            info.removeCallbacks(heldTooLong)
+            info.postDelayed(heldTooLong, 3000)
+        }
         teardownPipeline()
+        zoomHeld()
         val t1 = SystemClock.elapsedRealtime()
         setupPipeline()
         val t2 = SystemClock.elapsedRealtime()
@@ -2822,6 +3028,29 @@ class CameraActivity : Activity() {
             return // onResume reopens
         }
         val noFrames = (renderer?.frameCounter ?: 0L) == 0L
+        if (deck != null) {
+            // Not the lens's fault, as far as anyone knows: once more, or each lens by itself.
+            if (spareRenderer != null && prefs.getInt(trioKey, 0) != TRIO_WORKS) {
+                // Most likely the three at once: two worked.
+                EventLog.log("Three lenses at once: not on this phone, two from here on")
+                prefs.edit().putInt(trioKey, TRIO_FAILS).apply()
+            } else deckFailures++
+            val failedMs = SystemClock.elapsedRealtime()
+            val again = failedMs - deckFailedMs < 120_000
+            if (!again) deckFailures = minOf(deckFailures, 1)
+            deckFailedMs = failedMs
+            glide = null
+            goIndex = -1
+            EventLog.log("Lenses side by side: $reason" + if (noFrames || deckFailures >= 2) "" else "; once more")
+            // (No frames just after a failure with frames: that one's camera service, still coming back.)
+            if (noFrames && !again) prefs.edit().putInt(deckKey, prefs.getInt(deckKey, 0) + 1).apply()
+            if (noFrames || deckFailures >= 2) pauseDeck()
+            info.text = "Camera problem: $reason. Retrying…"
+            retryPending = true
+            retryWaitStartMs = SystemClock.elapsedRealtime() + 600
+            info.postDelayed(retryCamera, 600)
+            return
+        }
         // Refused with the GPU's mark on the RAW stream, perhaps because of it: the same lens and layout
         // without it (camera.RawMark) before this counts against either. (Frames that landed but that a
         // slow phone hasn't drawn yet are frames.)
@@ -2892,28 +3121,15 @@ class CameraActivity : Activity() {
         updateUi()
     }
 
-    private fun setupPipeline() {
-        if (camera != null || ispCamera != null || stage != null) return
-        if (wantIsp() && setupIspPipeline()) return
-        lateinit var cam: RawCamera
-        cam = try {
-            if (SystemClock.elapsedRealtime() < debugGoneUntilMs) throw IllegalArgumentException("unknown device (camgone test)")
-            RawCamera(this, cameraHandler, lenses.getOrNull(lensIndex), sessionVariant, inClip = pendingHandover != null) { reason ->
-                runOnUiThread { onCameraFailure(cam, reason) }
-            }
-        } catch (e: Exception) {
-            EventLog.log("Camera unavailable for lens ${lenses.getOrNull(lensIndex)?.key}", e)
-            cameraNotThere(e.message ?: e.javaClass.simpleName)
-            return
-        }
+    /** A renderer for [cam]'s frames, called [key]: what doesn't depend on its being the one in use. */
+    private fun makeRenderer(cam: RawCamera, key: String?): Renderer {
         // One GL context for preview and encoder needs the recording's bit depth up front (EglCore).
         rendererTenBit = codec.tenBit && recordingLimits?.tenBit != false
-        val r = Renderer(cam.info, cam.reader, { ts -> cam.metaFor(ts) }, { ts -> cam.metaArrived(ts) }, { cam.ispLinearLogAverage },
-            rendererTenBit) { stats ->
-            runOnUiThread { showStats(stats) }
+        lateinit var r: Renderer
+        r = Renderer(cam.info, cam.reader, { ts -> cam.metaFor(ts) }, { ts -> cam.metaArrived(ts) }, { cam.ispLinearLogAverage },
+            rendererTenBit, FrameStabilizer(gyro, cam.info.sensorOrientation, cam.info.front, cam.info.timestampsAreBoottime, cam.info.focalX, cam.info.focalY)) { stats ->
+            runOnUiThread { if (renderer === r) showStats(stats) }
         }
-        // A new renderer's EVO starts from nothing: so does what it had asked of the sensor.
-        evoSensorEv = 0f
         r.onEvoSensor = { ev ->
             runOnUiThread {
                 if (renderer === r && evoSensorEv != ev) {
@@ -2922,23 +3138,877 @@ class CameraActivity : Activity() {
                 }
             }
         }
+        r.onSettled = { runOnUiThread { if (renderer === r) showNewLens() } }
         r.onNrShed = { why ->
             EventLog.log("Colour clean-up off for this clip: $why")
             runOnUiThread { note("Colour clean-up off for this clip: the phone can't keep up") }
         }
         if (recordingLimits?.tenBit == false) r.tenBitRecording = false
-        rendererLens = lenses.getOrNull(lensIndex)?.key
-        r.pacingLabel = rendererLens
-        r.jumpZoom(zoom)
-        r.seedAutoGain(rendererLens?.let { prefs.getFloat(autoGainKey(it), Float.NaN) } ?: Float.NaN)
-        cam.reader.setOnImageAvailableListener({ r.onFrameAvailable() }, Handler(cam.frameThread.looper))
-        cam.onResult = { r.onFrameAvailable() } // a frame waiting for its capture result
+        r.pacingLabel = key
+        r.seedAutoGain(key?.let { prefs.getFloat(autoGainKey(it), Float.NaN) } ?: Float.NaN)
         r.profile = profile
         r.superpixel = superpixel // made effective once the camera is set (applyAspect)
         r.cleanup = cleanup
         r.nrFast = nrFast
+        cam.onResult = { r.onFrameAvailable() } // a frame waiting for its capture result
+        cam.reader.setOnImageAvailableListener({ r.onFrameAvailable() }, Handler(cam.frameThread.looper))
+        return r
+    }
+
+    // ---- Every back lens in one session, the next one started ahead (camera.LensDeck) ----
+
+    private var deck: LensDeck? = null
+    /** Its cameras by the lens's place in [lenses]. */
+    private var deckCams: Map<Int, RawCamera> = emptyMap()
+    /** Failures lately; from the second within two minutes on (or the first, if it never delivered) each lens has its own camera for a while ([pauseDeck]). */
+    private var deckFailures = 0
+    private var deckFailedMs = -1_000_000L
+    /** Not with these lenses at all. */
+    private var deckNever = false
+    private var deckPausedUntil = 0L
+    private var deckPauses = 0
+    private val deckBlocked get() = deckNever || SystemClock.elapsedRealtime() < deckPausedUntil
+
+    /**
+     * Each lens by itself for a while: 30 s the first time, then 2, 8 and at most 10 minutes. After that the next
+     * lens change, or coming back to the app, has them side by side again. (It was until the app was
+     * closed: one crash of the X14's camera service made every lens change of the next hour take 550-680 ms, 2026-12-23.)
+     */
+    private fun pauseDeck() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - deckPausedUntil > 1_800_000) deckPauses = 0
+        val ms = (30_000L shl (2 * deckPauses.coerceAtMost(3))).coerceAtMost(600_000)
+        deckPauses++
+        deckFailures = 0
+        deckPausedUntil = now + ms
+        EventLog.log("Lenses side by side: every lens by itself for ${ms / 1000} s")
+    }
+    private val deckKey = "lensDeckFailed_${Build.FINGERPRINT}"
+    /** The lens running unseen beside the one in use, and its place in [lenses]. */
+    private var warmRenderer: Renderer? = null
+    private var warmIndex = -1
+    /** When the change to a lens that isn't delivering yet was first wanted, and for which. */
+    private var goSinceMs = 0L
+    private var goIndex = -1
+    private var heldIndex = -1
+    /** The lens whose zoom the camera is at ([lenses]): the one it focuses and meters with. */
+    private var deckLead = -1
+    /** [deckZoom]'s: how fast the finger zooms, and the last it knows of it. */
+    private var pace = 0f
+    private var paceMs = 0L
+    private var paceMm = 1f
+    private var headingIn = true
+    private var headed = false
+    /** Where the lens in use was focused as the warm one was asked to; NaN: not known (a fixed focus, still looking). */
+    private var knownFocus = Float.NaN
+    private var warmSinceMs = 0L
+    private val coolDown = Runnable {
+        settleLens()
+    }
+
+    /** A finger is on the screen that zooms, or may be about to ([zoomMayStart], [dispatchTouchEvent]). */
+    private var zoomTouch = false
+    /** And for a while after it, so that the next change has nothing to start. */
+    private var zoomKeepUntil = 0L
+    private fun zoomActive() = zoomTouch || SystemClock.elapsedRealtime() < zoomKeepUntil
+
+    /**
+     * No zoom for a while: the lens in use alone. With the finger still down the one that stands by
+     * runs on beside it, its picture compared, however long it's held.
+     */
+    private fun settleLens() {
+        info.removeCallbacks(coolDown)
+        if (deck == null || !resumed) return
+        if (heldRenderer != null || blending() || photoBusy || goIndex >= 0 || glide != null || SystemClock.elapsedRealtime() - zoomMovedMs < 400) {
+            info.postDelayed(coolDown, 200)
+            return
+        }
+        val by = if (zoomActive()) standby() else null
+        if (by != null) {
+            // On its way in, the next lens that way is wanted more: outward the zoom has some way to go to the edge.
+            if (warmIndex < 0 || warmIndex != by && zoom < 1.35f) startWarm(by)
+            startSpare()
+            restOrPrepare()
+            info.postDelayed(coolDown, 300)
+            return
+        }
+        if (zoomActive() && warmRenderer != null) {
+            startSpare()
+            restOrPrepare()
+            info.postDelayed(coolDown, 300)
+            return
+        }
+        forgetReady()
+        if (warmRenderer != null || spareRenderer != null) dropWarm() else if (deckLead != lensIndex) runLenses(lensIndex)
+    }
+
+    /** The finger still down: the change compared already. Lifted: the others only stay at hand. */
+    private fun restOrPrepare() {
+        if (zoomTouch) prepareSoon() else {
+            forgetReady()
+            warmRenderer?.idle = true
+        }
+        turnFocus()
+    }
+
+    /**
+     * The logical camera focuses one lens at a time, and each stays where it was while another has its
+     * turn: so while more than one runs, they take turns, and the next one is sharp before it is seen.
+     */
+    private val focusTurn = Runnable { turnFocus() }
+    private val focusTried = HashMap<Int, Long>()
+    private var leadSinceMs = 0L
+    private var lastRun: Triple<Int, List<Int>, Boolean>? = null
+
+    private fun turnFocus() {
+        info.removeCallbacks(focusTurn)
+        if (deck == null || !resumed || warmRenderer == null || !zoomActive()) return
+        val now = SystemClock.elapsedRealtime()
+        if (!focusTurns()) {
+            // A tapped spot, a lock or focus by hand is for the lens that is seen.
+            if (!zoomTouch) {
+                zoomKeepUntil = 0L
+                info.removeCallbacks(coolDown)
+                info.post(coolDown)
+            }
+            return
+        }
+        if (now - leadSinceMs > 1300 && deckCams[deckLead]?.focusHunting == true) focusTried[deckLead] = now
+        if (heldRenderer == null && now - leadSinceMs >= 300) runLenses(lensIndex, warmIndex)
+        info.postDelayed(focusTurn, 60)
+    }
+
+    private fun focusTurns() = capture.af == AfMode.CONTINUOUS && capture.focusPoint == null
+    /** Lens [i] has focused, or tried to, not long ago. */
+    private fun focusFresh(i: Int) = SystemClock.elapsedRealtime() - maxOf(deckCams[i]?.settledAtMs ?: 0L, focusTried[i] ?: 0L) <
+        if (zoomTouch || glide != null || zooming() || goIndex >= 0) FOCUS_FRESH_MS else ZOOM_KEEP_MS + 5000 // nobody zooms: one turn is enough, the lens that is seen keeps the rest
+    private fun zooming() = SystemClock.elapsedRealtime() - zoomMovedMs < 150
+
+    /** Whose turn it is to focus, with [next] beside the lens in use. */
+    private fun leadNow(next: Int): Int {
+        if (!focusTurns()) return if (zoomTouch || zooming()) leadOf(lensIndex, next) else leadOf(next, lensIndex)
+        // A finger is on its way there.
+        if ((goIndex == next || zooming() && headingIn == lenses[next].equivFocalMm > lenses[lensIndex].equivFocalMm) && focuses(next) && !focusFresh(next)) return next
+        if (focuses(lensIndex) && (!focusFresh(lensIndex) || SystemClock.elapsedRealtime() - lensHandoverMs < 1000)) return lensIndex
+        listOf(next, spareIndex).firstOrNull { it >= 0 && focuses(it) && !focusFresh(it) }?.let { return it }
+        return if (focuses(lensIndex)) lensIndex else usualLead(next)
+    }
+    /** For a lens in use that can't focus, the widest that can: it sees most of what is shown, and it meters. */
+    private fun usualLead(next: Int) = if (focuses(lensIndex)) lensIndex else
+        listOf(next, spareIndex).filter { it >= 0 && focuses(it) }.minByOrNull { lenses[it].equivFocalMm } ?: leadOf(lensIndex, next)
+
+    override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+        val done = super.dispatchTouchEvent(e)
+        if (zoomTouch && (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL)) {
+            zoomTouch = false
+            zoomKeepUntil = SystemClock.elapsedRealtime() + ZOOM_KEEP_MS
+            info.removeCallbacks(coolDown)
+            info.postDelayed(coolDown, 700) // a change may still be on its way, or the next touch
+        }
+        return done
+    }
+
+    /**
+     * The lens that runs beside the one in use while a finger is on the zoom: the widest. Zooming in, the lens in use shows
+     * it all until the next is there; zooming out from its edge it has nothing to show, and starting
+     * the wider one then took half a second, against a tenth when it ran already (X14, 2026-12-22).
+     * The widest shows whatever a zoom out can ask for and has a fixed focus: nothing to wait for.
+     */
+    private fun standby(): Int? {
+        if (!zoomLens || lenses.getOrNull(lensIndex)?.front != false || thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE) return null
+        return lensOrder().firstOrNull { it in deckCams }?.takeIf { it != lensIndex && !focuses(it) }
+    }
+
+    /**
+     * Has the lenses at [which] deliver, the last of them in the lead ([leadOf]).
+     */
+    /**
+     * Which of the lenses at [which] the camera focuses and meters with: the last, the one a zoom
+     * heads for, so that it has focused by the time it is seen. But never one that can't focus while
+     * another one that can is seen too: its request switches autofocus off for all of them, and the
+     * X14's 1x went out of focus on the screen the moment the 0.6x beside it took the lead (2026-12-22).
+     */
+    private fun leadOf(vararg which: Int): Int = which.last().takeIf { focuses(it) } ?: which.lastOrNull { focuses(it) } ?: which.last()
+    private fun focuses(i: Int) = (deckCams[i]?.info?.minFocusDiopters ?: 0f) > 0f
+
+    private fun runLenses(vararg which: Int) {
+        val d = deck ?: return
+        val beside = heldRenderer == null && which.size > 1 && which[0] == lensIndex
+        val lead = if (beside) leadNow(which.last()) else leadOf(*which)
+        val hold = beside && !zooming() && goIndex < 0 && lead != usualLead(which.last())
+        val run = Triple(lead, (which.toList() + spareIndex).filter { it in deckCams }.distinct().sorted(), hold)
+        if (run == lastRun) return
+        lastRun = run
+        if (lead != deckLead) leadSinceMs = SystemClock.elapsedRealtime()
+        deckLead = lead
+        d.show(deckCams[lead] ?: return, run.second.mapNotNull { deckCams[it] }, hold)
+    }
+
+    /** Everything a zoom can reach, as 35 mm equivalents. */
+    internal fun zoomRangeMm(): ClosedFloatingPointRange<Float>? {
+        val cur = lenses.getOrNull(lensIndex) ?: return null
+        val all = if (cur.front || !zoomLens) listOf(cur) else lensOrder().map { lenses[it] }.filter { !it.front }
+        return all.minOf { it.equivFocalMm }..all.maxOf { it.equivFocalMm } * MAX_ZOOM
+    }
+
+    /** A finger that zooms is at this field of view. */
+    internal fun zoomToMm(mm: Float) {
+        if (!endGlide()) return
+        val cur = lenses.getOrNull(lensIndex) ?: return
+        zoomMovedMs = SystemClock.elapsedRealtime()
+        val range = if (ispSeamless != null) zoomRangeMm() else null
+        val to = if (range == null) mm else oneWay.of(mm.coerceIn(range), range.start, range.endInclusive, zoomMovedMs)
+        setZoom(to / cur.equivFocalMm)
+    }
+
+    /** Between a finger's touch and its first movement: the warm lens's picture compared already. */
+    private val prepare = object : Runnable {
+        override fun run() {
+            if (deck == null || !resumed || ready != null || warmIndex < 0) return
+            if (warmReady() && heldRenderer == null && !blending() && lenses[warmIndex].equivFocalMm < (lenses.getOrNull(lensIndex)?.equivFocalMm ?: return)) return makeReady(warmIndex)
+            if (++prepareTries < 30) info.postDelayed(this, 16)
+        }
+    }
+    private var prepareTries = 0
+
+    /** A finger is down where a zoom may start: the lens whose range is nearest starts now, unseen. */
+    internal fun zoomMayStart() {
+        oneWay.begin()
+        if (deck == null || stopping || warmingUp || !resumed) return
+        zoomTouch = true
+        startLenses()
+        prepareSoon()
+    }
+
+    /** A camera that has just come up: the other lenses too, for the first zoom. */
+    private val bringUp = Runnable {
+        if (deck != null && resumed && !stopping && !warmingUp && glide == null && !zoomTouch) {
+            zoomKeepUntil = SystemClock.elapsedRealtime() + ZOOM_KEEP_MS
+            startLenses()
+        }
+    }
+
+    private fun startLenses() {
+        val back = lensOrder().filter { it in deckCams }
+        val by = standby()
+        val next = when {
+            by == null -> if (back.first() == lensIndex) back.getOrNull(1) else back.getOrNull(back.indexOf(lensIndex) - 1)
+            // Another lens still warm from a moment ago, and some way to go to this one's edge: that will do.
+            warmIndex >= 0 && zoom >= 1.35f -> warmIndex
+            else -> by
+        }
+        next?.let { warmUp(it) }
+        startSpare()
+        turnFocus()
+        info.removeCallbacks(coolDown)
+        info.postDelayed(coolDown, 300)
+    }
+
+    // ---- A tap on a lens: the zoom goes there as a finger would take it ----
+
+    private class Glide(val target: Int, val toMm: Float) {
+        val askedMs = SystemClock.elapsedRealtime()
+        var fromMm = 0f
+        var startMs = 0L
+        var ms = 0f
+        /** The lens that has taken over before the zoom reached its range ([Renderer.under]). */
+        var under = -1
+    }
+    private var glide: Glide? = null
+
+    /** A finger takes the zoom over; not in the third of a second in which one lens's picture lies within the other's. */
+    private fun endGlide(): Boolean {
+        if (glide?.let { it.under >= 0 } == true) return false
+        glide = null
+        return true
+    }
+
+    /**
+     * Zooms to lens [index]'s own field of view the way a slide does. First it waits, a second at most, for the
+     * lenses on the way to deliver, to have focused and to be compared; then each takes over while the zoom moves:
+     * inward a little before its range begins, if the margin it has for stabilization fills the frame by then.
+     * False: no lenses side by side here.
+     */
+    internal fun glideTo(index: Int): Boolean {
+        if (deck == null || deckBlocked || retryPending || index !in deckCams || stopping || !resumed || !zoomLens || lenses.getOrNull(lensIndex) == null) return false
+        if (!endGlide()) return true
+        glide = Glide(index, lenses[index].equivFocalMm)
+        zoomKeepUntil = SystemClock.elapsedRealtime() + ZOOM_KEEP_MS
+        info.removeCallbacks(lensChangeDue)
+        goIndex = -1
+        info.removeCallbacks(glideStep)
+        glideStep.run()
+        return true
+    }
+
+    /** [next] could take over now: its picture has been laid on the one in use. */
+    private fun compared(next: Int): Boolean {
+        val w = warmRenderer ?: return false
+        return warmIndex == next && ready?.index == next && w.blendReady && (w.matchTries >= 1 && w.lensMatch != null || w.matchTries >= 2)
+    }
+
+    /** Gets [next] ready to take over: running, and compared; [early]: from [GLIDE_EARLY] of its range on. */
+    private fun glideReady(next: Int, early: Boolean) {
+        if (heldRenderer != null || blending()) return
+        if (warmIndex != next || warmRenderer?.idle == true) warmUp(next)
+        if (warmIndex != next || !warmReady()) return
+        val r = ready
+        if (r != null && r.index == next && r.early == early) return
+        forgetReady()
+        makeReady(next, early)
+    }
+
+    private val glideStep = Runnable { glideOn() }
+    private fun glideOn() {
+        val g = glide ?: return
+        val cur = lenses.getOrNull(lensIndex)
+        if (deck == null || !resumed || cur == null || g.target !in deckCams) {
+            glide = null
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        zoomKeepUntil = now + ZOOM_KEEP_MS
+        val back = lensOrder().filter { it in deckCams }
+        val pos = back.indexOf(lensIndex)
+        val end = back.indexOf(g.target)
+        val inward = end > pos
+        val next = if (end == pos) null else back[if (inward) pos + 1 else pos - 1]
+        if (g.startMs == 0L) {
+            if (next != null) {
+                glideReady(next, inward)
+                startSpare()
+                turnFocus()
+                val way = if (inward) back.subList(pos + 1, end + 1) else back.subList(end, pos)
+                val set = compared(next) && way.all { !focuses(it) || !focusTurns() || focusFresh(it) }
+                if (!set && now - g.askedMs < GLIDE_WAIT_MS) {
+                    info.postOnAnimation(glideStep)
+                    return
+                }
+            }
+            g.fromMm = cur.equivFocalMm * zoomWish
+            g.startMs = now
+            g.ms = 450f + 350f * abs(kotlin.math.log2(g.toMm / g.fromMm))
+            // Outward from this lens's edge the next one shows it all already: they change while the picture stands, and then it zooms.
+            if (next != null && !inward && zoomWish < 1.1f && compared(next) && deckSwitch(next, g.fromMm)) {
+                g.startMs = now + 130
+                info.postOnAnimation(glideStep)
+                return
+            }
+        }
+        zoomMovedMs = now
+        val t = ((now - g.startMs) / g.ms).coerceIn(0f, 1f)
+        val s = t * t * (3f - 2f * t)
+        val mm = if (t >= 1f) g.toMm else g.fromMm * kotlin.math.exp(kotlin.math.ln(g.toMm / g.fromMm) * s)
+        if (g.under == lensIndex && mm < cur.equivFocalMm * 0.999f) {
+            renderer?.zoomTarget = mm / cur.equivFocalMm
+            info.postOnAnimation(glideStep)
+            return
+        }
+        g.under = -1
+        if (next != null && inward) {
+            glideReady(next, true)
+            val edge = lenses[next].equivFocalMm
+            if (mm >= edge * maxOf(GLIDE_EARLY, warmRenderer?.leastZoom ?: 1f) && mm < edge * 0.995f && ready?.early == true && compared(next) && warmFocused() && deckSwitch(next, mm, under = true)) {
+                g.under = next
+                info.postOnAnimation(glideStep)
+                return
+            }
+        }
+        setZoom(mm / cur.equivFocalMm)
+        if (t >= 1f) {
+            // Arrived: nothing goes on from here, or the next lens out would take over for a moment (X14, 2026-12-22).
+            glide = null
+            pace = 0f
+        } else info.postOnAnimation(glideStep)
+    }
+
+    private fun prepareSoon() {
+        prepareTries = 0
+        info.removeCallbacks(prepare)
+        prepare.run()
+    }
+
+    private fun wantDeck(): Boolean {
+        val l = lenses.getOrNull(lensIndex) ?: return false
+        return !photo && !deckBlocked && deckOff != true && sessionVariant == 0 && pendingHandover == null && !wantIsp() && seamlessFor(l) != null && prefs.getInt(deckKey, 0) < 2
+    }
+
+    /** The lens in use as one of a deck's cameras; null where there is to be none. */
+    private fun setupDeck(): RawCamera? {
+        if (!wantDeck()) return null
+        val lz = seamlessFor(lenses[lensIndex]) ?: return null
+        val back = lensOrder().filter { !lenses[it].front }
+        val raws = back.mapNotNull { i -> lz.rawLens(this, lenses[i])?.let { i to it } }
+        if (raws.size < 2 || raws.none { it.first == lensIndex }) {
+            EventLog.log("Lenses side by side: not here (${raws.size} of ${back.size} lenses)")
+            deckNever = true
+            return null
+        }
+        lateinit var d: LensDeck
+        val made = ArrayList<Pair<Int, RawCamera>>()
+        return try {
+            d = LensDeck(this, cameraHandler, lz.id) { reason -> runOnUiThread { if (deck === d) camera?.let { onCameraFailure(it, reason) } } }
+            raws.forEach { (i, l) -> made += i to RawCamera(this, cameraHandler, l, 0, deck = d) {} }
+            d.cams = made.map { it.second }
+            deck = d
+            deckCams = made.toMap()
+            deckLead = lensIndex
+            lastRun = null
+            focusTried.clear()
+            deckCams[lensIndex]
+        } catch (e: Exception) {
+            EventLog.log("Lenses side by side: couldn't be set up", e)
+            made.forEach { runCatching { it.second.releaseReader() } }
+            deckNever = true
+            null
+        }
+    }
+
+    /** Starts lens [index] unseen beside the one in use (or keeps it running, if it does already). */
+    private fun warmUp(index: Int) {
+        val d = deck ?: return
+        val cam = deckCams[index] ?: return
+        val cur = camera ?: return
+        info.removeCallbacks(coolDown)
+        info.postDelayed(coolDown, WARM_MS)
+        if (index == warmIndex) {
+            warmRenderer?.idle = false
+            if (!blending()) {
+                noteKnownFocus(cur)
+                runLenses(lensIndex, index)
+            }
+            return
+        }
+        if (index == lensIndex || heldRenderer != null || !resumed || blending()) return
+        startWarm(index)
+        info.postDelayed(coolDown, WARM_MS)
+    }
+
+    /** Lens [index] runs from now on, unseen, in place of any other that did: with all three running that one steps back, and nothing has to start. */
+    private fun startWarm(index: Int) {
+        val cam = deckCams[index] ?: return
+        val cur = camera ?: return
+        val spare = spareRenderer
+        if (spare != null && index == spareIndex) {
+            forgetReady()
+            spareRenderer = warmRenderer
+            spareIndex = if (warmRenderer != null) warmIndex else -1
+            spareRenderer?.idle = true
+            noteKnownFocus(cur)
+            spare.idle = false
+            dressWarm(spare)
+            warmRenderer = spare
+            warmIndex = index
+            runLenses(lensIndex, index)
+            return
+        }
+        dropWarm()
+        noteKnownFocus(cur)
+        warmSinceMs = SystemClock.elapsedRealtime()
+        val r = makeRenderer(cam, lenses[index].key)
+        r.stab.lensFollows = index != longestDeckLens()
+        dressWarm(r)
+        warmRenderer = r
+        warmIndex = index
+        cam.prepare(capture)
+        runLenses(lensIndex, index)
+    }
+
+    /**
+     * The third lens, running beside the other two while a finger is on the zoom: whichever way it
+     * goes, the next lens is there. Whether the phone streams RAW from three at once it hasn't been asked
+     * before: until it has shown it does, not in a clip, and once it has failed to, never again ([trioKey]).
+     */
+    private var spareRenderer: Renderer? = null
+    private var spareIndex = -1
+    private val trioKey = "threeLenses_${Build.FINGERPRINT}"
+    /** What each lens had delivered when all three started, for what came of it. */
+    private var trioFrom: List<Triple<String, Renderer, Int>> = emptyList()
+    private var trioSinceMs = 0L
+
+    private fun startSpare() {
+        val state = prefs.getInt(trioKey, 0)
+        val warm = warmRenderer ?: return
+        val shown = renderer ?: return
+        if (spareRenderer != null || !zoomActive() || state == TRIO_FAILS || state != TRIO_WORKS && recorder != null || heldRenderer != null || blending() ||
+            photoBusy || thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE) return
+        val index = lensOrder().firstOrNull { it in deckCams && it != lensIndex && it != warmIndex } ?: return
+        val cam = deckCams[index] ?: return
+        val r = makeRenderer(cam, lenses[index].key)
+        r.stab.lensFollows = index != longestDeckLens()
+        dressWarm(r)
+        r.idle = true
+        spareRenderer = r
+        spareIndex = index
+        cam.prepare(capture)
+        trioSinceMs = SystemClock.elapsedRealtime()
+        trioFrom = listOf(Triple(lenses[lensIndex].label, shown, shown.landed), Triple(lenses[warmIndex].label, warm, warm.landed), Triple(lenses[index].label, r, 0))
+        runLenses(lensIndex, warmIndex)
+        info.removeCallbacks(judgeTrio)
+        info.postDelayed(judgeTrio, 2000)
+    }
+
+    /** All three have run together for a while: do they? */
+    private val judgeTrio = Runnable { noteTrio() }
+    private fun noteTrio() {
+        info.removeCallbacks(judgeTrio)
+        val from = trioFrom
+        if (from.isEmpty()) return
+        trioFrom = emptyList()
+        val s = (SystemClock.elapsedRealtime() - trioSinceMs) / 1000f
+        if (s < 1.2f) return // starting takes a part of that
+        val rates = from.map { (_, r, n) -> (r.landed - n) / s }
+        EventLog.log("Three lenses at once for %.1f s: ".format(java.util.Locale.US, s) + from.indices.joinToString { "%s %.0f".format(java.util.Locale.US, from[it].first, rates[it]) } + " frames a second")
+        val fails = rates.any { it == 0f } || rates[0] < 12f
+        if (fails) {
+            EventLog.log("Three lenses at once: not on this phone, two from here on")
+            prefs.edit().putInt(trioKey, TRIO_FAILS).apply()
+            dropSpare()
+        } else if (rates.min() >= 20f) prefs.edit().putInt(trioKey, TRIO_WORKS).apply()
+    }
+
+    private fun dropSpare(request: Boolean = true) {
+        noteTrio()
+        val r = spareRenderer ?: return
+        val cam = deckCams[spareIndex]
+        spareRenderer = null
+        spareIndex = -1
+        cam?.onResult = null
+        cam?.reader?.setOnImageAvailableListener(null, null)
+        if (request && camera != null) if (warmIndex >= 0) runLenses(lensIndex, warmIndex) else runLenses(lensIndex)
+        Thread { r.release() }.start()
+    }
+
+    /** The look as it is now, so that it's baked by the time the lens is shown. */
+    private fun dressWarm(r: Renderer) {
+        r.stab.strength = stabCrop()
+        r.superpixel = effectiveSuperpixel()
+        val shown = renderer
+        renderer = r
+        try {
+            applyTone()
+            applyLookAdjust()
+        } finally {
+            renderer = shown
+        }
+        r.profile = profile
+        r.lutInput = shown?.lutInput
+        r.setLut(viewLut)
+    }
+
+    private fun noteKnownFocus(cam: RawCamera) {
+        knownFocus = if (cam.info.minFocusDiopters > 0f && SystemClock.elapsedRealtime() - cam.sharpAtMs < FOCUS_FRESH_MS) cam.sharpAt else Float.NaN
+    }
+
+    private fun longestDeckLens() = deckCams.keys.maxByOrNull { lenses[it].equivFocalMm }
+
+    /** One lens's picture is going over into the other's. */
+    private fun blending() = SystemClock.elapsedRealtime() - lensHandoverMs < Renderer.BLEND_S * 1000 + 500 && renderer?.blendReady == true
+
+    /** A change to the warm lens is being made ready: the old lens draws for the new one, which compares the pictures. */
+    private class Ready(val index: Int, val atZoom: Float, val early: Boolean) { val sinceMs = SystemClock.elapsedRealtime() }
+    private var ready: Ready? = null
+
+    private fun makeReady(index: Int, early: Boolean = false) {
+        val old = renderer ?: return
+        val new = warmRenderer ?: return
+        val ratio = lenses[lensIndex].equivFocalMm / lenses[index].equivFocalMm
+        // Often made before the zoom gets there: then of what both will show as it does. Inward that's from the new lens's edge on, outward all the old one has.
+        // Early: more than the new one can show, for around it; what both show is compared.
+        // Always a little more than is needed: the edge of the old picture isn't to be seen.
+        val from = maxOf(1f, if (ratio > 1f) old.stab.zoom * 0.92f else
+            maxOf(old.stab.zoom * 0.92f, maxOf(old.shownZoom, new.stab.zoom / ratio * (if (early) GLIDE_EARLY else 1f)) * 0.93f))
+        val at = maxOf(from * ratio, new.stab.zoom)
+        val share = from * ratio / at
+        val r = Ready(index, at, early)
+        ready = r
+        new.jumpZoom((old.zoom * ratio).coerceIn(1f, 16f))
+        old.stab.tiedTo = null
+        new.stab.tiedTo = old.stab
+        val (w, h) = if (recorder != null) 2048 to 1536 else 1440 to 1080
+        new.openBlend(w, h, withLog = recorder != null && !(bakeLut || simple), atZoom = r.atZoom, share = share) { surfaces -> old.feed(surfaces, from, w, h) }
+    }
+
+    /** How the pictures of lenses [from] and [to] mostly lie to each other, seen at [zoom] of [to]: kept from change to change. */
+    private fun usualKey(from: Int, to: Int) = "lensApart:${lenses[from].key}>${lenses[to].key}"
+    private fun usualOffset(from: Int, to: Int, zoom: Float): com.authrec.stab.LensMatch.Offset? =
+        prefs.getString(usualKey(from, to), null)?.split(' ')?.mapNotNull { it.toFloatOrNull() }?.takeIf { it.size == 3 }
+            ?.let { (x, y, s) -> com.authrec.stab.LensMatch.Offset(x * zoom, y * zoom, s, 0f) }
+    private fun learnOffset(from: Int, to: Int, zoom: Float, m: com.authrec.stab.LensMatch.Offset) {
+        // What is usual, not a hand that moved or something held before the lens.
+        if (m.score < 0.6f || abs(m.dx) > 0.08f || abs(m.dy) > 0.08f) return
+        val was = usualOffset(from, to, 1f)
+        fun mix(old: Float?, new: Float) = if (old == null) new else old + (new - old) * 0.25f
+        prefs.edit().putString(usualKey(from, to), "${mix(was?.dx, m.dx / zoom)} ${mix(was?.dy, m.dy / zoom)} ${mix(was?.scale, m.scale)}").apply()
+    }
+
+    private fun forgetReady() {
+        if (ready == null) return
+        ready = null
+        renderer?.feed(null)
+        warmRenderer?.cancelBlend()
+        warmRenderer?.stab?.tiedTo = null
+    }
+
+    /** Where the lens at [index] is focused, for the event log. */
+    private fun focusNote(index: Int): String {
+        val m = deckCams[index]?.latestMeta ?: return "no result"
+        if ((deckCams[index]?.info?.minFocusDiopters ?: 0f) <= 0f) return "fixed focus"
+        return "focus at %.2f dpt, AF state %d%s".format(java.util.Locale.US, m.focusDiopters, m.afState, if (m.lensMoving) ", moving" else "")
+    }
+
+    /** The warm lens has found its focus, or can't. */
+    private fun warmFocused(): Boolean {
+        val cam = deckCams[warmIndex] ?: return true
+        if (cam.info.minFocusDiopters <= 0f || capture.af == AfMode.MANUAL || capture.af == AfMode.SOFTWARE) return true
+        // Where the other lens was sharp this one is too: no need to hear its autofocus say so. The longer, the more exactly.
+        if (!knownFocus.isNaN() && cam.focusNear(knownFocus, (12f / lenses[warmIndex].equivFocalMm).coerceIn(0.1f, 0.4f))) return true
+        if (cam.focusSettledMs() >= 100) return true
+        // It had its turn a moment ago; or it's all but there, and the rest happens under the old picture.
+        return SystemClock.elapsedRealtime() - cam.sharpAtMs < FOCUS_FRESH_MS && !cam.focusHunting || cam.focusClosing
+    }
+
+    private fun dropWarm() {
+        forgetReady()
+        info.removeCallbacks(coolDown)
+        dropSpare(request = warmRenderer == null)
+        val r = warmRenderer ?: return
+        val cam = deckCams[warmIndex]
+        warmRenderer = null
+        warmIndex = -1
+        cam?.onResult = null
+        cam?.reader?.setOnImageAvailableListener(null, null)
+        val cur = camera
+        if (cur != null) {
+            if (heldRenderer != null) runLenses(heldIndex, lensIndex) else runLenses(lensIndex)
+        }
+        Thread { r.release() }.start()
+    }
+
+    private fun warmReady() = warmRenderer?.let { it.frameCounter >= 4 && SystemClock.elapsedRealtime() - it.lastFrameMs < 150 } == true
+
+    /** Looks at the zoom again shortly: the lens it wants isn't delivering yet. */
+    private fun lookAgain(ms: Long) {
+        info.removeCallbacks(lensChangeDue)
+        info.postDelayed(lensChangeDue, ms)
+    }
+
+    /**
+     * The zoom asks for a field of view of [mm]: the lens for it takes over as soon as it delivers,
+     * and until then the one in use goes on, enlarged. While a finger zooms, the next lens that way is
+     * started ahead and its picture compared, so that it can take over as the zoom gets there. True:
+     * another lens has just taken over.
+     */
+    private fun deckZoom(mm: Float): Boolean {
+        // The camera is being brought back: nothing to go to yet, and no time to count against a lens.
+        if (retryPending) {
+            goIndex = -1
+            lookAgain(200)
+            return false
+        }
+        val cur = lenses[lensIndex]
+        val back = lensOrder().filter { it in deckCams }
+        val fitting = back.lastOrNull { lenses[it].equivFocalMm <= mm * 1.002f } ?: back.first()
+        val pos = back.indexOf(lensIndex)
+        val now = SystemClock.elapsedRealtime()
+        // Which way: against what is shown, as a new slide's first step has no other to go by.
+        val shown = cur.equivFocalMm * zoomWish
+        if (now - zoomMovedMs < 30) {
+            if (now - paceMs > 250) headed = false
+            if (abs(mm / shown - 1f) > 0.0005f) {
+                headingIn = mm > shown
+                headed = true
+            }
+        }
+        // How fast a finger zooms, in doublings a second (out: negative).
+        if (now - zoomMovedMs < 30 && (mm != paceMm || now - paceMs > 50)) {
+            val dt = (now - paceMs) / 1000f
+            if (dt > 0.25f) pace = 0f
+            else if (dt > 0.001f) pace += (kotlin.math.log2(mm / paceMm) / dt - pace) * minOf(1f, dt / 0.08f)
+            paceMs = now
+            paceMm = mm
+        }
+        val outward = pace < -0.15f && now - zoomMovedMs < 450
+        var best = fitting
+        val shorter = back.getOrNull(pos - 1)
+        if (outward && shorter != null && fitting == lensIndex) {
+            // Zooming out, the wider lens takes over a touch before this one's edge: past it this lens has nothing to
+            // give to the blend. Not much before, or a zoom that stops short of the edge would go there and back; a tap's is known to go on.
+            if (now - zoomMovedMs < 100 && kotlin.math.log2(mm / cur.equivFocalMm) <
+                (if (glide != null) minOf(0.5f, -pace * 0.3f) else minOf(0.25f, -pace * 0.18f))) best = shorter
+        } else if (outward && lenses[fitting].equivFocalMm > cur.equivFocalMm) {
+            // The wider one took over early: not back again while the zoom goes on outward.
+            lookAgain(460)
+            return false
+        }
+        // Out from the longest: the widest stands by and shows it at once, the one between takes over when it's there. Not if that's as ready, or a quick slide passes it anyway.
+        if (back.indexOf(best) in 1 until pos) {
+            val there = warmIndex == best && warmReady() && warmFocused()
+            val past = outward && pace < -1.5f && ready == null && kotlin.math.log2(mm / lenses[best].equivFocalMm) < -pace * 0.4f
+            if (!there && (past || warmIndex == back.first() && warmReady())) best = back.first()
+        }
+        // A quick slide in that has overtaken the lens it started: that one first, it's there already.
+        if (back.indexOf(warmIndex) in pos + 1 until back.indexOf(best) && warmReady() && warmFocused()) best = warmIndex
+        // A tap's zoom has a lens to end on: none past it, and none back.
+        glide?.let { g -> back.indexOf(g.target).let { end -> best = back[back.indexOf(best).coerceIn(minOf(pos, end), maxOf(pos, end))] } }
+        val away = lenses[best].equivFocalMm > cur.equivFocalMm || best != fitting || mm < cur.equivFocalMm * 0.98f
+        if (best == lensIndex || !away) {
+            goIndex = -1
+            // Outward with little time left to this lens's edge: the widest, if it stands by, not another that would have to start.
+            // One that runs already needs less of it.
+            val needs = if (pos > 0 && back[pos - 1] == spareIndex) 0.08f - pace * 0.35f else 0.15f - pace * 0.8f
+            val soon = !headingIn && warmIndex == back.first() && kotlin.math.log2(mm / cur.equivFocalMm) < needs
+            val next = if (soon && pos > 0) back.first() else back.getOrNull(if (headingIn) pos + 1 else pos - 1)
+            if (next != null && headed && now - zoomMovedMs < 100) warmUp(next)
+            // Less than a doubling to go: everything but the change itself is done now.
+            val close = next != null && abs(kotlin.math.log2(mm / (if (headingIn) lenses[next] else cur).equivFocalMm)) < 0.9f
+            if (close && now - zoomMovedMs < 700 && heldRenderer == null && !blending()) {
+                if (ready == null && warmIndex == next && warmReady()) makeReady(warmIndex)
+                lookAgain(40)
+            } else if (ready != null && glide == null) forgetReady()
+            return false
+        }
+        if (heldRenderer != null || blending()) { lookAgain(30); return false }
+        warmUp(best)
+        if (goIndex != best) { goIndex = best; goSinceMs = now }
+        val waited = now - goSinceMs
+        if (warmReady() && warmIndex == best) {
+            // Zooming in, this lens shows it all until the next one is sharp; zooming out there is less to wait with.
+            val closer = lenses[best].equivFocalMm > cur.equivFocalMm
+            if (!warmFocused() && waited < (if (closer) 900 else 150)) { lookAgain(20); return false }
+            val r = ready ?: run { makeReady(best); lookAgain(15); return false }
+            // Once will do, it goes on during the blend; a scene with nothing to see in it isn't waited for.
+            val w = warmRenderer
+            val compared = w != null && w.blendReady && (w.matchTries >= 1 && w.lensMatch != null || w.matchTries >= (if (prefs.contains(usualKey(lensIndex, best))) 2 else 3))
+            if (!compared && now - r.sinceMs < (if (closer) 350 else 200)) { lookAgain(12); return false }
+            if (!deckSwitch(best, mm)) return false
+            // On to where the zoom is by now, if that's another lens's range.
+            if (best != fitting) lookAgain(if (outward) 500 else 60)
+            return true
+        }
+        // The lens in use has to deliver for the wait to say anything of the other one (else the watchdog sees to it).
+        if (now - (renderer?.lastFrameMs ?: 0L) > 500) goSinceMs = now
+        else if (waited > 3000) {
+            EventLog.log("Lenses side by side: ${lenses[best].label} gave no picture for 3 s")
+            goIndex = -1
+            if (recorder != null) return false // the clip stays on its lens; the next zoom asks again
+            pauseDeck()
+            switchLens(best)
+            return true
+        }
+        lookAgain(30)
+        return false
+    }
+
+    /** The warm lens [index] becomes the one in use, at a field of view of [mm]; the one before stays on the screen until its first frames are drawn. */
+    private fun deckSwitch(index: Int, mm: Float, under: Boolean = false): Boolean {
+        val old = renderer ?: return false
+        val new = warmRenderer ?: return false
+        val cam = deckCams[index] ?: return false
+        val oldMm = lenses[lensIndex].equivFocalMm
+        val newMm = lenses[index].equivFocalMm
+        // A clip goes over to the new lens as it does for any lens change: here only frames apart.
+        val clip = if (recorder != null) old.detachRecording() ?: return false.also { lookAgain(60) } else null
+        val waited = SystemClock.elapsedRealtime() - goSinceMs
+        val made = ready
+        ready = null
+        goIndex = -1
+        softAf?.cancel()
+        rememberAutoGain()
+        // The two change places: the lens left behind runs on unseen, drawing for the blend, and a while longer: a zoom often turns back.
+        old.letGo(copy = false)
+        val oldIndex = lensIndex
+        warmRenderer = old
+        warmIndex = oldIndex
+        info.removeCallbacks(coolDown)
+        info.postDelayed(coolDown, 900)
+        lensHandoverMs = SystemClock.elapsedRealtime()
+        lensIndex = index
+        rendererLens = lenses[index].key
+        prefs.edit().putString("lens", lenses[index].key).apply()
+        zoomWish = (mm / newMm).coerceIn(0.5f, MAX_ZOOM)
+        zoom = zoomWish.coerceAtLeast(1f)
+        // It starts at the field of view on the screen and zooms on from there.
+        new.under = under
+        new.jumpZoom((oldMm * old.zoom / newMm).coerceIn(if (under) 0.4f else 1f, 16f))
+        new.zoomTarget = if (under) mm / newMm else zoom
+        camera = cam
+        renderer = new
+        evoSensorEv = 0f
+        cam.prepare(capture)
+        // From here on it's this one that has to be in focus.
+        new.idle = false
+        val gently = focuses(index) && cam.focusSettledMs() == 0L && SystemClock.elapsedRealtime() - cam.sharpAtMs > FOCUS_FRESH_MS
+        val sharpMs = SystemClock.elapsedRealtime() - cam.sharpAtMs
+        runLenses(index, oldIndex)
+        new.stab.tiedTo = null
+        new.stab.follow(old.stab)
+        old.stab.tiedTo = new.stab
+        new.stab.lensFollows = index != longestDeckLens()
+        // Whatever was set since it was started.
+        new.profile = profile
+        new.cleanup = cleanup
+        new.nrFast = nrFast
+        applyStab()
+        applyPhotoFinish()
+        applyTone()
+        applyLookAdjust()
+        applyWbShift()
+        applyExposure()
+        new.glassRects = glassRects
+        applyAspect()
+        applyView()
+        resetFocusForLens()
+        cam.update(capture)
+        clip?.let { h ->
+            new.resumeRecording(h) { err ->
+                runOnUiThread {
+                    lastResult = "Encoder surface failed: $err"
+                    stopRecording()
+                }
+            }
+        }
+        attachSurface()
+        val atZoom = made?.atZoom ?: 1f
+        val m = new.lensMatch
+        val usual = usualOffset(oldIndex, index, atZoom)
+        m?.let { learnOffset(oldIndex, index, atZoom, it) }
+        new.startBlend(usual, gently) { how ->
+            old.feed(null)
+            EventLog.log("Lens change to ${lenses.getOrNull(index)?.label}: $how")
+        }
+        EventLog.log("Lens change to ${lenses[index].label}: both running${if (clip != null) ", in the clip" else ""}, waited $waited ms for it, the finger moved ${lensHandoverMs - zoomMovedMs} ms ago, started ${lensHandoverMs - warmSinceMs} ms ago, beside a focus at ${"%.2f".format(java.util.Locale.US, knownFocus)} dpt (${made?.let { SystemClock.elapsedRealtime() - it.sinceMs }} ms of them comparing, ${new.matchTries} times); pictures " +
+            (if (m == null) "not alike enough to compare${if (usual != null) ", laid as usual" else ""}" else "%.1f %% / %.1f %% apart, size ×%.2f (alike %.2f)".format(java.util.Locale.US, m.dx * 100, m.dy * 100, m.scale, m.score)) +
+            ", ${focusNote(index)}" + (if (!focuses(index)) "" else if (sharpMs < 60_000) ", sharp $sharpMs ms ago" else ", not known sharp") + (if (gently) ", gently" else "") + if (glide == null) "" else ", tapped, after ${glide?.let { it.startMs - it.askedMs }} ms" + if (under) ", early at %.2f".format(java.util.Locale.US, mm / newMm) else "")
+        info.postDelayed({ if (lensIndex == index && deck != null) EventLog.log("${lenses[index].label} 1.5 s later: ${focusNote(index)}") }, 1500)
+        updateUi()
+        ui.onZoom()
+        return true
+    }
+
+    private fun setupPipeline() {
+        if (camera != null || ispCamera != null || stage != null) return
+        if (wantIsp() && setupIspPipeline()) return
+        lateinit var cam: RawCamera
+        cam = try {
+            if (SystemClock.elapsedRealtime() < debugGoneUntilMs) throw IllegalArgumentException("unknown device (camgone test)")
+            setupDeck() ?: RawCamera(this, cameraHandler, lenses.getOrNull(lensIndex), sessionVariant, inClip = pendingHandover != null) { reason ->
+                runOnUiThread { onCameraFailure(cam, reason) }
+            }
+        } catch (e: Exception) {
+            EventLog.log("Camera unavailable for lens ${lenses.getOrNull(lensIndex)?.key}", e)
+            cameraNotThere(e.message ?: e.javaClass.simpleName)
+            return
+        }
+        val r = makeRenderer(cam, lenses.getOrNull(lensIndex)?.key)
+        // A new renderer's EVO starts from nothing: so does what it had asked of the sensor.
+        evoSensorEv = 0f
+        rendererLens = lenses.getOrNull(lensIndex)?.key
+        r.jumpZoom(zoom)
         camera = cam
         renderer = r
+        r.stab.lensFollows = deck != null && lensIndex != longestDeckLens()
+        applyStab()
         applyPhotoFinish()
         // After the swap: these write to the current renderer (exposure was lost on lens switches
         // when it ran before it, e.g. Manual's digital EV).
@@ -2989,6 +4059,7 @@ class CameraActivity : Activity() {
             ((cam.info.sensorOrientation - displayDeg + 360) % 360) / 90
         }
         r.mirror = mirrored()
+        if (heldRenderer != null) return // its turn comes with [showNewLens]
         r.attachSurface(holder.surface, w, h, displayQuarterTurns)
     }
 
@@ -3117,15 +4188,19 @@ class CameraActivity : Activity() {
         applyView()
         updateUi()
         resumed = true
+        applyStab()
         info.removeCallbacks(asleep)
         val early = awake
         awake = false
         if (pendingScan) findLensesThenStart(forceScan = true) else {
             // (Open already, on the way back from the gallery: [wake]. A RAW camera takes a second call for nothing.)
-            camera?.open(capture)
+            // The lenses side by side again after a failure's pause: now, while nothing is on the screen.
+            if (!early && camera != null && deck == null && wantDeck() && !ispRunning && !scanning) restartPipeline() else camera?.open(capture)
             if (!early || ispCamera?.wanted != true) openIsp()
         }
         if (early) EventLog.log("Camera started %d ms before the screen was back".format(SystemClock.elapsedRealtime() - wokenMs))
+        info.removeCallbacks(bringUp)
+        info.postDelayed(bringUp, 1500)
         // Once per phone and firmware, when the camera has settled (see RecordingCheck).
         if (recordingLimits == null) info.postDelayed({ startRecordingCheck() }, 5000)
     }
@@ -3190,6 +4265,13 @@ class CameraActivity : Activity() {
 
     override fun onPause() {
         resumed = false
+        zoomTouch = false
+        zoomKeepUntil = 0L
+        glide = null
+        info.removeCallbacks(bringUp)
+        info.removeCallbacks(lensChangeDue)
+        if (heldRenderer != null) showNewLens()
+        dropWarm()
         rememberAutoGain()
         runCatching { unregisterReceiver(batteryReceiver) }
         getSystemService(PowerManager::class.java).removeThermalStatusListener(thermalListener)
@@ -3203,6 +4285,7 @@ class CameraActivity : Activity() {
         retryPending = false
         camera?.close()
         ispCamera?.close()
+        gyro.stop() // after the clip's last frames
         savePrefs()
         super.onPause()
     }
@@ -3211,6 +4294,9 @@ class CameraActivity : Activity() {
         info.removeCallbacks(asleep)
         if (current?.get() === this) current = null
         getSystemService(android.hardware.camera2.CameraManager::class.java).unregisterAvailabilityCallback(availabilityCallback)
+        dropHeld()
+        warmRenderer?.release()
+        spareRenderer?.release()
         renderer?.release()
         stage?.release()
         camera?.release()
@@ -3639,7 +4725,15 @@ class CameraActivity : Activity() {
         recorder = null
         stopping = true
         updateUi()
+        val ispTiming = ispCamera?.timing()
+        val ispSkips = ispCamera?.takeIf { ispSeamless != null && it.skipsFrames() }?.openId
         stopFrames { timing ->
+            runOnUiThread { giveIspExposureBack() }
+            ispTiming?.let { EventLog.log(it) }
+            if (ispSkips != null) {
+                EventLog.log("ISP camera $ispSkips leaves out frames: another with the same lenses from the next start on, if there is one")
+                prefs.edit().putStringSet(ISP_SKIPS, prefs.getStringSet(ISP_SKIPS, emptySet())!! + ispSkips).apply()
+            }
             if (!cancelled) timing?.let { EventLog.log(it) }
             rec.stop { result ->
                 if (cancelled) {
@@ -3708,12 +4802,33 @@ class CameraActivity : Activity() {
         else -> (l.physicalId ?: l.openId) to 1f
     }
 
+    private var logicalZoom: LogicalZoom? = null
+    private var logicalZoomFor: List<String>? = null
+    /** It failed in this session: the lenses one by one from here on. */
+    private var logicalZoomFailed = false
+    /** What the running ISP source zooms with; null: one lens, enlarged. */
+    private var ispSeamless: LogicalZoom? = null
+
+    /** The camera that zooms from [l] through the other lenses without a break, if the phone has one and the setting wants it. */
+    private fun seamlessFor(l: Lens?): LogicalZoom? {
+        if (l == null || l.front || !zoomLens || logicalZoomFailed || android.os.Build.VERSION.SDK_INT < 33) return null
+        val keys = lenses.map { it.key }
+        if (keys != logicalZoomFor) {
+            logicalZoomFor = keys
+            logicalZoom = runCatching { LogicalZoom.find(this, lenses) }.onFailure { EventLog.log("Looking for a logical camera failed", it) }.getOrNull()
+        }
+        return logicalZoom?.takeIf { it.covers(l) }
+    }
+
+    /** The ISP source is zooming through the lenses without a break (for the settings' note). */
+    internal val ispZoomsThrough get() = ispSeamless != null
+
     /** Whether the current lens has 10-bit HLG video at all (API 33+, and the camera lists it). */
     internal fun ispOffered(): Boolean {
         val l = lenses.getOrNull(lensIndex) ?: return false
         if (l.key != ispOfferedKey) {
             ispOfferedKey = l.key
-            ispOfferedValue = ispRoute(l)?.let { IspCamera.offersHlg10(this, it.first) } == true
+            ispOfferedValue = seamlessFor(l) != null || ispRoute(l)?.let { IspCamera.offersHlg10(this, it.first) } == true
         }
         return ispOfferedValue
     }
@@ -3740,9 +4855,12 @@ class CameraActivity : Activity() {
      * How much of the phone's own video look the ISP source keeps (owner, 1.0.0: "super saturated
      * and sharpened"): Natural turns its sharpening off, its noise reduction to the least and its
      * colour boost down ([IspCamera.naturalModes]); Clean is Natural with the phone's full
-     * noise reduction; Phone's own leaves the camera's defaults.
+     * noise reduction; Phone + log leaves the camera's defaults. All three are turned into log for the look.
+     * Native isn't: the phone's plain Rec.709 video as it comes, no log, no look.
      */
-    internal enum class IspLook(val label: String) { NATURAL("Natural"), CLEAN("Clean"), PHONE("Phone's own") }
+    internal enum class IspLook(val label: String) { NATIVE("Native"), NATURAL("Natural"), CLEAN("Clean"), PHONE("Phone + log") }
+    /** What is shown and recorded is the phone's own picture: looks, log and eDR have no part in it. */
+    internal val ispNative get() = ispRunning && ispLook == IspLook.NATIVE
     internal var ispLook = IspLook.NATURAL
         private set
 
@@ -3750,37 +4868,162 @@ class CameraActivity : Activity() {
 
     internal fun setIspLook(l: IspLook) {
         if (l == ispLook || recorder != null || stopping) return
+        val other = (l == IspLook.NATIVE) != (ispLook == IspLook.NATIVE)
         ispLook = l
         EventLog.log("ISP picture: ${l.name}")
         settingsChanged()
-        // Request keys only: the running session takes them, nothing reopens.
-        ispCamera?.update(ispModes())
+        // Another stream for the native picture; else request keys only: the running session takes them, nothing reopens.
+        if (other && ispCamera != null && !scanning) restartPipeline() else ispCamera?.update(ispModes())
     }
 
     private fun ispModes(cam: IspCamera? = ispCamera): IspModes {
-        val base = IspModes(fps = capture.fps, evSteps = ispEvSteps, aeLock = capture.ae == AeMode.LOCKED, awbLock = capture.awbLock)
+        val base = IspModes(fps = capture.fps, evSteps = ispEvSteps, aeLock = capture.ae == AeMode.LOCKED, awbLock = capture.awbLock,
+            byHand = ispHandNow?.let { Triple(it.shutterNs, it.iso, it.gain) })
+            // Ours or theirs, never both: the camera's own would be corrected a second time.
+            .let {
+                if (ispRenderer?.stab?.on != true) it
+                else it.copy(stabilization = CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF, ois = CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+            }
+        if (ispLook == IspLook.NATIVE) return base.copy(hlg = false)
         return if (ispLook == IspLook.PHONE || cam == null) base else cam.naturalModes(base, fullNr = ispLook == IspLook.CLEAN)
+    }
+
+    // ---- The ISP source's exposure in a clip (IspExposure: why) ----
+
+    private var ispHand: com.authrec.isp.IspExposure? = null
+    private var ispHandNow: com.authrec.isp.IspExposure.Setting? = null
+    private var ispHandMs = 0L
+
+    /** Lowered already for the shorter lens the zoom goes back to; since when. */
+    private var ispLoweredMs = 0L
+    private var ispHandLens: String? = null
+
+    /** What the frame measured last was exposed with. */
+    private fun ispSeen(): com.authrec.isp.IspExposure.Setting? = ispRenderer?.levelsShot?.takeIf { it.exposureNs > 0 && it.iso > 0 }
+        ?.let { com.authrec.isp.IspExposure.Setting(it.exposureNs, it.iso, it.gain) }
+    private fun ispLight(): Float? = ispRenderer?.let { r -> r.levels?.let { com.authrec.isp.IspExposure.lightOf(it, r.fullNow, ispLook != IspLook.NATIVE) } }
+    /** The lens the X14 meters darker in a clip: its 2.6x. Id and equivalent focal length. */
+    private fun ispTele(): Pair<String, Float>? = ispSeamless?.tele ?: lenses.getOrNull(lensIndex)?.takeIf { ispSeamless == null && it.equivFocalMm > 40f }?.let { it.sensorId to it.equivFocalMm }
+
+    /** Takes the exposure over from the camera as it stands. */
+    private fun takeIspExposure(heldBack: Boolean): Boolean {
+        val cam = ispCamera ?: return false
+        if (!METERS_CLIPS_DARK || capture.ae != AeMode.AUTO && capture.ae != AeMode.LOCKED) return false
+        val iso = cam.isoRange ?: return false
+        val gain = cam.gainRange ?: return false
+        val seen = ispSeen() ?: return false
+        val light = ispLight() ?: return false
+        ispHand = com.authrec.isp.IspExposure(seen.shutterNs, seen.iso, seen.gain, light, iso.lower, iso.upper, gain.upper, exposureEv, heldBack).also { ispHandNow = it.now }
+        ispHandMs = SystemClock.elapsedRealtime()
+        ispHandLens = ispRenderer?.levelsShot?.lens
+        ispLoweredMs = 0L
+        cam.update(ispModes())
+        EventLog.log("ISP exposure by hand${if (heldBack) ", the camera's own being held back" else ""}: lens $ispHandLens, from 1/${(1e9 / seen.shutterNs).toInt()}, ISO ${seen.iso}, gain ${seen.gain}, brightness %.3f".format(light))
+        return true
+    }
+
+    /** Whether the 2.6x would be left dark by the camera in a clip, by what the lens in use is exposed with. */
+    private fun teleHeldBack(seen: com.authrec.isp.IspExposure.Setting, onTele: Boolean) =
+        com.authrec.isp.IspExposure.totalOf(seen.shutterNs, seen.iso, seen.gain) * (if (onTele) 1f else com.authrec.isp.IspExposure.teleNeeds) > 300f
+
+    /**
+     * By hand on the 2.6x and on the way there; every other lens the camera exposes better itself, and changes between
+     * them without a jump. (By hand on all of them, the 1x flashed white and the 0.6x black at each change: fork, 2026-12-22.)
+     */
+    private val ispExposureStep = object : Runnable {
+        override fun run() {
+            val cam = ispCamera ?: return
+            val r = ispRenderer ?: return
+            if (recorder == null) return
+            info.postDelayed(this, 40)
+            val (tele, teleMm) = ispTele() ?: return
+            val seen = ispSeen() ?: return
+            val light = ispLight() ?: return
+            val lens = r.levelsShot?.lens ?: if (ispSeamless == null) tele else return
+            val onTele = lens == tele
+            val mm = (zoomEquivMm() ?: return)
+            val now = SystemClock.elapsedRealtime()
+            val hand = ispHand
+            if (hand == null) {
+                if (now - ispHandMs < 250 || !teleHeldBack(seen, onTele)) return
+                if (onTele && mm > teleMm * 0.83f) {
+                    r.bridge()
+                    takeIspExposure(heldBack = seen.shutterNs < 10_500_000L && seen.gain < 116)
+                } else if (!onTele && mm >= teleMm * 0.9f) takeIspExposure(heldBack = false)
+                return
+            }
+            val dt = ((now - ispHandMs) / 1000f).coerceIn(0.01f, 0.3f)
+            ispHandMs = now
+            val was = ispHandNow
+            val next = when {
+                !onTele && mm < teleMm * 0.9f -> {
+                    // Done with it: the camera meters on.
+                    ispHand = null
+                    ispHandNow = null
+                    r.bridge()
+                    cam.update(ispModes())
+                    return
+                }
+                lens != ispHandLens -> {
+                    ispHandLens = lens
+                    val lowered = ispLoweredMs != 0L
+                    ispLoweredMs = 0L
+                    if (lowered) return else hand.otherLens(light, seen, exposureEv, onTele)
+                }
+                onTele && mm < teleMm * 0.83f -> {
+                    if (ispLoweredMs == 0L) {
+                        ispLoweredMs = now
+                        r.bridge()
+                        hand.beforeLeavingTele()
+                    } else if (now - ispLoweredMs < 900) return else hand.step(light, seen, exposureEv, dt)
+                }
+                capture.ae == AeMode.LOCKED -> return
+                else -> { ispLoweredMs = 0L; hand.step(light, seen, exposureEv, dt) }
+            }
+            if (was == null || next.shutterNs != was.shutterNs || abs(next.iso - was.iso) > was.iso / 100 || abs(next.gain - was.gain) > was.gain / 100) {
+                ispHandNow = next
+                cam.update(ispModes())
+            }
+        }
+    }
+
+    /** The clip is over: the camera meters again, as soon as it has noticed that itself. */
+    private fun giveIspExposureBack() {
+        info.removeCallbacks(ispExposureStep)
+        if (ispHand == null) return
+        ispHand = null
+        ispRenderer?.bridge()
+        info.postDelayed({
+            if (ispHand == null) {
+                ispHandNow = null
+                ispCamera?.update(ispModes())
+            }
+        }, 300)
     }
 
     /** False where the lens can't be set up this way: the RAW pipeline is built instead. */
     private fun setupIspPipeline(): Boolean {
         val lens = lenses.getOrNull(lensIndex)
-        val (id, zoom) = ispRoute(lens) ?: return false
+        val seamless = seamlessFor(lens)?.forVideo(prefs.getStringSet(ISP_SKIPS, emptySet())!!)
+        val shownMm = (lens?.equivFocalMm ?: 24f) * zoom
+        val (id, ratio) = seamless?.let { it.id to it.ratio(shownMm) } ?: ispRoute(lens) ?: return false
         lateinit var cam: IspCamera
         val r: IspRenderer
         try {
             val size = IspCamera.streamSize(this, id, superpixel) ?: error("no video size of the sensor's shape")
-            cam = IspCamera(this, cameraHandler, id, null, zoom, size) { reason -> runOnUiThread { onIspFailure(cam, reason) } }
+            cam = IspCamera(this, cameraHandler, id, null, ratio, size) { reason -> runOnUiThread { onIspFailure(cam, reason) } }
             // One GL context for the viewfinder and the encoder: the recording's bit depth up front.
             rendererTenBit = codec.tenBit && recordingLimits?.tenBit != false
-            r = IspRenderer(size.width, size.height, cam.timestampsAreBoottime, true, rendererTenBit) { stats -> runOnUiThread { showIspStats(stats) } }
+            r = IspRenderer(size.width, size.height, cam.timestampsAreBoottime, true, ispLook == IspLook.NATIVE, rendererTenBit,
+                RawCamera.focalShares(cam.characteristics).let { (fx, fy) -> FrameStabilizer(gyro, cam.sensorOrientation, cam.front, cam.timestampsAreBoottime, fx, fy) },
+                cam::shotOf) { stats -> runOnUiThread { showIspStats(stats) } }
         } catch (e: Exception) {
             EventLog.log("ISP source unavailable for lens ${lens?.key}", e)
             ispBlocked += lens?.key
             note("The ISP source isn't available on ${lens?.label} (${e.message}): using RAW")
             return false
         }
-        EventLog.log("ISP source on lens ${lens?.key}: camera $id" + (if (zoom != 1f) " at zoom $zoom" else "") + ", ${cam.size.width}x${cam.size.height} HLG10")
+        EventLog.log("ISP source on lens ${lens?.key}: camera $id" + (if (ratio != 1f) " at zoom %.2f".format(ratio) else "") + (if (seamless != null) " (zooms through the lenses)" else "") + ", ${cam.size.width}x${cam.size.height} ${if (ispLook == IspLook.NATIVE) "Rec.709, native" else "HLG10"}")
         rendererLens = lens?.key
         // Exposure and focus are the camera's own here.
         if (capture.ae == AeMode.MANUAL || capture.ae == AeMode.PRIORITY || capture.af != AfMode.CONTINUOUS || capture.focusPoint != null) {
@@ -3790,10 +5033,25 @@ class CameraActivity : Activity() {
         stopSpotWatch()
         focusSquare.visibility = View.GONE
         ispEvSteps = 0
+        ispHand = null
+        ispHandNow = null
+        r.wantLevels = METERS_CLIPS_DARK
         ispCamera = cam
         ispRenderer = r
+        ispSeamless = seamless
+        r.fadesLenses = seamless != null
+        if (seamless != null) {
+            r.ownRatio = seamless::ownRatio
+            r.fingerOf = { cam.finger }
+            r.hasShot = cam::hasShot
+            r.onItsWay = cam::onItsWay
+            r.alignment = cam::alignment
+            // The picture enlarged behind a finger has more margin than the camera's own will have a moment later.
+            r.stab?.lensFollows = true
+        }
         r.profile = profile
-        r.zoom = zoom
+        r.zoom = seamless?.digital(shownMm) ?: zoom
+        applyStab()
         applyTone()
         applyLookAdjust()
         applyExposure()
@@ -3843,6 +5101,15 @@ class CameraActivity : Activity() {
             info.postDelayed(retryCamera, delay)
             return
         }
+        if (ispSeamless != null) {
+            // The lens by itself first: its own camera may well work.
+            EventLog.log("ISP source keeps failing on ${ispSeamless} ($reason): the lenses one by one")
+            logicalZoomFailed = true
+            ispOfferedKey = null
+            cameraFailures = 0
+            restartPipeline()
+            return
+        }
         EventLog.log("ISP source keeps failing on lens ${lens?.key} ($reason): RAW for this lens")
         ispBlocked += lens?.key
         cameraFailures = 0
@@ -3885,19 +5152,31 @@ class CameraActivity : Activity() {
         recordStartMs = SystemClock.elapsedRealtime()
         lastResult = null
         EventLog.log("Recording ${w}x$h (${aspect.label}) ${recCodec.name} $bitrateMbps Mbps ${capture.fps} fps on ${lenses.getOrNull(lensIndex)?.key}, " +
-            "ISP source (${cam.size.width}x${cam.size.height} HLG, ${ispLook.name} = ${cam.describeModes()}), ${profile.name}, ${if (bakeLut || simple) "look baked" else "log"}, " +
+            "ISP source (${cam.size.width}x${cam.size.height} ${if (ispNative) "Rec.709" else "HLG"}, ${ispLook.name} = ${cam.describeModes()}), " +
+            (if (ispNative) "the phone's own picture, " else "${profile.name}, ${if (bakeLut || simple) "look baked" else "log"}, ") +
             "eDR ${if (edrOn) "$edrHighlights/$edrShadows" else "off"}, AE ${capture.ae.name.lowercase()} EV %+.1f, ".format(exposureEv) +
             (if (mirrored()) "mirrored, " else "") + (if (turn != 0) "turned $turn°, " else "") + "battery %.1f °C".format(batteryTempC))
-        r.startRecording(rec, capture.fps, bakeLut || simple, keep) { err ->
-            runOnUiThread {
-                if (recorder !== rec || (ispRenderer === r && retryAtFrameRate(rec, "its surface: $err"))) return@runOnUiThread
-                lastResult = "Encoder surface failed: $err"
-                stopRecording()
+        cam.resetTiming()
+        // The exposure first, the encoder once that has reached the sensor.
+        ispHandMs = SystemClock.elapsedRealtime()
+        val onTele = ispTele()?.let { (id, _) -> ispSeamless == null || r.levelsShot?.lens == id } == true
+        val ahead = if (onTele && ispSeen()?.let { teleHeldBack(it, true) } == true && takeIspExposure(heldBack = false)) 230L else 0L
+        r.bridge()
+        val begin = {
+            r.startRecording(rec, capture.fps, bakeLut || simple, keep) { err ->
+                runOnUiThread {
+                    if (recorder !== rec || (ispRenderer === r && retryAtFrameRate(rec, "its surface: $err"))) return@runOnUiThread
+                    lastResult = "Encoder surface failed: $err"
+                    stopRecording()
+                }
             }
         }
+        if (ahead == 0L) begin() else info.postDelayed({ if (recorder === rec && ispRenderer === r) begin() }, ahead)
+        info.removeCallbacks(ispExposureStep)
+        info.postDelayed(ispExposureStep, ahead + 100)
         // The same pre-roll as the RAW path: at 4K the camera skipped frames for the first second
         // after the encoder started (7 lost in 1.1 s with the short one, X14).
-        info.postDelayed(commitRecording, if (superpixel) PRE_ROLL_2K_MS else PRE_ROLL_MS)
+        info.postDelayed(commitRecording, ahead + if (superpixel) PRE_ROLL_2K_MS else PRE_ROLL_MS)
         updateUi()
     }
 
@@ -3926,8 +5205,8 @@ class CameraActivity : Activity() {
             if (!simple && infoLevel < InfoLevel.FULL) appendBriefInfo("$fw×$fh" + if (aspect != FrameAspect.OPEN_GATE) " ${aspect.label}" else "", iso, shutter)
             if (!simple && infoLevel == InfoLevel.FULL) {
                 if (isNotEmpty()) append("\n")
-                append("$fw×$fh" + (if (aspect != FrameAspect.OPEN_GATE) " ${aspect.label}" else "") + " · ISP source, ${ispLook.label.lowercase()} · ${profile.label} · records " +
-                    (if (bakeLut) "the look" else "Log") + "\n")
+                append("$fw×$fh" + (if (aspect != FrameAspect.OPEN_GATE) " ${aspect.label}" else "") + " · ISP source, ${ispLook.label.lowercase()} · " +
+                    (if (ispNative) "records the phone's own picture" else "${profile.label} · records " + (if (bakeLut) "the look" else "Log")) + "\n")
                 append("ISO ${iso ?: "-"} · $shutter · %.1f fps · frame %.1f ms".format(stats.fps, stats.glMs))
                 if (stats.viewFps < stats.fps - 2) append(" · view %.0f fps".format(stats.viewFps))
                 ispRenderer?.lutInput?.takeIf { it != profile && views.getOrNull(viewIndex) is ViewEntry.CubeFile }
@@ -4541,6 +5820,9 @@ class CameraActivity : Activity() {
      * turn = 0 | 90 | 180 | 270 (`--ei`: as if the phone were held that many degrees clockwise from landscape: the
      * screen turns; -1 = follow the sensor again), layerturn = the same for the controls' layer alone (as before 2026-12-19),
      * torch = true|false (`--ez`), haptics = true|false (`--ez`: the taps at REC, stop, pause and a photo),
+     * stab = OFF | STANDARD | STRONG (electronic stabilization), stabshift = ms (`--ei`: the frames' times moved against the
+     * gyroscope's, to look for a delay between the two; until the process ends),
+     * deck = true|false (`--ez`: all back lenses prepared in one session, camera.LensDeck),
      * zoom = digital zoom on the lens in use (`--ef`; past the next lens's field of view that lens takes over),
      * lutsoften = true|false (`--ez`: hard looks softened), softenhint = reset | show (the offer to soften a look),
      * fakelenses = "0.6x,1x,2.6x" | off (Glass's lens control drawn for these back lenses, to look at its layout),
@@ -4567,6 +5849,7 @@ class CameraActivity : Activity() {
             extras.getString("codec")?.let { setCodec(VideoCodec.valueOf(it)) }
             extras.getString("source")?.let { v -> Source.entries.firstOrNull { it.name == v }?.let { setSource(it) } }
             extras.getString("isplook")?.let { v -> IspLook.entries.firstOrNull { it.name == v }?.let { setIspLook(it) } }
+            extras.getString("stab")?.let { v -> Stab.entries.firstOrNull { it.name == v }?.let { setStab(it) } }
             if (extras.containsKey("bitrate")) bitrateMbps = extras.getInt("bitrate")
             if (extras.containsKey("bake")) bakeLut = extras.getBoolean("bake")
             if (extras.containsKey("superpixel")) setSuperpixel(extras.getBoolean("superpixel"))
@@ -4723,6 +6006,15 @@ class CameraActivity : Activity() {
         if (extras.containsKey("recsize")) debugRecSize = extras.getString("recsize")?.split("x")?.mapNotNull { it.toIntOrNull() }
             ?.takeIf { it.size == 2 && it[0] > 0 && it[1] > 0 }?.let { it[0] to it[1] }
         if (extras.containsKey("slowframe")) Renderer.debugSlowFrameMs = extras.getInt("slowframe")
+        if (extras.containsKey("deck") && recorder == null) {
+            deckOff = !extras.getBoolean("deck")
+            prefs.edit().remove(deckKey).remove(trioKey).apply()
+            deckNever = false
+            deckPausedUntil = 0L
+            deckFailures = 0
+            if (wantDeck() != (deck != null) && !scanning && !stopping) restartPipeline()
+        }
+        if (extras.containsKey("stabshift")) FrameStabilizer.debugShiftNs = extras.getInt("stabshift") * 1_000_000L
         if (extras.containsKey("recshake")) Renderer.debugShakePx = extras.getInt("recshake")
         if (extras.containsKey("photoframes")) debugPhotoFrames = extras.getInt("photoframes")
         if (extras.containsKey("photomerge")) Renderer.debugPhotoMerge = extras.getBoolean("photomerge")
@@ -4849,6 +6141,26 @@ class CameraActivity : Activity() {
         private const val EDR_HINT_CLIP = 0.04f
         /** Digital zoom's limit on one lens. */
         internal const val MAX_ZOOM = 6f
+        /** The finger has stopped zooming when it hasn't moved for this long. */
+        private const val ZOOM_REST_MS = 140L
+        /** How long the next lens runs on beside the one in use after the last zoom: two sensors cost battery and heat. */
+        /** For how long after a zoom the other lenses run on. */
+        private const val ZOOM_KEEP_MS = 15_000L
+        /** A tap's zoom waits this long at most for the lenses on its way. */
+        private const val GLIDE_WAIT_MS = 1100L
+        /** Zooming in on a tap, the next lens takes over from this share of its focal length on. */
+        private const val GLIDE_EARLY = 0.9f
+        /** For how long a lens counts as in focus after its turn. */
+        private const val FOCUS_FRESH_MS = 6000L
+        /** The phone meters its own video darker once an encoder runs (IspExposure): the X14 does. */
+        private val METERS_CLIPS_DARK = Build.MODEL.startsWith("23127PN0C")
+        /** ISP cameras found to leave out frames ([LogicalZoom.forVideo]), per phone's firmware. */
+        private val ISP_SKIPS = "ispSkips_${Build.FINGERPRINT}"
+        private const val TRIO_WORKS = 1
+        private const val TRIO_FAILS = 2
+        private const val WARM_MS = 1000L
+        /** Debug (adb deck=false): every lens has a camera of its own, as before 2026-12-22. */
+        private var deckOff: Boolean? = null
         /** Share of the view in a look's hard steps from which softening is offered. */
         private const val SOFTEN_HINT_SHARE = 0.03f
         /** ± range of the EV slider. */

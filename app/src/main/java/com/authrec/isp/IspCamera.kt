@@ -34,6 +34,8 @@ data class IspModes(
     /** TONEMAP_MODE_CONTRAST_CURVE (0) is sent with a straight line as its curve. */
     val tonemap: Int? = null,
     val stabilization: Int? = null,
+    /** LENS_OPTICAL_STABILIZATION_MODE_*, where the lens has it. */
+    val ois: Int? = null,
     /** AE compensation in the camera's steps. */
     val evSteps: Int = 0,
     /** false: the plain 8-bit stream (to compare). */
@@ -51,7 +53,16 @@ data class IspModes(
      * fail on them.
      */
     val vendor: Map<String, String> = emptyMap(),
+    /** CameraDevice.TEMPLATE_* the requests are made of, and CONTROL_CAPTURE_INTENT_* where it's to say something else. */
+    val template: Int = CameraDevice.TEMPLATE_RECORD,
+    val intent: Int? = null,
+    /** Exposure by hand: shutter (ns), ISO, and the ISP's gain on top (100 = none), where the camera takes it. */
+    val byHand: Triple<Long, Int, Int?>? = null,
+    val fpsRange: Range<Int>? = null,
 )
+
+/** What the camera says of one frame, for its stabilization. */
+internal class IspShot(val timestamp: Long, val exposureNs: Long, val skewNs: Long, val zoomRatio: Float, val lens: String? = null, val iso: Int = 0, val gain: Int = 100)
 
 /**
  * The ISP source's camera (prototype): one processed video stream in 10-bit HLG
@@ -67,7 +78,8 @@ class IspCamera(
     private val handler: Handler,
     val openId: String,
     val physicalId: String?,
-    val zoom: Float,
+    /** The zoom ratio it opens with; [zoomTo] moves it. */
+    zoom: Float,
     val size: Size,
     private val onFailure: (String) -> Unit,
 ) {
@@ -81,6 +93,9 @@ class IspCamera(
     /** One AE compensation step in EV, and the steps the camera takes. */
     val evStep = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: (1f / 3)
     val evRange: Range<Int> = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: Range(0, 0)
+    /** What exposure by hand can be ([IspExposure]): ISO, and the ISP's gain on top (100 = none); null: no such gain here. */
+    val isoRange: Range<Int>? = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+    val gainRange: Range<Int>? = characteristics.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)?.takeIf { it.upper > 100 }
     /** Elapsed-realtime ms of the last [open], for the activity's watchdog. */
     @Volatile var openRequestedMs = 0L
         private set
@@ -117,6 +132,7 @@ class IspCamera(
     private fun openNow(target: Surface, modes: IspModes) {
         wanted = true
         openRequestedMs = android.os.SystemClock.elapsedRealtime()
+        runCatching { feelHolding(true) }
         this.target = target
         this.modes = modes
         val gen = ++generation
@@ -176,6 +192,7 @@ class IspCamera(
                     override fun onConfigured(s: CameraCaptureSession) {
                         if (gen != generation) { s.close(); return }
                         session = s
+                        ahead = 0
                         sessionState = "configured"
                         applyModes()
                     }
@@ -192,34 +209,250 @@ class IspCamera(
         }
     }
 
+    // The zoom ratio now asked for and where it is going. Camera thread, but for the target.
+    @Volatile private var zoomNow = zoom
+    @Volatile private var zoomTarget = zoom
+    /** A tap's way, how many frames of it are asked for, and which one that counts for. */
+    @Volatile private var glide: ZoomGlide? = null
+    private var glideFrames = 0
+    private var gliding: ZoomGlide? = null
+    /** Requests of single frames the camera hasn't begun yet, and when it began the last one. */
+    private var ahead = 0
+    private var beganMs = 0L
+    private var fedMs = 0L
+    private var feeding = false
+
+    private val follow = ZoomFollow(14f, 18f)
+    /** How many frames ahead a finger's zoom is asked for: as few as do, for it is that late; one more whenever they ran out. */
+    private var fingerAhead = 5
+    val zoomAhead get() = fingerAhead
+
+    /**
+     * The zoom on its way, a tap's ([way]) or behind a finger that is at [to]: a request for every single frame, a few of them always waiting in the camera. (A repeating request changed
+     * by a timer missed a frame or gave one two steps' worth once or twice a second, whenever the timer and the sensor
+     * passed each other: the picture stood still for a frame on nearly every tap; the fork's log, 2026-12-22.)
+     */
+    private fun feed(way: ZoomGlide?, to: Float) {
+        val d = device ?: return
+        val s = session ?: return
+        if (way !== gliding) {
+            gliding = way
+            glideFrames = 0
+        }
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (ahead > 0 && now - beganMs > 500) ahead = 0 // lost with a session or a failure
+        if (ahead == 0) beganMs = now
+        val next = ArrayList<CaptureRequest>()
+        val most = if (way != null) (AHEAD_S * modes.fps).toInt() + 1 else fingerAhead
+        while (ahead + next.size < most && zoomNow != to) {
+            val before = zoomNow
+            zoomNow = if (way != null) way.at(++glideFrames / modes.fps.toFloat()) else follow.step(before, to, 1f / modes.fps, MOST_SPEED, MOST_GAIN)
+            if (way != null) follow.speed = if (zoomNow == to) 0f else kotlin.math.ln(zoomNow / before) * modes.fps
+            next += request(d, everyFrame = true).build()
+            noteAsked(zoomNow)
+        }
+        if (next.isEmpty()) return
+        ahead += next.size
+        // Counts from when they should have come through, not from a start out of standstill.
+        fedMs = if (feeding) now else 0L
+        feeding = true
+        try {
+            s.captureBurst(next, frameCallback, handler)
+        } catch (e: Exception) {
+            return fail("request refused: ${e.message}")
+        }
+        applyModes() // what goes on after them
+    }
+
+    private val frameCallback = object : Results() {
+        override fun onCaptureStarted(cs: CameraCaptureSession, request: CaptureRequest, timestamp: Long, frame: Long) {
+            if (cs !== session) return
+            ahead = (ahead - 1).coerceAtLeast(0)
+            beganMs = android.os.SystemClock.elapsedRealtime()
+            if (zoomQueued.get()) {
+                handler.removeCallbacks(zoomStep)
+                zoomStep.run()
+            }
+        }
+    }
+    private val zoomQueued = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
+     * Glides to zoom ratio [ratio], a step a frame: every step is a request of its own, and a
+     * logical camera changes the lens behind the stream where it sees fit. [glide]: a tap's way
+     * from one lens to another ([ZoomGlide]; a pinch is its own glide).
+     */
+    fun zoomTo(ratio: Float, glide: Boolean = false) {
+        handler.removeCallbacks(fingerRests)
+        finger = if (glide) 0f else ratio
+        fingerAt = ratio
+        if (!glide) handler.postDelayed(fingerRests, 350)
+        if (!glide || ratio != zoomTarget) this.glide = if (glide && kotlin.math.abs(ratio / zoomNow - 1f) > 0.02f) ZoomGlide(zoomNow, ratio) else null
+        zoomTarget = if (glide) ratio else roomFor(ratio)
+        if (zoomQueued.compareAndSet(false, true)) handler.post {
+            zoomStep.run()
+        }
+    }
+
+    /** Where a finger wants the zoom; 0: none does (a tap, or nobody yet). The picture is brought there by [IspRenderer]. */
+    @Volatile var finger = 0f
+        private set
+    @Volatile private var fingerAt = 0f
+    /** A little wider than the finger asks for: so there is picture to go to when it turns round to zoom out, until the camera has followed. */
+    private fun roomFor(ratio: Float) = (ratio / ROOM).coerceAtLeast(characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.lower ?: 1f)
+    /** The zoom asked for lately, a value a frame with its time: most of it is still on its way. */
+    private val asked = ArrayDeque<Pair<Long, Float>>()
+    private fun noteAsked(ratio: Float) = synchronized(asked) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        asked.addLast(now to ratio)
+        while (asked.size > 1 && now - asked.first().first > ON_ITS_WAY_MS) asked.removeFirst()
+    }
+    /** The least and the most zoom among the frames still to come. */
+    internal fun onItsWay(): Pair<Float, Float> = synchronized(asked) {
+        val since = android.os.SystemClock.elapsedRealtime() - ON_ITS_WAY_MS
+        var least = zoomNow
+        var most = zoomNow
+        for ((at, r) in asked) if (at >= since) { least = minOf(least, r); most = maxOf(most, r) }
+        least to most
+    }
+    private val fingerRests = Runnable {
+        zoomTarget = fingerAt
+        if (zoomQueued.compareAndSet(false, true)) zoomStep.run()
+    }
+
+    private val zoomStep: Runnable = object : Runnable {
+        override fun run() {
+            val to = zoomTarget
+            if (session == null || zoomNow == to) {
+                if (session == null) zoomNow = to // the session's first request has it
+                zoomQueued.set(false)
+                feeding = false
+                // A target set between the look at it and the flag: not lost.
+                if (zoomTarget != to && zoomQueued.compareAndSet(false, true)) handler.post(this)
+                return
+            }
+            feed(glide?.takeIf { it.to == to }, to)
+            // The next frame the camera begins asks for more; this is for the case that none comes.
+            if (session != null) handler.postDelayed(this, 60)
+        }
+    }
+
+    private val shots = ArrayDeque<IspShot>()
+    /** What the camera said of the frame with sensor time [timestamp] (else of the nearest one it has). */
+    internal fun hasShot(timestamp: Long): Boolean = synchronized(shots) { shots.any { it.timestamp == timestamp } }
+    internal fun shotOf(timestamp: Long): IspShot? = synchronized(shots) { shots.minByOrNull { kotlin.math.abs(it.timestamp - timestamp) } }
+
+    // How the camera kept time since [resetTiming], for a clip's line in the event log.
+    private class Pace { var frames = 0; var skipped = 0; var longNs = 0L; var isoMax = 0; var durationNs = 0L }
+    private val paces = LinkedHashMap<String, Pace>()
+    private var buffersLost = 0
+    private var capturesFailed = 0
+    private var lastResultNs = 0L
+    fun resetTiming() = synchronized(paces) {
+        paces.clear()
+        buffersLost = 0
+        capturesFailed = 0
+        lastResultNs = 0L
+    }
+    /** One of its lenses left out a fifth of its frames or more. */
+    fun skipsFrames(): Boolean = synchronized(paces) { paces.values.any { it.frames >= 60 && it.skipped > it.frames / 4 } }
+    /** Lens by lens: frames, those it skipped by its own results, and the longest exposure and frame time. */
+    fun timing(): String = synchronized(paces) {
+        "ISP camera's own timing: " + paces.entries.joinToString("; ") { (lens, p) ->
+            "lens $lens %d frames, %d skipped, exposure up to %.0f ms, frame time up to %.0f ms, ISO up to %d".format(p.frames, p.skipped, p.longNs / 1e6, p.durationNs / 1e6, p.isoMax)
+        } + "; $buffersLost pictures lost, $capturesFailed captures failed"
+    }
+    private fun notePace(result: TotalCaptureResult, timestamp: Long, lens: String?) = synchronized(paces) {
+        val p = paces.getOrPut(lens ?: "-") { Pace() }
+        p.frames++
+        if (lastResultNs in 1 until timestamp) p.skipped += (Math.round((timestamp - lastResultNs) * modes.fps / 1e9).toInt() - 1).coerceIn(0, 100)
+        lastResultNs = timestamp
+        p.longNs = maxOf(p.longNs, result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L)
+        p.durationNs = maxOf(p.durationNs, result.get(CaptureResult.SENSOR_FRAME_DURATION) ?: 0L)
+        p.isoMax = maxOf(p.isoMax, result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0)
+    }
+
+    private var activeLens: String? = null
+    private var lensChanges = 0
+    private fun noteResult(result: TotalCaptureResult) {
+        val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+        synchronized(shots) {
+            shots.addLast(IspShot(timestamp, result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L, result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L,
+                result.get(CaptureResult.CONTROL_ZOOM_RATIO)?.takeIf { it > 0f } ?: 1f, result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID),
+                result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0, result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100))
+            while (shots.size > 40) shots.removeFirst()
+        }
+        val active = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+        notePace(result, timestamp, active)
+        if (active != activeLens) {
+            if (activeLens != null && ++lensChanges <= 20) {
+                com.authrec.EventLog.log("ISP camera $openId: lens $activeLens → $active at zoom %.2f, inside the running stream".format(
+                    result.get(CaptureResult.CONTROL_ZOOM_RATIO) ?: 0f))
+            }
+            activeLens = active
+        }
+    }
+
+    /** Zoom requests take effect a few frames sooner, where the camera can (Android 14). */
+    private val zoomOverride = android.os.Build.VERSION.SDK_INT >= 34 &&
+        characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_SETTINGS_OVERRIDES)?.contains(CameraMetadata.CONTROL_SETTINGS_OVERRIDE_ZOOM) == true
+
     /** Changes the request of the running session (stabilization needs a new session: reopen). */
     fun update(modes: IspModes) = handler.post {
         this.modes = modes
         applyModes()
     }
 
+    private open inner class Results : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(cs: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            latestResult = result
+            noteResult(result)
+            resultsSeen++
+        }
+        override fun onCaptureBufferLost(cs: CameraCaptureSession, request: CaptureRequest, target: Surface, frame: Long) {
+            synchronized(paces) { buffersLost++ }
+        }
+        override fun onCaptureFailed(cs: CameraCaptureSession, request: CaptureRequest, failure: android.hardware.camera2.CaptureFailure) {
+            synchronized(paces) { capturesFailed++ }
+        }
+    }
+    private val results = object : Results() {
+        override fun onCaptureStarted(cs: CameraCaptureSession, request: CaptureRequest, timestamp: Long, frame: Long) {
+            // This one is only meant for when no zoom is on its way: the frames asked for had run out.
+            if (cs === session && zoomQueued.get() && glide?.to != zoomTarget && android.os.SystemClock.elapsedRealtime() - fedMs in 1..100 && fingerAhead < 9) fingerAhead++
+        }
+    }
+
     private fun applyModes() {
         val d = device ?: return
         val s = session ?: return
         try {
-            s.setRepeatingRequest(request(d).build(), object : CameraCaptureSession.CaptureCallback() {
-                override fun onCaptureCompleted(cs: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
-                    latestResult = result
-                    resultsSeen++
-                }
-            }, handler)
+            s.setRepeatingRequest(request(d).build(), results, handler)
         } catch (e: Exception) {
             fail("request refused: ${e.message}")
         }
     }
 
-    private fun request(d: CameraDevice) = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+    /** [everyFrame]: one of a row of requests, each with its own zoom, which is to hold for that very frame. */
+    private fun request(d: CameraDevice, everyFrame: Boolean = false) = d.createCaptureRequest(modes.template).apply {
         target?.let { addTarget(it) }
         logical?.let { addTarget(it.surface) }
         val m = modes
-        set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(m.fps, m.fps))
-        if (zoom != 1f) set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom)
+        set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, m.fpsRange ?: Range(m.fps, m.fps))
+        if (zoomNow != 1f || zoomTarget != 1f) {
+            set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomNow)
+            if (android.os.Build.VERSION.SDK_INT >= 34 && zoomOverride) set(CaptureRequest.CONTROL_SETTINGS_OVERRIDE,
+                if (everyFrame) CameraMetadata.CONTROL_SETTINGS_OVERRIDE_OFF else CameraMetadata.CONTROL_SETTINGS_OVERRIDE_ZOOM)
+        }
+        m.intent?.let { set(CaptureRequest.CONTROL_CAPTURE_INTENT, it) }
         if (m.evSteps != 0) set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, m.evSteps)
+        m.byHand?.let { (ns, iso, boost) ->
+            set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            set(CaptureRequest.SENSOR_FRAME_DURATION, 1_000_000_000L / m.fps)
+            set(CaptureRequest.SENSOR_EXPOSURE_TIME, ns)
+            set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+            boost?.let { set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, it) }
+        }
         if (m.aeLock) set(CaptureRequest.CONTROL_AE_LOCK, true)
         if (m.awbLock) set(CaptureRequest.CONTROL_AWB_LOCK, true)
         m.noiseReduction?.let { set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
@@ -239,6 +472,9 @@ class IspCamera(
             }
         }
         m.stabilization?.let { set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, it) }
+        m.ois?.let { o ->
+            if (characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.contains(o) == true) set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, o)
+        }
         m.aberration?.let { set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, it) }
         for ((name, spec) in m.vendor) setVendor(this, name, spec)
     }
@@ -322,6 +558,40 @@ class IspCamera(
             .joinToString(" ").ifEmpty { "defaults" }
     }
 
+    /** Which way the phone is held (m/s² along its x, y, z), while the camera is open. */
+    @Volatile private var held = FloatArray(3)
+    private val holding = object : android.hardware.SensorEventListener {
+        override fun onSensorChanged(e: android.hardware.SensorEvent) { held = e.values.copyOf(3) }
+        override fun onAccuracyChanged(s: android.hardware.Sensor?, accuracy: Int) = Unit
+    }
+    private val sensors by lazy { context.getSystemService(android.hardware.SensorManager::class.java) }
+    private fun feelHolding(on: Boolean) {
+        sensors.unregisterListener(holding)
+        if (on) sensors.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER)?.let { sensors.registerListener(holding, it, 200_000, handler) }
+    }
+
+    /** What the last result says of where the picture is taken from: tilt, focus, crop, and the maker's own tags that sound like it. */
+    internal fun alignment(): String {
+        val r = latestResult ?: return "no result"
+        val (x, y, z) = held
+        val down = Math.toDegrees(kotlin.math.atan2(z.toDouble(), kotlin.math.hypot(x, y).toDouble()))
+        fun one(r: CaptureResult) = "focus %.2f (state ${r.get(CaptureResult.CONTROL_AF_STATE)}, lens ${r.get(CaptureResult.LENS_STATE)}), crop ${r.get(CaptureResult.SCALER_CROP_REGION)?.flattenToString()}"
+            .format(r.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: -1f)
+        val own = runCatching {
+            r.keys.filter { k -> !k.name.startsWith("android.") && ALIGN_WORDS.any { k.name.contains(it, ignoreCase = true) } }.joinToString("; ") { k ->
+                val v = runCatching { r.get(k) }.getOrNull()
+                k.name.substringAfter("com.").takeLast(48) + "=" + when (v) {
+                    is ByteArray -> if (v.size > 24) "${v.size} bytes" else v.joinToString(",")
+                    is IntArray -> v.take(12).joinToString(",")
+                    is FloatArray -> v.take(12).joinToString(",") { "%.3f".format(it) }
+                    else -> v.toString().take(60)
+                }
+            }.take(1500)
+        }.getOrDefault("")
+        return "phone's back tilted %.0f° down (%.1f %.1f %.1f), ".format(down, x, y, z) + one(r) +
+            runCatching { r.physicalCameraTotalResults.entries.joinToString("") { (id, p) -> "; $id: " + one(p) } }.getOrDefault("") + "; maker's: " + own.ifEmpty { "none" }
+    }
+
     /** What the HAL's last capture result says it did, for the probe's report. */
     fun describeResult(): String {
         val r = latestResult ?: return "no capture result"
@@ -354,6 +624,7 @@ class IspCamera(
 
     private fun closeNow() {
         wanted = false
+        runCatching { feelHolding(false) }
         generation++
         runCatching { session?.close() }
         session = null
@@ -365,6 +636,15 @@ class IspCamera(
 
     companion object {
         private const val TAG = "AuthRec"
+
+        /** How far ahead a tap's frames are asked for: more than the camera has under way at once. */
+        private const val ROOM = 1.12f
+        private val ALIGN_WORDS = listOf("sat", "crop", "shift", "dist", "fov", "align", "ois", "zoom", "macro", "parallax")
+        private const val ON_ITS_WAY_MS = 300L
+        /** A finger's flick: 0.6x to 2.6x in a good half second, quick but without leaps from frame to frame (natural logarithm a second; and a second to get there). */
+        private const val MOST_SPEED = 4f
+        private const val MOST_GAIN = 30f
+        private const val AHEAD_S = 0.27f
 
         private const val QTI_SATURATION = "org.codeaurora.qcamera3.saturation.use_saturation"
         private const val QTI_SATURATION_RANGE = "org.codeaurora.qcamera3.saturation.range"

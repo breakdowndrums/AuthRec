@@ -19,6 +19,8 @@ balance, colour matrix, lens shading).
 - ISP source as an option: the camera's own 10-bit HLG video with your log and look on top, for
   far less heat, with the phone's sharpening, noise reduction and colour boost turned down where
   it allows (its tone stays in the picture)
+- Electronic stabilization by the gyroscope (Off / Standard / Strong: 10 or 20 % of the picture
+  on each axis), row by row against rolling shutter; the lens's own stabilization rests meanwhile
 - Pause / resume, stills while recording (the recorded frame, with the look)
 
 **Lenses and zoom**
@@ -26,7 +28,10 @@ balance, colour matrix, lens shading).
 - Zoom by pinch or by sliding along the lens track, with a ruler showing the zoom and its 35 mm
   equivalent; past the next lens's field of view that lens takes over, also in the middle of a clip
   (Settings → App → Zoom changes lens)
-- Change lens while recording: the clip carries on
+- Change lens while recording: the clip carries on. On phones with a logical back camera the next
+  lens is started and focused as soon as a zoom heads for it; the two pictures are laid over each
+  other and blended, live (elsewhere the
+  picture holds for up to a second); with the ISP source the phone's own zoom does it
 
 **Looks**
 - Live 3D LUTs and looks; LUT import; profiles (the look with its adjustments and the video

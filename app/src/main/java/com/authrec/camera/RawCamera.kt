@@ -54,6 +54,9 @@ data class SensorInfo(
     val minFocusDiopters: Float,
     val maxAfRegions: Int,
     val maxAeRegions: Int,
+    /** Focal length over the sensor's width and over its height (0 where the camera doesn't say): for stab.Stabilizer. */
+    val focalX: Float = 0f,
+    val focalY: Float = 0f,
 )
 
 /**
@@ -91,6 +94,11 @@ data class CaptureSettings(
     val longExposure: Boolean = false,
     /** The flash unit lit steadily (a video light), where the lens has one ([RawCamera.hasTorch]). */
     val torch: Boolean = false,
+    /**
+     * The picture is stabilized from the gyroscope (stab.Stabilizer): the lens must hold still
+     * then, or what its own stabilization took out already is corrected a second time.
+     */
+    val gyroStab: Boolean = false,
 )
 
 /** Per-frame metadata from the ISP's 3A, applied by our own pipeline instead of the ISP. */
@@ -128,6 +136,8 @@ class FrameMeta(
      * by its own time not one frame found its result (0 of 90, 2026-12-22); its 3x now and then isn't.
      */
     val combinedTimestamp: Long = 0L,
+    /** From the first row's exposure start to the last row's (rolling shutter); 0 if not reported. */
+    val skewNs: Long = 0L,
 ) {
     /** Whether this belongs to the RAW image with [imageTimestamp]. */
     fun isOf(imageTimestamp: Long) = imageTimestamp != 0L && (imageTimestamp == timestamp || imageTimestamp == combinedTimestamp)
@@ -140,7 +150,7 @@ class FrameMeta(
  * Everything that touches the device or session runs on [handler]'s thread, including close and
  * release, so a lens switch can't pull the session out from under a request being built.
  */
-class RawCamera(
+class RawCamera internal constructor(
     private val context: Context,
     private val handler: Handler,
     /** Which lens to stream; null = first back camera with RAW. */
@@ -155,6 +165,8 @@ class RawCamera(
     val variant: Int = 0,
     /** This lens takes over a running clip (see [RawMark]). */
     inClip: Boolean = false,
+    /** The session this lens shares with the others ([LensDeck]); null: a camera of its own. */
+    private val deck: LensDeck? = null,
     /** Called on the camera thread when the camera fails or disconnects; the device is closed by then. */
     private val onFailure: (String) -> Unit,
 ) {
@@ -334,6 +346,8 @@ class RawCamera(
             minFocusDiopters = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f,
             maxAfRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0,
             maxAeRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0,
+            focalX = focalShares(chars).first,
+            focalY = focalShares(chars).second,
         )
 
         val pattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
@@ -363,7 +377,7 @@ class RawCamera(
         // output to produce, and with RAW alone it reports placeholder values.
         val aspect = size.width.toFloat() / size.height
         val minWidth = if (variant == 0) 320 else 640
-        metering = if (variant.coerceAtMost(lastVariant) >= 2) null else {
+        metering = if (deck != null || variant.coerceAtMost(lastVariant) >= 2) null else {
             val yuvSize = map.getOutputSizes(ImageFormat.YUV_420_888)
                 .filter { it.width >= minWidth && abs(it.width.toFloat() / it.height - aspect) < 0.02f }
                 .minByOrNull { it.width * it.height } ?: Size(640, 480)
@@ -379,8 +393,29 @@ class RawCamera(
     fun open(settings: CaptureSettings) {
         this.settings = settings
         // Set here too, so the watchdog never compares against an older open while this one queues.
+        if (deck != null) return deck.open(this)
         openRequestedMs = SystemClock.elapsedRealtime()
         handler.post { if (!opened) openNow() }
+    }
+
+    // ---- As one of a [LensDeck]'s lenses ----
+
+    /** What it will ask for once it leads, without asking now. */
+    internal fun prepare(settings: CaptureSettings) { this.settings = settings }
+    internal fun rawOutput() = output(reader.surface)
+    internal fun noteOpening() {
+        openRequestedMs = SystemClock.elapsedRealtime()
+        layoutTried = true
+        resultsSeen = 0
+        metaLookups = 0
+        metaMatched = 0
+    }
+    internal fun noteIspPicture(img: android.media.Image) { ispLinearLogAverage = yLogAverage(img) }
+    internal fun hasOwnResult(result: TotalCaptureResult) = lens?.physicalId?.let { it in result.physicalCameraTotalResults } == true
+    internal fun takesAfTrigger() = settings.af == AfMode.TAP && info.minFocusDiopters > 0f && !zoomRouted
+    internal fun releaseReader() {
+        reader.close()
+        frameThread.quitSafely()
     }
 
     private val name get() = "lens ${lens?.key ?: info.cameraId}${lens?.zoomRatio?.takeIf { it != 1f }?.let { " @%.2fx".format(it) } ?: ""}"
@@ -484,6 +519,7 @@ class RawCamera(
     /** Applies [settings] to the running stream (or remembers them until the session is up). */
     fun update(settings: CaptureSettings) {
         this.settings = settings
+        deck?.settings(settings)
         // One waiting is enough, it sends the latest: a drag on the focus bar asks faster than the camera service answers.
         if (updateWaiting.compareAndSet(false, true)) handler.post {
             updateWaiting.set(false)
@@ -495,10 +531,13 @@ class RawCamera(
     /** Focuses once at [CaptureSettings.focusPoint] (TAP) and holds; call again to refocus there. */
     fun tapToFocus(settings: CaptureSettings) {
         this.settings = settings
+        deck?.settings(settings)
+        deck?.leadBy(this)
         handler.post { applySettings(triggerAf = true) }
     }
 
     private fun applySettings(triggerAf: Boolean) {
+        if (deck != null) return deck.apply(triggerAf)
         val d = device ?: return
         val s = session ?: return
         val st = settings
@@ -537,7 +576,7 @@ class RawCamera(
     private fun output(surface: Surface) = OutputConfiguration(surface).apply { lens?.physicalId?.let { setPhysicalCameraId(it) } }
 
     /** Repeating-request settings (exposure, focus, white balance) for [targets]. */
-    private fun buildRequest(d: CameraDevice, targets: List<Surface>): CaptureRequest.Builder {
+    internal fun buildRequest(d: CameraDevice, targets: List<Surface>): CaptureRequest.Builder {
         val st = settings
         val frameNs = 1_000_000_000L / st.fps
         val region = st.focusPoint?.let { meteringRegion(it) }
@@ -585,6 +624,8 @@ class RawCamera(
             // Photo mode asks for optical stabilization; otherwise it's the template's (the HAL's) default.
             if (st.longExposure && hasOis) {
                 set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+            } else if (st.gyroStab && hasOis) {
+                set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
             }
             // A tapped spot also weights auto exposure, unless exposure is ours (manual / priority).
             if (st.ae in listOf(AeMode.AUTO, AeMode.LOCKED) && region != null && info.maxAeRegions > 0) {
@@ -637,8 +678,10 @@ class RawCamera(
     private fun meteringRegion(p: PointF): MeteringRectangle {
         val a = requestArray
         val half = a.width() / 20
-        val cx = (a.left + p.x * a.width()).toInt()
-        val cy = (a.top + p.y * a.height()).toInt()
+        // Zoomed in further than the lens's own view, the array is only the middle of our picture.
+        val o = lens?.overZoom ?: 1f
+        val cx = (a.left + (0.5f + (p.x - 0.5f) * o) * a.width()).toInt()
+        val cy = (a.top + (0.5f + (p.y - 0.5f) * o) * a.height()).toInt()
         val x = (cx - half).coerceIn(a.left, a.right - 2 * half)
         val y = (cy - half).coerceIn(a.top, a.bottom - 2 * half)
         return MeteringRectangle(x, y, 2 * half, 2 * half, MeteringRectangle.METERING_WEIGHT_MAX)
@@ -791,14 +834,17 @@ class RawCamera(
     fun simulateFailure() = handler.post { if (opened) fail("simulated failure") }
 
     /** Closes the device (asynchronously, on the camera thread); [open] can follow at once. */
-    fun close() = handler.post { closeNow() }
+    fun close() { if (deck != null) deck.close() else handler.post { closeNow() } }
 
     /** Closes the device and the readers; the camera object can't be used after this. */
-    fun release() = handler.post {
-        closeNow()
-        reader.close()
-        metering?.close()
-        frameThread.quitSafely()
+    fun release() {
+        if (deck != null) deck.release() // the other lenses' readers with it
+        else handler.post {
+            closeNow()
+            reader.close()
+            metering?.close()
+            frameThread.quitSafely()
+        }
     }
 
     private fun closeNow() {
@@ -814,11 +860,72 @@ class RawCamera(
         if (had && ms > 300) EventLog.log("$name: closing took $ms ms")
     }
 
+    @Volatile private var focusSince = 0L
+    /**
+     * For how long this lens has stood in focus (or given up looking), ms; 0: it's still at it. Among
+     * a deck's lenses only the one the logical camera has made its own is focused at all, a quarter of
+     * a second after it's asked to; until then its result repeats the state of the one before.
+     */
+    internal fun focusSettledMs(): Long = focusSince.let { if (it == 0L) 0L else SystemClock.elapsedRealtime() - it }
+
+    @Volatile private var activeSince = 0L
+    /**
+     * This lens stands within [by] dioptres of [at], whatever its autofocus is still about: a lens
+     * beside it is in focus there, and the X14's agree on distances to a few hundredths (2.05 and 2.04,
+     * 2026-12-22). By its own word only, so not before the logical camera has made it its own.
+     */
+    internal fun focusNear(at: Float, by: Float): Boolean = activeSince.let { it != 0L && SystemClock.elapsedRealtime() - it >= 60 } &&
+        latestMeta?.let { abs(it.focusDiopters - at) <= by } == true
+
+    /** When this lens's autofocus was last seen done, and when with success and where: it stays there while another lens focuses. */
+    @Volatile internal var settledAtMs = 0L
+        private set
+    @Volatile internal var sharpAtMs = 0L
+        private set
+    @Volatile internal var sharpAt = 0f
+        private set
+    /** Its turn to focus, and still at it; and all but there: it has moved, and hardly moves any more. */
+    @Volatile internal var focusHunting = false
+        private set
+    @Volatile internal var focusClosing = false
+        private set
+    private var focusFrom = 0f
+    private var focusMoved = false
+    private val focusTrail = ArrayDeque<Float>()
+
+    private fun noteFocus(meta: FrameMeta, active: String?) {
+        val before = activeSince
+        if (active == null || active != lens?.physicalId) activeSince = 0L else if (activeSince == 0L) activeSince = SystemClock.elapsedRealtime()
+        val there = !meta.lensMoving && (lens?.physicalId == null || active == null || active == lens.physicalId) &&
+            abs(meta.focusDiopters - (latestMeta?.focusDiopters ?: Float.NaN)) < 0.02f &&
+            meta.afState in intArrayOf(CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED, CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED,
+                CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED, CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED)
+        val now = SystemClock.elapsedRealtime()
+        if (!there) focusSince = 0L else if (focusSince == 0L) focusSince = now
+        if (before == 0L || activeSince == 0L) {
+            focusFrom = meta.focusDiopters
+            focusMoved = false
+            focusTrail.clear()
+        }
+        focusTrail.addLast(meta.focusDiopters)
+        while (focusTrail.size > 4) focusTrail.removeFirst()
+        if (abs(meta.focusDiopters - focusFrom) > 0.08f) focusMoved = true
+        focusHunting = activeSince != 0L && !there
+        focusClosing = activeSince != 0L && now - activeSince >= 200 && focusMoved && focusTrail.size == 4 && focusTrail.max() - focusTrail.min() <= 0.15f
+        if (there && now - focusSince >= 100) {
+            settledAtMs = now
+            if (meta.afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED || meta.afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED) {
+                sharpAtMs = now
+                sharpAt = meta.focusDiopters
+            }
+        }
+    }
+
     private var afLogged = 0L
     /** Debug: log AF state on every frame. */
     @Volatile var afVerbose = false
 
-    private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
+    internal val captureCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureFailed(s: CameraCaptureSession, request: CaptureRequest, failure: android.hardware.camera2.CaptureFailure) {
             // Single failed frames happen; only a run of them is worth a line in the event log.
             capturesFailed++
@@ -864,6 +971,7 @@ class RawCamera(
             // Odd metadata from an unusual lens must never take the app down; keep the last good frame's.
             runCatching { toMeta(physical ?: result, origin, combined) }
                 .onSuccess { meta ->
+                    noteFocus(meta, active)
                     latestMeta = meta
                     synchronized(recentMeta) {
                         recentMeta.addLast(meta)
@@ -938,6 +1046,7 @@ class RawCamera(
             timestamp = (result.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L) + if (debugStamps >= 1) 7_000_000L else 0L,
             combinedTimestamp = combinedTimestamp + if (debugStamps >= 2) 7_000_000L else 0L,
             noise = noise,
+            skewNs = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L,
         )
     }
 
@@ -952,6 +1061,13 @@ class RawCamera(
     val frameThread = HandlerThread("raw frames", Process.THREAD_PRIORITY_VIDEO).apply { start() }
 
     companion object {
+        /** Focal length over the sensor's width and height, from its physical size; 0 to 0 where either is missing. */
+        fun focalShares(c: CameraCharacteristics): Pair<Float, Float> {
+            val focal = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return 0f to 0f
+            val sensor = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.takeIf { it.width > 0 && it.height > 0 } ?: return 0f to 0f
+            return focal / sensor.width to focal / sensor.height
+        }
+
         private const val TAG = "AuthRec"
         /** Debug: this many upcoming opens fail right after opening (exercises the retry ladder). */
         @Volatile var debugFailOpens = 0
