@@ -88,7 +88,7 @@ object Diagnostics {
         appendLine("== Cameras ==")
         append(runCatching { cameraReport(context) }.getOrElse { "failed: $it\n" })
         appendLine()
-        for (name in listOf("lenses", "authrec", "reccheck")) {
+        for (name in listOf("lenses", "routes", "authrec", "reccheck")) {
             appendLine("== Settings: $name ==")
             context.getSharedPreferences(name, Context.MODE_PRIVATE).all.toSortedMap().forEach { (k, v) -> appendLine("$k = $v") }
             appendLine()

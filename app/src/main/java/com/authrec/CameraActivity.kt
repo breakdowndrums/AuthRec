@@ -34,17 +34,24 @@ import android.widget.SeekBar
 import android.widget.TextView
 import com.authrec.camera.AeMode
 import com.authrec.camera.AfMode
+import com.authrec.camera.AfProof
 import com.authrec.camera.CaptureSettings
+import com.authrec.camera.FocusArea
+import com.authrec.camera.FrameMeta
 import com.authrec.camera.Lens
 import com.authrec.camera.LensProbe
+import com.authrec.camera.LensRoutes
 import com.authrec.camera.RawCamera
+import com.authrec.camera.TapHold
 import com.authrec.isp.IspCamera
 import com.authrec.isp.IspModes
 import com.authrec.isp.IspRenderer
 import com.authrec.color.CubeLut
 import com.authrec.color.LogProfile
 import com.authrec.color.Look
+import com.authrec.gl.AutoExposure
 import com.authrec.gl.Evo
+import com.authrec.gl.LevelHandover
 import com.authrec.color.Looks
 import com.authrec.gl.Renderer
 import com.authrec.record.PhotoSaver
@@ -927,12 +934,16 @@ class CameraActivity : Activity() {
         // AE uncompensated: the ISP's tone mapping partly undoes exposure compensation, and a
         // gain chasing it would cancel the user's EV. So it learns at EV 0 in AUTO and holds otherwise.
         // EVO's real exposure rides on AE compensation too (Auto; Locked keeps what it had).
-        val evoSensor = if (capture.ae == AeMode.AUTO || capture.ae == AeMode.LOCKED) evoSensorEv else 0f
-        r?.autoGainFrozen = capture.ae == AeMode.MANUAL || capture.ae == AeMode.PRIORITY || abs(exposureEv) > 0.05f || evoSensor != 0f
+        // Where the app exposes the lens itself, all of that is as in Priority.
+        val auto = capture.ae == AeMode.AUTO || capture.ae == AeMode.LOCKED
+        val byApp = auto && r?.meter != null
+        val evoSensor = if (auto && !byApp) evoSensorEv else 0f
+        r?.autoGainFrozen = !auto || byApp || abs(exposureEv) > 0.05f || evoSensor != 0f
         r?.nightLimit = capture.ae != AeMode.MANUAL
-        val evoAllowed = capture.ae == AeMode.AUTO || capture.ae == AeMode.LOCKED
+        r?.levelHeld = capture.ae == AeMode.LOCKED
+        val evoAllowed = auto && !byApp
         // The renderer takes these as one set per frame (Renderer.Exposure).
-        when (capture.ae) {
+        when (if (byApp) AeMode.PRIORITY else capture.ae) {
             AeMode.AUTO, AeMode.LOCKED -> {
                 val info = camera?.info
                 val step = info?.evStep ?: (1f / 3)
@@ -950,8 +961,9 @@ class CameraActivity : Activity() {
                     evoGrantedEv = (steps - user) * step, evoUserEv = exposureEv, evoSensorAllowed = evoAllowed)
                 if (steps != capture.evSteps) setCapture(capture.copy(evSteps = steps), updateUiNow = false)
             }
-            // The loop's target carries the user's EV.
-            AeMode.PRIORITY -> r?.exposure = Renderer.Exposure(sensorCompEv = exposureEv, evoUserEv = exposureEv, evoSensorAllowed = evoAllowed)
+            // The loop's target carries the user's EV (the app's auto exposure says how much of it so far: the
+            // night limit would take the rest for a darker scene).
+            AeMode.PRIORITY -> r?.exposure = Renderer.Exposure(sensorCompEv = if (byApp) appEvDone else exposureEv, evoUserEv = exposureEv, evoSensorAllowed = evoAllowed)
             AeMode.MANUAL -> r?.exposure = Renderer.Exposure(offsetEv = exposureEv, evoUserEv = exposureEv, evoSensorAllowed = evoAllowed)
         }
         applyEvo()
@@ -1063,7 +1075,7 @@ class CameraActivity : Activity() {
         renderer?.peaking = mf
         if (mf) focusSquare.visibility = View.GONE
         exposureSlider.setValue(exposureEv)
-        exposureSlider.sensorRange = when (capture.ae) {
+        exposureSlider.sensorRange = when (if (renderer?.meter != null && capture.ae == AeMode.AUTO) AeMode.PRIORITY else capture.ae) {
             // Beyond the AE compensation range the rest is digital gain.
             AeMode.AUTO, AeMode.LOCKED -> camera?.info?.let { it.evRange.lower * it.evStep..it.evRange.upper * it.evStep }
                 ?: ispCamera?.let { it.evRange.lower * it.evStep..it.evRange.upper * it.evStep } ?: -EV_RANGE..EV_RANGE
@@ -1096,6 +1108,7 @@ class CameraActivity : Activity() {
 
     private fun setMode(simple: Boolean, photo: Boolean) {
         if (photoBusy || recorder != null || stopping) return
+        if (photo) leaveUnproven()
         this.simple = simple
         this.photo = photo
         var c = capture.copy(longExposure = photo)
@@ -1462,7 +1475,9 @@ class CameraActivity : Activity() {
     /** Double-tap: focus (and metering) back to the whole scene, automatic. */
     internal fun resetFocusToAuto() {
         focusSquare.visibility = View.GONE
+        stopHoldingTap()
         if (capture.af == AfMode.MANUAL && !simple) return
+        cutAfProof()
         stopSpotWatch()
         softAf?.cancel()
         if (hasAf() && usesSoftwareAf()) {
@@ -1481,8 +1496,8 @@ class CameraActivity : Activity() {
 
     private fun softAfKey() = "softAf:${lenses.getOrNull(lensIndex)?.key}"
 
-    /** True once we've seen this lens ignore the ISP's autofocus. */
-    private fun usesSoftwareAf() = camera?.zoomRouted != true && prefs.getBoolean(softAfKey(), false)
+    /** True once we've seen this lens ignore the ISP's autofocus. (Opened by itself by choice, it was seen to work: [aloneByChoice].) */
+    private fun usesSoftwareAf() = camera?.zoomRouted != true && if (aloneByChoice()) aloneSilent else prefs.getBoolean(softAfKey(), false)
 
     private fun hasAf() = (camera?.info?.minFocusDiopters ?: 0f) > 0f
 
@@ -1491,11 +1506,15 @@ class CameraActivity : Activity() {
      * spot (the mode stays "AF: Auto"); true: focus once there and hold ("AF: Locked").
      * Uses the ISP's AF; a lens whose ISP ignores the AF trigger (its state stays inactive) is
      * switched to our contrast AF for good. Zoom-routed lenses always use contrast AF for a spot:
-     * their native AF ignores regions and triggers.
+     * their native AF ignores regions and triggers. Those opened by themselves in their place go
+     * where they're told, the X14's telephoto at once; where that says it found nothing, ours looks.
+     * Unless [lock]ed, a spot has the focus until the camera looks at another scene ([holdTap]).
      */
     private fun focusAt(u: Float, v: Float, lock: Boolean = false) {
         val cam = camera ?: return
-        if (hasAf() && (usesSoftwareAf() || cam.zoomRouted)) {
+        cutAfProof()
+        if (lock) stopHoldingTap() else holdTap(cam, u, v)
+        if (hasAf() && (usesSoftwareAf() || cam.zoomRouted || aloneByChoice() && ownTaps)) {
             runSoftwareAf(u, v, continuous = !lock)
             return
         }
@@ -1521,7 +1540,55 @@ class CameraActivity : Activity() {
                 runSoftwareAf(u, v, continuous = !lock)
             }
         }, 900)
+        if (aloneByChoice()) info.postDelayed({ // 5: it gave up
+            if (capture.af == AfMode.TAP && camera === cam && capture.focusPoint == PointF(u, v) && cam.latestMeta?.afState == 5) {
+                Log.i(TAG, "The phone's autofocus found nothing at the spot; looking ourselves")
+                runSoftwareAf(u, v, continuous = !lock)
+            }
+        }, 1500)
         if (!lock) watchSpot(cam, u, v)
+    }
+
+    /** Debug (adb owntaps=true): on a lens opened by itself taps go to our contrast AF, as before 2026-12-23. */
+    private var ownTaps = false
+    /** Debug (adb sharecolour=false): see [Renderer.shareColour]. */
+    private var shareColour = true
+    private var tapHold: Runnable? = null
+
+    /** Gives the focus (and metering) of a tap at (u, v) back to the camera once it looks at something else ([TapHold]). */
+    private fun holdTap(cam: RawCamera, u: Float, v: Float) {
+        stopHoldingTap()
+        val r = renderer ?: return
+        val hold = TapHold(u, v)
+        var last: TapHold.Shot? = null
+        r.scene = null
+        r.sceneWanted = true
+        var told = 0
+        val tick = object : Runnable {
+            override fun run() {
+                if (tapHold !== this) return
+                if (camera !== cam || renderer !== r || capture.focusPoint == null) return stopHoldingTap()
+                info.postDelayed(this, 100)
+                val shot = r.scene
+                if (shot == null || shot === last || photoBusy) return
+                last = shot
+                val gone = hold.look(SystemClock.elapsedRealtime(), shot)
+                if (cam.afVerbose && ++told % 5 == 0) Log.d(TAG, "Tap: scene %.2f, spot %.2f".format(hold.scene, hold.spot))
+                if (!gone) return
+                Log.i(TAG, "Another scene than the tap's (scene %.2f, spot %.2f): focus is the camera's again".format(hold.scene, hold.spot))
+                resetFocusToAuto()
+                updateUi()
+            }
+        }
+        tapHold = tick
+        info.postDelayed(tick, 100)
+    }
+
+    private fun stopHoldingTap() {
+        val tick = tapHold ?: return
+        info.removeCallbacks(tick)
+        tapHold = null
+        renderer?.sceneWanted = false
     }
 
     /**
@@ -1606,6 +1673,11 @@ class CameraActivity : Activity() {
             sensorClockNs = { if (cam.info.timestampsAreBoottime) SystemClock.elapsedRealtimeNanos() else System.nanoTime() },
             moveLens = { d -> capture = capture.copy(focusDiopters = d); cam.update(capture) },
             onLocked = { d -> Log.i(TAG, "contrast AF locked at %.2f diopters (%.2f m)".format(d, if (d > 0) 1 / d else Float.POSITIVE_INFINITY)) },
+            onNothing = {
+                note("Nothing to focus on there")
+                resetFocusToAuto()
+                updateUi()
+            },
         ).also { it.start(floatArrayOf(u - half, v - half, u + half, v + half), continuous, spot = meter) }
         updateUi()
     }
@@ -1617,6 +1689,9 @@ class CameraActivity : Activity() {
             updateUi()
             return
         }
+        // (The check may have the lens out of focus just now: then where it was in focus counts.)
+        val inFocusAt = afProof?.takeIf { !it.thrownTo.isNaN() }?.focusedAt
+        cutAfProof()
         val soft = usesSoftwareAf()
         Log.d(TAG, "cycleAf from ${capture.af} soft=$soft continuous=$softContinuous")
         focusSquare.visibility = View.GONE
@@ -1630,9 +1705,46 @@ class CameraActivity : Activity() {
         } else {
             softAf?.cancel()
             // Manual focus starts where focus is now.
-            val d = if (soft) capture.focusDiopters else camera?.latestMeta?.focusDiopters ?: 0f
-            setCapture(capture.copy(af = AfMode.MANUAL, focusDiopters = d, focusPoint = null))
+            if (soft) setCapture(capture.copy(af = AfMode.MANUAL, focusPoint = null)) else holdFocus(inFocusAt)
         }
+    }
+
+    /** By how much each lens in use so far reports itself nearer than it was asked to focus ([holdFocus]). */
+    private val reportsNearer = mutableMapOf<String, Float>()
+
+    /**
+     * Manual focus where the phone's autofocus has the lens now. Asked for the distance it reports, a
+     * lens can go elsewhere: the X14's telephoto reports 0.1 to 0.3 diopters more than it's asked for,
+     * by itself and through its combined camera (up to 10 pixels of blur; 2026-12-22). So once it's
+     * there, it's asked again for as much less.
+     */
+    private fun holdFocus(inFocusAt: Float?) {
+        val cam = camera
+        val lens = lenses.getOrNull(lensIndex)?.key
+        val at = inFocusAt ?: cam?.latestMeta?.focusDiopters ?: 0f
+        val asked = (at - (reportsNearer[lens] ?: 0f)).coerceAtLeast(0f)
+        Log.i(TAG, "Manual focus from %.2f D".format(at) + if (inFocusAt != null) " (the check had it out of focus)" else "")
+        setCapture(capture.copy(af = AfMode.MANUAL, focusDiopters = asked, focusPoint = null))
+        if (cam == null || lens == null) return
+        val since = SystemClock.elapsedRealtime()
+        var last = Float.NaN
+        info.postDelayed(object : Runnable {
+            override fun run() {
+                if (camera !== cam || capture.af != AfMode.MANUAL || capture.focusDiopters != asked) return // the user has moved it
+                val meta = cam.latestMeta ?: return
+                val now = meta.focusDiopters
+                // Not there yet: what is reported is still the autofocus's (switched off, its state is 0), or the lens is on
+                // its way, or hasn't set out. (Half a diopter off for good would be no such offset either.)
+                if (meta.afState != 0 || meta.lensMoving || abs(now - last) !in 0f..0.01f || abs(now - at) > 0.5f) {
+                    last = now
+                    if (SystemClock.elapsedRealtime() - since < 1500) info.postDelayed(this, 100)
+                    return
+                }
+                if (abs(now - at) < 0.03f) return
+                reportsNearer[lens] = now - asked
+                setCapture(capture.copy(focusDiopters = (asked - (now - at)).coerceAtLeast(0f)))
+            }
+        }, 300)
     }
 
     /** After switching lenses: focus modes and tap points don't carry over between lenses. */
@@ -1641,13 +1753,212 @@ class CameraActivity : Activity() {
         softAf?.cancel()
         softAf = null
         focusSquare.visibility = View.GONE
-        capture = capture.copy(af = AfMode.CONTINUOUS, focusPoint = null)
+        capture = capture.copy(af = AfMode.CONTINUOUS, focusPoint = null, focusWide = false)
+        focusArea = FocusArea()
         if (hasAf() && usesSoftwareAf()) {
             softContinuous = true
             capture = capture.copy(af = AfMode.SOFTWARE)
             // Give the stream a moment to start before the first sweep.
-            info.postDelayed({ if (capture.af == AfMode.SOFTWARE && softContinuous) runSoftwareAf(0.5f, 0.5f, continuous = true, meter = false) }, 1200)
+            info.postDelayed({ if (capture.af == AfMode.SOFTWARE && softContinuous && usesSoftwareAf() && afProof == null) runSoftwareAf(0.5f, 0.5f, continuous = true, meter = false) }, 1200)
         }
+    }
+
+    // ---- A lens opened by itself instead of through its combined camera (camera.LensRoutes) ----
+
+    private val routes by lazy { LensRoutes(this) }
+    /** Lenses that failed by themselves in this session: through the combined camera. */
+    private val aloneFailed = mutableSetOf<String>()
+    /** The lens in use is opened by itself though its combined camera hasn't failed: so its own autofocus runs. */
+    private fun aloneByChoice(): Boolean {
+        val l = lenses.getOrNull(lensIndex) ?: return false
+        return l.zoomRatio == 1f && twinOf(l)?.let { it.key !in nativeFailed } == true
+    }
+    /**
+     * The app exposes the lens in use and tells its autofocus where to look: opened by itself where this phone was
+     * seen to do well that way, or is being seen to. Where it only stands in for a combined camera that failed,
+     * on a phone nothing of that is known of, all of it stays the phone's, as it always was.
+     */
+    private fun runByApp(): Boolean {
+        val l = lenses.getOrNull(lensIndex)?.takeIf { it.zoomRatio == 1f } ?: return false
+        val combined = twinOf(l) ?: return false
+        return combined.key !in nativeFailed || routes.proven(combined)
+    }
+    /** By choice by itself, and its autofocus has fallen silent: ours until the next lens change. */
+    private var aloneSilent = false
+    private var silentTicks = 0
+    private var aloneTicks = 0
+    private var darkTicks = 0
+    /** Lenses by themselves that stopped after streaming well and got their one more go of this session ([onCameraFailure]). */
+    private val aloneSecondGo = mutableSetOf<String>()
+
+    /** The check of a lens's own autofocus, while it runs. */
+    private var afProof: AfProof? = null
+    /**
+     * The lens in use was opened by itself for that check and hasn't come through it yet. One that was
+     * cut short (a tap to focus, a pause) starts again once the lens's own autofocus is in charge
+     * ([watchAlone]), and neither clip nor photo is taken on trust ([leaveUnproven]).
+     */
+    private var onProbation = false
+    /** Its autofocus has at least searched and come to rest in what was seen of it (AfProof.alive). */
+    private var seenAlive = false
+    /** The screen is being touched, or was last then: the check throws the lens out of focus only while nobody is at it. */
+    private var touched = false
+    private var lastTouchMs = 0L
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        touched = ev.actionMasked != MotionEvent.ACTION_UP && ev.actionMasked != MotionEvent.ACTION_CANCEL
+        lastTouchMs = SystemClock.elapsedRealtime()
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun mayCheckAf() = resumed && recorder == null && !stopping && !photo && !photoBusy && source == Source.RAW
+
+    /** Whether going to [combined]'s lens now is the occasion to see if it focuses by itself. */
+    private fun afProofDue(combined: Lens, alone: Lens) = mayCheckAf() &&
+        combined.key !in nativeFailed && alone.key !in aloneFailed && routes.checkDue(combined, alone)
+
+    /**
+     * The lens that has just taken over by itself shows whether it can focus (see [AfProof]); the
+     * outcome decides which way it's opened from now on.
+     */
+    private fun startAfProof() {
+        val cam = camera ?: return
+        val r = renderer ?: return
+        val combined = lenses.getOrNull(lensIndex)?.let { twinOf(it) } ?: return
+        if (!hasAf()) { // nothing to prove; whether it streams, the watchdog sees
+            onProbation = false
+            return routes.works(combined)
+        }
+        val proof = AfProof(cam.info.minFocusDiopters)
+        afProof = proof
+        r.middleEvery = 1
+        EventLog.log("Lens ${cam.info.cameraId} by itself: seeing whether it focuses")
+        fun move(af: AfMode, d: Float) {
+            capture = capture.copy(af = af, focusDiopters = d, focusPoint = null)
+            cam.update(capture)
+        }
+        var last = 0L
+        info.post(object : Runnable {
+            override fun run() {
+                if (afProof !== proof) return
+                if (camera !== cam || renderer !== r) return cutAfProof()
+                val meta = cam.latestMeta
+                val seen = r.middle
+                if (meta != null && seen != null && seen.timestamp != last) {
+                    last = seen.timestamp
+                    val ev = (Math.log(maxOf(meta.iso.toDouble() * meta.exposureNs, 1.0)) / Math.log(2.0)).toFloat()
+                    val step = proof.frame(SystemClock.elapsedRealtime(), seen.detail, seen.noise, ev, meta.focusDiopters, meta.afState,
+                        mayThrow = !touched && SystemClock.elapsedRealtime() - lastTouchMs > 700)
+                    when (step) {
+                        AfProof.Step.WAIT -> {}
+                        AfProof.Step.THROW -> {
+                            softContinuous = true // as the AF label has it
+                            move(AfMode.SOFTWARE, proof.thrownTo)
+                        }
+                        AfProof.Step.LET_GO -> move(AfMode.CONTINUOUS, 0f)
+                        else -> return endAfProof(proof, step, cam, combined)
+                    }
+                }
+                info.postDelayed(this, 15)
+            }
+        })
+    }
+
+    private fun endAfProof(proof: AfProof, step: AfProof.Step, cam: RawCamera, combined: Lens) {
+        val id = cam.info.cameraId
+        cutAfProof()
+        onProbation = false
+        val stay = when (step) {
+            AfProof.Step.WORKS -> true.also {
+                EventLog.log("Lens $id by itself: its autofocus works (${proof.summary}): opened that way from now on")
+                routes.works(combined)
+            }
+            AfProof.Step.FAILS -> false.also {
+                EventLog.log("Lens $id by itself: no autofocus (${proof.summary})")
+                routes.doesntFocus(combined)
+            }
+            else -> proof.alive.also {
+                EventLog.log("Lens $id by itself: can't tell whether it focuses here (${proof.summary}); ${if (it) "it stays for now" else "back to ${combined.key}"}")
+                routes.unclear(combined, tried = !proof.thrownTo.isNaN(), alive = proof.alive)
+            }
+        }
+        if (!stay) switchLens(lenses.indexOf(combined), keepZoom = true, exact = true)
+    }
+
+    /** Ends the check where it is, with the lens back in the hands of its own autofocus. */
+    private fun cutAfProof() {
+        val proof = afProof ?: return
+        afProof = null
+        if (proof.alive) seenAlive = true
+        renderer?.let { if (it.middleEvery > 0) it.middleEvery = LOOK_EVERY }
+        if (proof.out) {
+            capture = capture.copy(af = AfMode.CONTINUOUS, focusPoint = null)
+            camera?.update(capture)
+        }
+    }
+
+    /**
+     * Before a clip or Photo mode: a lens whose autofocus hasn't given any sign of itself yet goes
+     * back to its combined camera first. (After a tap, or with the focus set by hand, it isn't up to
+     * its autofocus.)
+     */
+    private fun leaveUnproven() {
+        if (!onProbation) return
+        cutAfProof()
+        if (seenAlive || capture.af != AfMode.CONTINUOUS) return
+        val combined = lenses.getOrNull(lensIndex)?.let { twinOf(it) } ?: return
+        EventLog.log("Lens ${lenses[lensIndex].key} by itself: no time to see whether it focuses; back to ${combined.key}")
+        switchLens(lenses.indexOf(combined), keepZoom = true, exact = true)
+    }
+
+    private var focusArea = FocusArea()
+
+    /** Five times a second on a lens opened by itself: what its autofocus is to look at. */
+    private val focusTick: Runnable = object : Runnable {
+        override fun run() {
+            info.removeCallbacks(this)
+            val cam = camera ?: return
+            if (!resumed || !cam.focusMiddle) return
+            info.postDelayed(this, 200)
+            val seen = renderer?.middle ?: return
+            val state = cam.latestMeta?.afState ?: return
+            if (cam.afVerbose) Log.d(TAG, "Middle: detail %.2f, noise %.2f, focus %.2f D, state $state, wide ${focusArea.wide}".format(seen.detail, seen.noise, cam.latestMeta?.focusDiopters))
+            if (capture.af != AfMode.CONTINUOUS || capture.focusPoint != null || photoBusy) return
+            // (2, 6: come to rest in focus, or without.)
+            if (!focusArea.look(SystemClock.elapsedRealtime(), seen.detail, seen.noise, resting = state == 2 || state == 6)) return
+            capture = capture.copy(focusWide = focusArea.wide)
+            cam.update(capture)
+            Log.i(TAG, "Focus goes by ${if (focusArea.wide) "most of the picture: nothing to see in its middle" else "the middle again"} (detail %.2f, noise %.2f)".format(seen.detail, seen.noise))
+        }
+    }
+
+    /** Once a second while frames flow: how light it is; a lens by itself that has been doing well, is still to be checked, finds it too dark, or whose autofocus has nothing to say any more. */
+    private fun watchAlone(cam: RawCamera) {
+        val light = renderer?.light ?: Float.NaN
+        val here = lenses.getOrNull(lensIndex)
+        // (As each lens by itself would see it: a small one gets less. From another sensor that's an estimate, and
+        // one on the light side: by itself, the lens sees within 2 s if it's too dark after all.)
+        if (!light.isNaN() && here?.front == false) lenses.filter { it.zoomRatio == 1f }.forEach { alone ->
+            twinOf(alone)?.let { routes.light(it, if (here.sensorId == alone.sensorId) light else light - (levelDifference(here, alone).takeIf { !it.isNaN() } ?: 0f) + 0.5f) }
+        }
+        if (cam.zoomRouted || !aloneByChoice()) return
+        val combined = twinOf(lenses[lensIndex]) ?: return
+        val free = recorder == null && !stopping && !photoBusy && !touched && source == Source.RAW
+        darkTicks = if (routes.dark(combined) && routes.force == LensRoutes.Force.AUTO && capture.af == AfMode.CONTINUOUS && free) darkTicks + 1 else 0
+        if (darkTicks >= 2) {
+            EventLog.log("Lens ${lenses[lensIndex].key} by itself: too dark for its autofocus (%.1f); through ${combined.key}".format(light))
+            switchLens(lenses.indexOf(combined), keepZoom = true, exact = true)
+            return
+        }
+        if (++aloneTicks % 60 == 0) routes.minuteAlone(combined)
+        if (onProbation && afProof == null && capture.af == AfMode.CONTINUOUS && mayCheckAf()) startAfProof()
+        val silent = afProof == null && hasAf() && capture.af == AfMode.CONTINUOUS && cam.resultsSeen >= 90 && cam.latestMeta?.afState == 0
+        silentTicks = if (silent) silentTicks + 1 else 0
+        if (silentTicks < 4) return
+        silentTicks = 0
+        aloneSilent = true
+        routes.doesntFocus(combined)
+        runSoftwareAf(0.5f, 0.5f, continuous = true, meter = false)
     }
 
     // ---- Exposure ----
@@ -1666,9 +1977,12 @@ class CameraActivity : Activity() {
             priorityTarget = renderer?.rawBrightness?.takeIf { !it.isNaN() && it > 0f }?.toDouble() ?: DEFAULT_PRIORITY_TARGET
         }
         val modeChanged = settings.ae != capture.ae
+        if (settings.ae == AeMode.MANUAL || settings.ae == AeMode.PRIORITY) settings = settings.copy(byApp = false)
         if (modeChanged && settings.ae != AeMode.PRIORITY) {
             priorityExposure = Double.NaN
-            renderer?.exposureTarget = Double.NaN
+            if (!settings.byApp) renderer?.exposureTarget = Double.NaN
+            heldExposure = if (settings.ae == AeMode.LOCKED && settings.byApp) heldAt() else Double.NaN
+            info.post(appExposureTick)
         }
         capture = settings
         if (priorityStarted) {
@@ -1753,9 +2067,11 @@ class CameraActivity : Activity() {
                 val reachable = wanted.coerceIn(lo, hi)
                 priorityAtLimit = reachable < wanted * 0.8
                 val from = priorityExposure.takeIf { !it.isNaN() } ?: measuredAt
-                priorityExposure = from * Math.pow(reachable / from, 0.35).coerceIn(PRIORITY_STEP_DOWN, PRIORITY_STEP_UP)
-                r.exposureTarget = priorityExposure
                 val requested = capture.iso.toDouble() * capture.exposureNs
+                // Just after a lens change it goes up no faster than the picture may (less what is asked for and not there yet).
+                val stepUp = minOf(PRIORITY_STEP_UP, Math.pow(2.0, r.exposureRoom.toDouble()) / maxOf(requested / measuredAt, 1.0)).coerceAtLeast(1.0)
+                priorityExposure = from * Math.pow(reachable / from, 0.35).coerceIn(PRIORITY_STEP_DOWN, stepUp)
+                r.exposureTarget = priorityExposure
                 if (abs(priorityExposure / requested - 1) > 0.03) {
                     val (iso, ns) = splitExposure(priorityExposure)
                     setCapture(capture.copy(iso = iso, exposureNs = ns), updateUiNow = false)
@@ -1806,6 +2122,110 @@ class CameraActivity : Activity() {
             t = maxOf(e / isoLo, info.exposureRangeNs.lower.toDouble())
         }
         return iso.toInt() to t.toLong()
+    }
+
+    // ---- AE: Auto by the app, on a lens opened by itself (gl/AutoExposure) ----
+
+    /** adb appae = false: such a lens is exposed by the phone, to compare. */
+    private var appAe = true
+
+    private fun appExposes() = appAe && runByApp()
+
+    /** The exposure (ISO × ns) it is at, on its way ten times a second, and the one it's held at while locked, without the user's EV (NaN: still to be found). */
+    private var appExposure = Double.NaN
+    private var heldExposure = Double.NaN
+    /** The user's EV asked of it, and how much of that is in it by now. */
+    private var appEvAsked = 0f
+    private var appEvDone = 0f
+    /** How far the phone's own exposure lay from the app's rule on the last lens it exposed (Renderer.exposureHabit), and when. */
+    private var habitNow = Float.NaN
+    private var habitMs = 0L
+
+    /** That, if it was a moment ago, in this light; else what it has been on average. */
+    private fun exposureHabit() = (if (SystemClock.elapsedRealtime() - habitMs < 60_000) habitNow else Float.NaN)
+        .takeIf { !it.isNaN() } ?: prefs.getFloat(HABIT_KEY, 0f)
+
+    private fun splitForApp(cam: RawCamera, exposure: Double) = AutoExposure.split(exposure, cam.info.isoRange.lower, cam.info.isoRange.upper,
+        cam.info.exposureRangeNs.lower, 1e9 / capture.fps, RawCamera.flickerNs, capture.exposureNs)
+
+    private val appExposureTick: Runnable = object : Runnable {
+        override fun run() {
+            info.removeCallbacks(this)
+            val cam = camera ?: return
+            val r = renderer ?: return
+            val meter = r.meter ?: return
+            if (!resumed || capture.ae != AeMode.AUTO && capture.ae != AeMode.LOCKED) return
+            r.meterSpot = capture.focusPoint?.let { floatArrayOf(it.x, it.y) }
+            val metered = if (capture.ae == AeMode.LOCKED && !heldExposure.isNaN()) heldExposure else r.meteredExposure
+            val meta = cam.latestMeta
+            // (A photo's frames all have one exposure.)
+            if (!metered.isNaN() && !photoBusy && meta != null && cam.resultsSeen >= 4) expose(cam, r, meter, metered, meta)
+            info.postDelayed(this, 100)
+        }
+    }
+
+    /** A step towards [metered], the exposure at which the picture is as bright as it should be. */
+    private fun expose(cam: RawCamera, r: Renderer, meter: AutoExposure, metered: Double, meta: FrameMeta) {
+        if (!capture.byApp) { // The phone's own has measured, once (it may do no more than that): on from there.
+            if (meta.iso <= 0 || meta.exposureNs <= 0) return // it doesn't say where that is
+            appExposure = meta.iso.toDouble() * meta.exposureNs
+            capture = capture.copy(byApp = true, iso = meta.iso, exposureNs = meta.exposureNs)
+            cam.update(capture)
+        }
+        val least = cam.info.isoRange.lower.toDouble() * cam.info.exposureRangeNs.lower
+        val most = splitForApp(cam, Double.MAX_VALUE / 4).let { (iso, ns) -> iso.toDouble() * ns }
+        // (Within the camera's range before the user's EV as well: in the dark, -1 EV is darker than what the camera can do.)
+        val wanted = (metered.coerceIn(least, most) * Math.pow(2.0, exposureEv.toDouble())).coerceIn(least, most)
+        appExposure = meter.step(appExposure, wanted, moved = exposureEv != appEvAsked, opening = cam.resultsSeen < 45)
+        appEvAsked = exposureEv
+        val left = (Math.log(wanted / appExposure) / Math.log(2.0)).toFloat()
+        val evLeft = exposureEv - appEvDone
+        val evDone = exposureEv - if (evLeft > 0) left.coerceIn(0f, evLeft) else left.coerceIn(evLeft, 0f)
+        if (evDone != appEvDone) {
+            appEvDone = evDone
+            applyExposure()
+        }
+        if (capture.ae == AeMode.LOCKED && heldExposure.isNaN() && abs(left) < 0.05f) heldExposure = heldAt()
+        r.exposureTarget = appExposure
+        if (abs(appExposure / (capture.iso.toDouble() * capture.exposureNs) - 1) > 0.03) {
+            val (iso, ns) = splitForApp(cam, appExposure)
+            if (iso != capture.iso || ns != capture.exposureNs) setCapture(capture.copy(iso = iso, exposureNs = ns), updateUiNow = false)
+        }
+    }
+
+    private fun heldAt() = appExposure * Math.pow(2.0, -appEvDone.toDouble())
+
+    /**
+     * The app's exposure on this lens begins where the last lens left the picture, so its first frame has it already.
+     * Without one the phone measures first. Priority goes on from there too: with the last lens's own exposure the X14's
+     * 1x started half a stop too bright after the 2.6x, more than digital gain can take back.
+     */
+    private fun exposeFromLast(cam: RawCamera) {
+        capture = capture.copy(byApp = false)
+        appExposure = Double.NaN
+        heldExposure = Double.NaN
+        appEvDone = 0f
+        val priority = capture.ae == AeMode.PRIORITY && levelMatch
+        if (!priority && (renderer?.meter == null || capture.ae != AeMode.AUTO && capture.ae != AeMode.LOCKED)) return
+        val to = lenses.getOrNull(lensIndex) ?: return
+        val level = leftLevel?.takeIf { SystemClock.elapsedRealtime() - it.atMs < LevelHandover.TOO_OLD_MS } ?: return
+        val from = lenses.firstOrNull { it.key == level.lens } ?: return
+        val needs = levelDifference(from, to).takeIf { !it.isNaN() } ?: 0f
+        val e = Math.pow(2.0, (level.exposure + needs).toDouble()) * cam.aperture * cam.aperture
+        if (e.isNaN() || e <= 0) return
+        if (priority) {
+            val (least, most) = exposureRange()
+            val (iso, ns) = splitExposure(e.coerceIn(least, most))
+            priorityExposure = iso.toDouble() * ns
+            capture = capture.copy(iso = iso, exposureNs = ns)
+            return
+        }
+        val (iso, ns) = splitForApp(cam, e)
+        appExposure = iso.toDouble() * ns
+        appEvAsked = exposureEv
+        appEvDone = exposureEv
+        if (capture.ae == AeMode.LOCKED) heldExposure = heldAt()
+        capture = capture.copy(byApp = true, iso = iso, exposureNs = ns)
     }
 
     private lateinit var prioFast: Stepper
@@ -1990,7 +2410,8 @@ class CameraActivity : Activity() {
                 cameraFailures = 0
                 sessionVariant = 0
                 layoutFailures = 0
-                note("Found ${found.size} lens${if (found.size == 1) "" else "es"}: " + found.joinToString { it.label })
+                val names = lensOrder().map { lenses[it].label }
+                note("Found ${names.size} lens${if (names.size == 1) "" else "es"}: " + names.joinToString())
                 setupPipeline()
                 if (resumed) camera?.open(capture)
                 updateUi()
@@ -2000,9 +2421,8 @@ class CameraActivity : Activity() {
 
     private fun selectSavedLens() {
         val key = prefs.getString("lens", null)
-        lensIndex = lenses.indexOfFirst { it.key == key }.takeIf { it >= 0 } ?: mainLensIndex() ?: 0
-        // Prefer the native-AF route over its backup.
-        lenses.getOrNull(lensIndex)?.let { l -> twinOf(l)?.takeIf { l.zoomRatio == 1f }?.let { lensIndex = lenses.indexOf(it) } }
+        nameRoutes()
+        lensIndex = routeTo(lenses.indexOfFirst { it.key == key }.takeIf { it >= 0 } ?: mainLensIndex() ?: 0)
     }
 
     /** The 1x lens (or failing that the first back lens): where we retreat when a lens keeps failing. */
@@ -2019,30 +2439,66 @@ class CameraActivity : Activity() {
         lenses.firstOrNull { it.zoomRatio != 1f && it.physicalId == l.openId }
     }
 
-    /** Backups only show in the menu while their native route has failed (or they're in use). */
-    internal fun inMenu(i: Int): Boolean {
-        val l = lenses[i]
-        val native = twinOf(l)?.takeIf { l.zoomRatio == 1f } ?: return true
-        return i == lensIndex || native.key in nativeFailed
+    /** The way to take to lens [index] now: of its two, if it has two, the better one (camera.LensRoutes) unless that has failed. */
+    private fun routeTo(index: Int): Int {
+        val l = lenses.getOrNull(index) ?: return index
+        val other = twinOf(l) ?: return index
+        val (combined, alone) = if (l.zoomRatio != 1f) l to other else other to l
+        val byItself = combined.key in nativeFailed || (alone.key !in aloneFailed && routes.byItself(combined))
+        return lenses.indexOf(if (byItself) alone else combined)
     }
 
-    /** Switches a failing zoom route to its direct backup. Returns false if there is none. */
-    private fun fallBackToBackup(reason: String): Boolean {
+    /** Which of a lens's two ways stands for it in the controls: the one in use, else the one a tap takes. */
+    private fun standsFor(i: Int): Int {
+        val other = twinOf(lenses[i]) ?: return i
+        return if (i == lensIndex || lenses.indexOf(other) == lensIndex) lensIndex else routeTo(i)
+    }
+
+    /** The menu has each lens once; both its ways only after the combined camera has failed, to go back to it by hand. */
+    private fun inMenu(i: Int): Boolean {
+        val l = lenses[i]
+        val combined = if (l.zoomRatio != 1f) l else twinOf(l) ?: return true
+        return combined.key in nativeFailed || standsFor(i) == i
+    }
+
+    /** A lens opened by itself has the lens's name, and says so ("backup AF") only where it stands in for a combined camera that failed. */
+    private fun nameRoutes() = lenses.filter { it.zoomRatio == 1f }.forEach { l ->
+        twinOf(l)?.let { l.label = it.label + if (it.key in nativeFailed) " (backup AF)" else "" }
+    }
+
+    /**
+     * Switches a failing zoom route to its direct backup, and a lens opened by itself back to its
+     * combined camera ([itsFault]: remembered against it beyond this session). Each way is given up
+     * at most once in a session. Returns false if there is no other way (left).
+     */
+    private fun fallBackToBackup(reason: String, itsFault: Boolean = true): Boolean {
+        if (photoBusy) return false // no lens change then: the same lens again, which ends the burst
         val current = lenses.getOrNull(lensIndex) ?: return false
-        if (current.zoomRatio == 1f) return false
-        val backup = twinOf(current) ?: return false
-        // No camera is there while the camera service restarts: that isn't this route's fault.
-        if (!cameraThere(backup.openId)) return false
-        EventLog.log("Native AF route ${current.key} failed ($reason); using backup ${backup.key}")
-        nativeFailed += current.key
-        stopRecording("Stopped: ${current.label} native AF route failed") // also cancels a warm-up
-        lastResult = "${current.label}: native AF route stopped ($reason); switched to backup AF"
-        switchLens(lenses.indexOf(backup), remember = false)
+        val other = twinOf(current) ?: return false
+        val alone = current.zoomRatio == 1f
+        if (other.key in (if (alone) nativeFailed else aloneFailed)) return false
+        // No camera is there while the camera service restarts: that isn't this route's fault. (Unless it went
+        // down with a lens by itself: that one goes back all the same, and waits for the service there.)
+        if (!(alone && itsFault) && !cameraThere(other.openId)) return false
+        if (alone) {
+            EventLog.log("Lens ${current.key} by itself failed ($reason); going through ${other.key}")
+            aloneFailed += current.key
+            if (itsFault) routes.failedAlone(other)
+            stopRecording("Stopped: ${current.label} failed") // also cancels a warm-up
+            lastResult = "${current.label}: stopped ($reason); reopened through the phone's combined camera"
+        } else {
+            EventLog.log("Native AF route ${current.key} failed ($reason); using backup ${other.key}")
+            nativeFailed += current.key
+            nameRoutes()
+            stopRecording("Stopped: ${current.label} native AF route failed") // also cancels a warm-up
+            lastResult = "${current.label}: native AF route stopped ($reason); switched to backup AF"
+        }
+        switchLens(lenses.indexOf(other), remember = false, exact = true)
         return true
     }
 
-    /** Lenses in menu order: back lenses by focal length, front last. */
-    internal fun lensOrder(): List<Int> = lenses.indices.sortedWith(compareBy({ lenses[it].front }, { lenses[it].equivFocalMm })).filter { inMenu(it) }
+    /** The lenses as the controls have them, each once: back lenses by focal length, front last. */
+    internal fun lensOrder(): List<Int> = lenses.indices.sortedWith(compareBy({ lenses[it].front }, { lenses[it].equivFocalMm })).filter { standsFor(it) == it }
 
     /** Drop-down of all working lenses (back lenses in zoom order, front last) plus a rescan. */
     internal fun showLensMenu(anchor: View = ui.lensAnchor) {
@@ -2068,8 +2524,11 @@ class CameraActivity : Activity() {
                 item.itemId == RECHECK_ITEM -> recheckRecording()
                 item.itemId == STYLE_ITEM -> setClassicUi(!classicUi)
                 item.itemId != lensIndex -> {
-                    nativeFailed -= lenses[item.itemId].key
-                    switchLens(item.itemId)
+                    val l = lenses[item.itemId]
+                    // Both its ways are listed only after the combined camera has failed: then it's the one picked.
+                    val picked = (if (l.zoomRatio != 1f) l else twinOf(l))?.let { it.key in nativeFailed } == true
+                    if (nativeFailed.remove(l.key)) nameRoutes()
+                    switchLens(item.itemId, exact = picked)
                 }
             }
             true
@@ -2461,6 +2920,15 @@ class CameraActivity : Activity() {
     internal fun rescanLenses() {
         if (recorder != null || scanning) return
         EventLog.log("Rescan requested")
+        // A fresh start for the lenses that have two ways to them as well.
+        cutAfProof()
+        onProbation = false
+        seenAlive = false
+        aloneSilent = false
+        nativeFailed.clear()
+        aloneFailed.clear()
+        aloneSecondGo.clear()
+        routes.forget()
         teardownPipeline()
         findLensesThenStart(forceScan = true)
     }
@@ -2550,26 +3018,34 @@ class CameraActivity : Activity() {
     /** Lens [index] takes over at zoom [z]; false (zoom untouched) when switchLens declined. */
     private fun handOverTo(index: Int, z: Float): Boolean {
         val before = zoom to zoomWish
+        val from = lensIndex
         lensHandoverMs = SystemClock.elapsedRealtime()
         zoomWish = z.coerceIn(1f, MAX_ZOOM)
         zoom = zoomWish
         EventLog.log("Zoom hands over to ${lenses[index].label} at %.2f×${if (recorder != null) " (in the clip)" else ""}".format(zoom))
         switchLens(index, keepZoom = true)
-        if (lensIndex == index) return true
+        if (lensIndex != from) return true
         zoom = before.first
         zoomWish = before.second
         return false
     }
 
-    /** Switches to lens [index] with a fresh start (failure count, session layout). */
-    internal fun switchLens(index: Int, remember: Boolean = true, keepZoom: Boolean = false) {
-        val l = lenses.getOrNull(index) ?: return
-        if (photoBusy) return
+    /**
+     * Switches to lens [index] with a fresh start (failure count, session layout), the better way
+     * where it has two ([routeTo]); [exact]: this very one.
+     */
+    internal fun switchLens(index: Int, remember: Boolean = true, keepZoom: Boolean = false, exact: Boolean = false) {
+        if (index !in lenses.indices || photoBusy) return
+        var to = if (exact) index else routeTo(index)
+        val alone = lenses[to].takeIf { !exact && it.zoomRatio != 1f }?.let { twinOf(it) }
+        val prove = alone != null && afProofDue(lenses[to], alone)
+        if (prove) to = lenses.indexOf(alone)
+        val l = lenses[to]
         // While a clip records: the recording is taken off this lens's renderer and the next
         // lens's carries it on (back lenses only: the front camera is mounted the other way round).
         if (recorder != null) {
             val from = lenses.getOrNull(lensIndex)
-            if (!recording || stopping || l.front || from == null || from.front || index == lensIndex) return
+            if (!recording || stopping || l.front || from == null || from.front || to == lensIndex) return
             if (ispRunning) return note("Changing lens while recording needs the RAW source")
             pendingHandover = renderer?.detachRecording() ?: return EventLog.log("Recording: no lens change, the clip couldn't be taken off ${from.label}")
             EventLog.log("Recording: lens change ${from.label} → ${l.label}")
@@ -2579,7 +3055,13 @@ class CameraActivity : Activity() {
             zoom = 1f
             zoomWish = 1f
         }
-        lensIndex = index
+        cutAfProof()
+        onProbation = prove
+        seenAlive = false
+        aloneSilent = false
+        silentTicks = 0
+        darkTicks = 0
+        lensIndex = to
         if (remember) prefs.edit().putString("lens", l.key).apply()
         cameraFailures = 0
         sessionVariant = 0
@@ -2591,6 +3073,7 @@ class CameraActivity : Activity() {
             pendingHandover = null
             endRecordingWithoutRenderer("Stopped: the ${l.label} lens couldn't be opened")
         }
+        if (prove) startAfProof()
     }
 
     /** A recording waiting for the next lens's renderer (see [switchLens]). */
@@ -2626,7 +3109,10 @@ class CameraActivity : Activity() {
         retryPending = false
         rememberAutoGain()
         camera?.reader?.setOnImageAvailableListener(null, null)
-        renderer?.release()
+        renderer?.let { r ->
+            r.release()
+            keepLevel(r)
+        }
         camera?.release()
         camera = null
         renderer = null
@@ -2648,10 +3134,58 @@ class CameraActivity : Activity() {
     private fun autoGainKey(lens: String) = "autoGain_${Build.MODEL}_$lens"
 
     private fun rememberAutoGain() {
-        val r = renderer ?: return
+        val r = renderer?.takeIf { it.meter == null } ?: return
         val lens = rendererLens ?: return
         if (r.autoGainTrusted && !r.autoGainEv.isNaN()) prefs.edit().putFloat(autoGainKey(lens), r.autoGainEv).apply()
     }
+
+    /** How the last back lens left the picture: the next one starts from there ([LevelHandover]). */
+    private var leftLevel: LevelHandover.Level? = null
+    /** adb levelmatch = false: a lens starts at its own brightness and colours, as before 2026-12-22. */
+    private var levelMatch = true
+    /** adb explogstart: how many of each new lens's first frames log their exposure. */
+    private var expLogStart = 0
+
+    private fun keepLevel(r: Renderer) {
+        val lens = lenses.firstOrNull { it.key == rendererLens } ?: return
+        // What the phone's own exposure aims at, for the lens the app exposes; not where it couldn't get there for want of light.
+        val iso = camera?.latestMeta?.iso ?: 0
+        if (!lens.front) r.exposureHabit().takeIf { !it.isNaN() && iso < (camera?.info?.isoRange?.upper ?: 0) * 0.95f }?.let {
+            habitNow = it.coerceIn(-MOST_HABIT, MOST_HABIT)
+            habitMs = SystemClock.elapsedRealtime()
+            val was = prefs.getFloat(HABIT_KEY, habitNow)
+            prefs.edit().putFloat(HABIT_KEY, was + 0.3f * (habitNow - was)).apply()
+        }
+        if (lens.front) leftLevel = null
+        else r.level(lens.key, lens.equivFocalMm)?.let { leftLevel = it } // none before its first frame: the one before it stands
+    }
+
+    private fun takeOverLevel(r: Renderer) {
+        val to = lenses.getOrNull(lensIndex)?.takeIf { !it.front && levelMatch } ?: return
+        val level = leftLevel ?: return
+        val from = lenses.firstOrNull { it.key == level.lens } ?: return
+        val known = levelDifference(from, to)
+        r.startFrom(level, to.equivFocalMm / from.equivFocalMm, known, inClip = pendingHandover != null) { measured ->
+            if (from.sensorId != to.sensorId) {
+                val all = levelDifferences(from, to) + if (from.sensorId > to.sensorId) -measured else measured
+                prefs.edit().putString(levelKey(from, to), all.takeLast(5).joinToString(" ") { "%.3f".format(java.util.Locale.ROOT, it) }).apply()
+            }
+        }
+    }
+
+    /**
+     * How many EV more exposure lens [to] needs than [from] for the same brightness (NaN: not known yet), and none
+     * between two ways to the same sensor. The middle one of the last few measured, kept once per pair: one can be
+     * far off, if the phone was turned from a dark wall to a bright one meanwhile.
+     */
+    private fun levelDifference(from: Lens, to: Lens): Float {
+        if (from.sensorId == to.sensorId) return 0f
+        val d = levelDifferences(from, to).sorted()
+        if (d.isEmpty()) return Float.NaN
+        return (d[d.size / 2] + d[(d.size - 1) / 2]) / if (from.sensorId > to.sensorId) -2f else 2f
+    }
+    private fun levelDifferences(from: Lens, to: Lens) = prefs.getString(levelKey(from, to), null)?.split(' ')?.mapNotNull { it.toFloatOrNull() } ?: emptyList()
+    private fun levelKey(from: Lens, to: Lens) = "levelDiffs_${Build.MODEL}_${minOf(from.sensorId, to.sensorId)}_${maxOf(from.sensorId, to.sensorId)}"
 
     private fun restartPipeline() {
         softAf?.cancel()
@@ -2706,6 +3240,8 @@ class CameraActivity : Activity() {
     private fun cameraNotThere(reason: String) {
         val lens = lenses.getOrNull(lensIndex)
         cameraFailures++
+        // A lens that isn't there by itself may be there through its combined camera.
+        if (resumed && cameraFailures >= 2 && aloneByChoice() && fallBackToBackup(reason, itsFault = false)) return
         if (resumed && cameraFailures <= MAX_CAMERA_RETRIES) {
             val delay = minOf(4000L, 600L shl (cameraFailures - 1))
             EventLog.log("Lens ${lens?.key}: not there; retry $cameraFailures/$MAX_CAMERA_RETRIES in $delay ms")
@@ -2732,10 +3268,12 @@ class CameraActivity : Activity() {
         stopRecording("Stopped: camera problem ($reason)") // also cancels a warm-up
         if (!resumed) return // onResume reopens
         val noFrames = (renderer?.frameCounter ?: 0L) == 0L
+        val alone = aloneByChoice()
         // Refused with the GPU's mark on the RAW stream, perhaps because of it: the same lens and layout
         // without it (camera.RawMark) before this counts against either. (Frames that landed but that a
-        // slow phone hasn't drawn yet are frames.)
-        if (renderer?.frameLanded != true && cam.layoutTried && cam.markFailed()) {
+        // slow phone hasn't drawn yet are frames.) A lens that is by itself by choice has its combined camera
+        // to go back to, and that's better than every lens losing the mark over it.
+        if (renderer?.frameLanded != true && cam.layoutTried && !alone && cam.markFailed()) {
             EventLog.log("Lens ${lenses.getOrNull(lensIndex)?.key}: once more without the mark ($reason)")
             info.text = "Camera problem: $reason. Retrying…"
             retryPending = true
@@ -2746,14 +3284,18 @@ class CameraActivity : Activity() {
         // A zoom route that had been delivering for seconds isn't a broken route: the failure is
         // more likely the camera service's (its HAL died 130 s into the X14's 2.6x, and the backup
         // lens wasn't there either until it had restarted). It gets one more go, once a minute;
-        // failing again, or before it delivered, it goes to its backup as before.
+        // failing again, or before it delivered, it goes to its backup as before. A lens by itself gets
+        // one a session, and none if the camera service went down with it. Refused before it had tried
+        // anything (another app has the camera, or the camera service is starting again), it is tried
+        // again like any other lens, and that doesn't count against it.
         val key = lenses.getOrNull(lensIndex)?.key
         val now = SystemClock.elapsedRealtime()
-        val secondGo = cam.resultsSeen >= 150 && (key != secondGoKey || now - secondGoMs > 60_000)
+        val secondGo = cam.resultsSeen >= 150 && (if (alone && key != null) cameraThere(lenses[lensIndex].openId) && aloneSecondGo.add(key)
+            else key != secondGoKey || now - secondGoMs > 60_000)
         if (secondGo) {
             secondGoKey = key
             secondGoMs = now
-        } else if (fallBackToBackup(reason)) return
+        } else if ((!alone || cam.layoutTried || cameraFailures >= 2) && fallBackToBackup(reason, itsFault = cam.layoutTried)) return
         val lens = lenses.getOrNull(lensIndex)
         cameraFailures++
         // Only failures where this layout was actually tried count against it: an open refused
@@ -2840,15 +3382,29 @@ class CameraActivity : Activity() {
         rendererLens = lenses.getOrNull(lensIndex)?.key
         r.pacingLabel = rendererLens
         r.jumpZoom(zoom)
-        r.seedAutoGain(rendererLens?.let { prefs.getFloat(autoGainKey(it), Float.NaN) } ?: Float.NaN)
+        if (appExposes()) r.meterByApp(exposureHabit())
+        // Where the app exposes, the ISP's rendering isn't followed: as much gain as the main camera has, if that's known
+        // (with the EV always moved it never is, as on a 15 Ultra of 2026-12-22), and else what it would start with.
+        val gainOf = if (r.meter != null) mainLensIndex()?.let { lenses[it].key } else rendererLens
+        r.seedAutoGain(gainOf?.let { prefs.getFloat(autoGainKey(it), Float.NaN) }?.takeIf { !it.isNaN() }
+            ?: if (r.meter != null) Renderer.DEFAULT_GAIN_EV else Float.NaN)
+        takeOverLevel(r)
+        r.matrixEased = levelMatch
+        r.expLogFrames = expLogStart
+        lenses.getOrNull(lensIndex)?.let { l ->
+            if (l.zoomRatio != 1f) cam.onTwoSensors = { routes.sawTwo(l, it) } else cam.focusMiddle = runByApp()
+            if (cam.focusMiddle) r.middleEvery = LOOK_EVERY
+        }
         cam.reader.setOnImageAvailableListener({ r.onFrameAvailable() }, Handler(cam.frameThread.looper))
         cam.onResult = { r.onFrameAvailable() } // a frame waiting for its capture result
         r.profile = profile
         r.superpixel = superpixel // made effective once the camera is set (applyAspect)
         r.cleanup = cleanup
         r.nrFast = nrFast
+        r.shareColour = shareColour
         camera = cam
         renderer = r
+        exposeFromLast(cam)
         applyPhotoFinish()
         // After the swap: these write to the current renderer (exposure was lost on lens switches
         // when it ran before it, e.g. Manual's digital EV).
@@ -2862,6 +3418,8 @@ class CameraActivity : Activity() {
         applyView()
         attachSurface()
         resetFocusForLens()
+        info.post(appExposureTick)
+        info.post(focusTick)
         pendingHandover?.let { h ->
             pendingHandover = null
             r.resumeRecording(h) { err ->
@@ -2943,6 +3501,7 @@ class CameraActivity : Activity() {
                         if (lastResult?.startsWith("Camera problem") == true) lastResult = null
                     }
                 }
+                if (camera === cam && now - r.lastFrameMs < 1000) watchAlone(cam)
             }
             info.postDelayed(this, 1000)
         }
@@ -2955,6 +3514,8 @@ class CameraActivity : Activity() {
         info.postDelayed(watchdog, 3000)
         if (orientationListener.canDetectOrientation()) orientationListener.enable()
         if (capture.ae == AeMode.PRIORITY) priorityTick.run()
+        info.post(appExposureTick)
+        info.post(focusTick)
         refreshViews(selectLabel = views.getOrNull(viewIndex)?.label)
         applyView()
         updateUi()
@@ -3032,6 +3593,7 @@ class CameraActivity : Activity() {
         getSystemService(PowerManager::class.java).removeThermalStatusListener(thermalListener)
         orientationListener.disable()
         stopRecording() // also cancels a warm-up
+        cutAfProof()
         // A burst under way is finished with the frames it has; saving goes on in the background.
         if (photoBusy) renderer?.finishPhotoNow()
         photoQueued = false
@@ -3160,6 +3722,7 @@ class CameraActivity : Activity() {
         }
         photoBusy = true
         photoQueued = false
+        cutAfProof()
         val (fullW, _, keep) = frameSize(cam)
         val turn = recordingRotation()
         // The RAW is the sensor's image: never mirrored, and the front camera's half turn not applied.
@@ -3273,6 +3836,13 @@ class CameraActivity : Activity() {
             val rec = recorder
             if (!warmingUp || rec == null) return
             if (!rec.producedOutput) {
+                // Nothing for it to put out: no frame has come yet (a lens only just opened, a camera service
+                // starting again). It gets its pre-roll once they do.
+                if (!rec.gotFrames) {
+                    if (SystemClock.elapsedRealtime() - recordStartMs > NO_FRAMES_MS) stopRecording("Stopped: no frames from the camera")
+                    else info.postDelayed(this, PRE_ROLL_MS)
+                    return
+                }
                 // Nothing from the encoder in the whole pre-roll: give it a second more, then take it
                 // as a size it doesn't take (Xiaomi 12 at 4096×3072: "Failed to configure w/h/f",
                 // frames swallowed, nothing out, while Android said the size was fine).
@@ -3281,7 +3851,7 @@ class CameraActivity : Activity() {
                     info.postDelayed(this, 1000)
                     return
                 }
-                if (rec.gotFrames && retryAtFrameRate(rec, "it put out nothing at ${rec.width}x${rec.height}")) return
+                if (retryAtFrameRate(rec, "it put out nothing at ${rec.width}x${rec.height}")) return
                 if (encoderBox == null) {
                     encoderBox = 4096 to 2160
                     prefs.edit().putBoolean(encoderBoxKey(), true).apply()
@@ -3356,9 +3926,7 @@ class CameraActivity : Activity() {
 
     private fun startRecording() {
         if (ispRunning) return startIspRecording()
-        val cam = camera ?: return
-        val r = renderer ?: return
-        if (stopping) return
+        if (camera == null || renderer == null || stopping) return
         if (batteryTempC >= HOT_STOP_C) {
             showMessage("Phone too hot to record (%.1f °C); the system would close the app mid-recording".format(batteryTempC))
             return
@@ -3367,6 +3935,9 @@ class CameraActivity : Activity() {
             showMessage("Phone too hot to record (the system reports critical heat); let it cool")
             return
         }
+        leaveUnproven() // can change the lens
+        val cam = camera ?: return
+        val r = renderer ?: return
         syncResolution()
         val (fullW, _, keep) = frameSize(cam)
         val recCodec = effectiveCodec()
@@ -3399,6 +3970,7 @@ class CameraActivity : Activity() {
                 }
             }
         }
+        cutAfProof()
         recorder = rec
         warmingUp = true
         tap()
@@ -3409,7 +3981,7 @@ class CameraActivity : Activity() {
             (if (bakeLut && !simple && (photoTexture != 0 || photoClarity != 0 || photoDehaze != 0))
                 " (texture %+d clarity %+d dehaze %+d)".format(photoTexture, photoClarity, photoDehaze) else "") + ", clean $cleanup, " +
             "eDR ${if (edrOn) "$edrHighlights/$edrShadows" else "off"}, " +
-            "AE ${capture.ae.name.lowercase()} EV %+.1f".format(exposureEv) +
+            "AE ${capture.ae.name.lowercase()}${if (capture.byApp) " (the app's)" else ""} EV %+.1f".format(exposureEv) +
             (camera?.latestMeta?.let { ", ISO ${it.iso} at 1/%.0f".format(1e9 / it.exposureNs.coerceAtLeast(1)) } ?: "") + ", " +
             (if (evoOn) "EVO %+.1f EV (sensor %+.1f), ".format(r.evoViewEv, r.evoSensorEv) else "") + "WB shift $wbWarmth/$wbTint, " +
             (if (mirrored()) "mirrored, " else "") +
@@ -3519,7 +4091,8 @@ class CameraActivity : Activity() {
     private fun ispRoute(l: Lens?): Pair<String, Float>? = when {
         l == null -> null
         l.zoomRatio != 1f -> l.openId to l.zoomRatio
-        else -> (l.physicalId ?: l.openId) to 1f
+        // Opened by itself for RAW's sake: the phone's own video comes from the combined camera all the same.
+        else -> twinOf(l)?.takeIf { it.key !in nativeFailed }?.let { it.openId to it.zoomRatio } ?: ((l.physicalId ?: l.openId) to 1f)
     }
 
     /** Whether the current lens has 10-bit HLG video at all (API 33+, and the camera lists it). */
@@ -3700,7 +4273,7 @@ class CameraActivity : Activity() {
         lastResult = null
         EventLog.log("Recording ${w}x$h (${aspect.label}) ${recCodec.name} $bitrateMbps Mbps ${capture.fps} fps on ${lenses.getOrNull(lensIndex)?.key}, " +
             "ISP source (${cam.size.width}x${cam.size.height} HLG, ${ispLook.name} = ${cam.describeModes()}), ${profile.name}, ${if (bakeLut || simple) "look baked" else "log"}, " +
-            "eDR ${if (edrOn) "$edrHighlights/$edrShadows" else "off"}, AE ${capture.ae.name.lowercase()} EV %+.1f, ".format(exposureEv) +
+            "eDR ${if (edrOn) "$edrHighlights/$edrShadows" else "off"}, AE ${capture.ae.name.lowercase()}${if (capture.byApp) " (the app's)" else ""} EV %+.1f, ".format(exposureEv) +
             (if (mirrored()) "mirrored, " else "") + (if (turn != 0) "turned $turn°, " else "") + "battery %.1f °C".format(batteryTempC))
         r.startRecording(rec, capture.fps, bakeLut || simple, keep) { err ->
             runOnUiThread {
@@ -4290,8 +4863,15 @@ class CameraActivity : Activity() {
      * view = index into the view list, ae = AUTO | LOCKED | MANUAL | PRIORITY, ev = EV (float),
      * iso = ISO, shutter = 1/x denominator, af = CONTINUOUS | MANUAL, focus = diopters (float),
      * clean = 0..3, strength / sat / vib = percent (vib: -100..100),
-     * tap = "x,y" in 0..1 image coordinates, lens = lens key (e.g. "0", "3", "5/4"),
+     * tap = "x,y" in 0..1 image coordinates, lens = lens key (e.g. "0", "3", "5/4"), chip = "1x" | "2.6x" … (as a tap on
+     *   that lens in the controls: the app chooses the way to it),
+     * teleroute = auto | direct | combined (kept: a lens that has two ways to it always by itself, or never, see
+     *   camera.LensRoutes), routeforget = true (`--ez`: what was found out about them, and how bright the lenses are
+     *   against each other), afdead = true (`--ez`: lenses opened by themselves have no autofocus from the next one on),
+     * levelmatch = false (`--ez`: a lens starts at its own brightness, with whatever colours the phone gives its first
+     *   frames, as before 2026-12-22: gl.LevelHandover, Renderer.easeMatrix),
      * rawlens = "open/physical" + zoom = ratio (stream an arbitrary route; not saved),
+     * owntaps = true (taps on a lens opened by itself go to our contrast AF),
      * afverbose = true|false (log AF state every frame), layout = 0..2 (session layout, see
      * RawCamera.variant), cmd = failcam (simulate a camera failure) | rescan, lock = true (with tap:
      * lock focus there), afreset = true (as a double-tap), fullpreview = true|false (full-res preview),
@@ -4300,7 +4880,8 @@ class CameraActivity : Activity() {
      * tonehi / tonelo = -100..100 (the eDR curve; switches eDR on), edr = true|false, evo = true|false (`--ez`), evostrength = 0..3 (`--ei`),
      * evoverbose = true (`--ez`: log EVO's state twice a second), evodim = weight (`--ef`: EVO's midtone guard, 0 = off),
      * evodump = true (`--ez`: log EVO's measure of the scene once, 3 s later, for tools/evosim),
-     * explog = frames (`--ei`: log every frame's exposure and each part of the gain for that many frames),
+     * explog = frames (`--ei`: log every frame's exposure and each part of the gain for that many frames), explogstart =
+     *   the same for each lens's first frames from the next lens change on,
      * evostep = EV (`--ef`, with explog: EVO asks this of the sensor and takes it back every 75 logged frames),
      * camgone = ms (`--ei`: 2.5 s later the camera fails and the camera service has no cameras for that long),
      * wbwarm / wbtint = -100..100 (white balance trim), mirror = true (front camera as a mirror image),
@@ -4343,6 +4924,8 @@ class CameraActivity : Activity() {
      * photomerge = false (`--ez`: no burst merge, to compare), photoalign = false (`--ez`: merged
      * without aligning), photoshake = quads (`--ei`: each burst frame read that far off, 0 = off),
      * photoedge = false (`--ez`: merge burst frames past their own edge too, the smeared bands of before 2026-12-19),
+     * photocolour = false (`--ez`: a photo's red and blue as plain differences from green, before 2026-12-23), sharecolour = false (`--ez`:
+     * every pixel's own colour to the encoder), encopts = "key=value,…" | off (more settings for the encoder; its own are listed in logcat),
      * photodemosaic = false (`--ez`: photos demosaiced as video is, the dotted edges under LED light of before 2026-12-19),
      * photonr = 0..3 (`--ei`: a photo's colour NR: off, low, normal, high), photonrold = true (`--ez`: the video NR run
      * four times on the view, as before 2026-12-19),
@@ -4411,10 +4994,31 @@ class CameraActivity : Activity() {
             val lens = Lens(openId, physId, false, focal * 43.27f / kotlin.math.hypot(sensor.width, sensor.height), size.width, size.height,
                 "test $route", extras.getFloat("zoom", 1f))
             lenses = lenses.filterNot { it.label.startsWith("test ") } + lens
-            switchLens(lenses.lastIndex, remember = false)
+            switchLens(lenses.lastIndex, remember = false, exact = true)
+        }
+        if (extras.containsKey("afdead")) com.authrec.camera.RawCamera.debugAfDead = extras.getBoolean("afdead")
+        if (extras.containsKey("levelmatch")) levelMatch = extras.getBoolean("levelmatch")
+        if (extras.containsKey("appae")) appAe = extras.getBoolean("appae")
+        if (extras.containsKey("alonedark")) LensRoutes.debugDark = extras.getFloat("alonedark")
+        if (extras.getBoolean("routeforget")) {
+            routes.forget()
+            aloneFailed.clear()
+            aloneSecondGo.clear()
+            prefs.edit().apply { prefs.all.keys.filter { it.startsWith("levelDiffs_") }.forEach { remove(it) } }.apply()
+        }
+        extras.getString("teleroute")?.let { v ->
+            LensRoutes.Force.entries.firstOrNull { it.name.equals(v, ignoreCase = true) }?.let { routes.force = it }
+            aloneFailed.clear()
+            if (recorder == null && routeTo(lensIndex) != lensIndex) switchLens(lensIndex, keepZoom = true)
         }
         extras.getString("lens")?.let { key ->
-            lenses.indexOfFirst { it.key == key }.takeIf { it >= 0 && it != lensIndex && recorder == null }?.let { switchLens(it) }
+            lenses.indexOfFirst { it.key == key }.takeIf { it >= 0 && it != lensIndex && recorder == null }?.let { switchLens(it, exact = true) }
+        }
+        // As a tap on that lens's chip: the way there is the app's choice. (Commands arrive before onResume, taps when the picture is there.)
+        extras.getString("chip")?.let { factor ->
+            info.postDelayed({
+                lensOrder().firstOrNull { lenses[it].label.substringBefore(' ') == factor }?.takeIf { it != lensIndex }?.let { switchLens(it) }
+            }, 1000)
         }
         if (extras.containsKey("stamps")) com.authrec.camera.RawCamera.debugStamps = extras.getInt("stamps")
         if (extras.containsKey("rawmark")) com.authrec.camera.RawMark.off = !extras.getBoolean("rawmark")
@@ -4451,6 +5055,7 @@ class CameraActivity : Activity() {
             camera?.let { onCameraFailure(it, "camera error DEVICE (camgone test)") }
         }, 2500)
         if (extras.containsKey("explog")) renderer?.expLogFrames = extras.getInt("explog")
+        if (extras.containsKey("explogstart")) expLogStart = extras.getInt("explogstart")
         if (extras.containsKey("evodim")) renderer?.evoDimWeight = extras.getFloat("evodim")
         if (extras.getBoolean("evodump")) info.postDelayed({ renderer?.evoDump = true }, 3000)
         if (extras.containsKey("lutsoften")) setLutSoften(extras.getBoolean("lutsoften"))
@@ -4470,6 +5075,7 @@ class CameraActivity : Activity() {
         if (extras.containsKey("strength") || extras.containsKey("sat") || extras.containsKey("vib")) {
             setLookAdjust(extras.getInt("strength", lutStrength), extras.getInt("sat", saturationPct), extras.getInt("vib", vibrancePct))
         }
+        if (extras.containsKey("owntaps")) ownTaps = extras.getBoolean("owntaps")
         if (extras.containsKey("afverbose")) camera?.afVerbose = extras.getBoolean("afverbose")
         extras.getString("tap")?.split(",")?.map { it.toFloat() }?.let { (u, v) -> focusAt(u, v, lock = extras.getBoolean("lock", false)) }
         if (extras.getBoolean("afreset", false)) resetFocusToAuto()
@@ -4518,6 +5124,8 @@ class CameraActivity : Activity() {
             Recorder.debugDropFirstKey = it == "dropkey"
             Recorder.debugBars = it == "bars"
         }
+        if (extras.containsKey("sharecolour")) shareColour = extras.getBoolean("sharecolour").also { renderer?.shareColour = it }
+        extras.getString("encopts")?.let { Recorder.debugOptions = if (it == "off") "" else it }
         if (extras.containsKey("encpace")) Recorder.debugPace = extras.getInt("encpace")
         if (extras.containsKey("encbuffers")) Recorder.buffersAhead = extras.getBoolean("encbuffers")
         // Debug: pretend the battery is this hot (until the next real reading), e.g. fakeheat=47.5.
@@ -4545,6 +5153,7 @@ class CameraActivity : Activity() {
         extras.getString("infolevel")?.let { v -> InfoLevel.entries.find { it.name.equals(v, ignoreCase = true) }?.let { setInfoLevel(it) } }
         if (extras.containsKey("photonr")) setPhotoNr(extras.getInt("photonr"))
         if (extras.containsKey("photonrold")) Renderer.debugPhotoNrOld = extras.getBoolean("photonrold")
+        if (extras.containsKey("photocolour")) Renderer.debugPhotoColour = extras.getBoolean("photocolour")
         if (extras.containsKey("photodemosaic")) Renderer.debugPhotoDemosaic = extras.getBoolean("photodemosaic")
         if (extras.containsKey("texture") || extras.containsKey("clarity") || extras.containsKey("dehaze")) {
             setPhotoFinish(extras.getInt("texture", photoTexture), extras.getInt("clarity", photoClarity), extras.getInt("dehaze", photoDehaze))
@@ -4635,6 +5244,11 @@ class CameraActivity : Activity() {
         private const val REQ_MAKE_LOOK = 4
         /** Fallback RAW log-average for AE: Priority if no measurement exists yet. */
         private const val DEFAULT_PRIORITY_TARGET = 0.025
+        /** How many EV off gl/AutoExposure's line this phone's own exposure lies on average, and how many can be at most. */
+        private const val MOST_HABIT = 0.7f
+        /** Of a lens by itself, every how many frames the middle is looked at for its autofocus ([focusTick]). */
+        private const val LOOK_EVERY = 6
+        private val HABIT_KEY = "exposureHabit_${Build.MODEL}"
         val BITRATES_2K = listOf(25, 50, 75, 100)
         val BITRATES_4K = listOf(50, 100, 150)
         /** Largest change of Priority's exposure per update (0.3 EV). */
@@ -4672,6 +5286,8 @@ class CameraActivity : Activity() {
         /** Pre-roll before a clip starts (see [warmingUp]): 4K, and 2K superpixel. */
         private const val PRE_ROLL_MS = 1000L
         private const val PRE_ROLL_2K_MS = 500L
+        /** How long it waits for the first frame. (The watchdog gives up a camera that sends none before that, after 6 to 10 s.) */
+        private const val NO_FRAMES_MS = 12_000L
         private const val LUT_INPUT_MENU = 9_000
         private const val LUT_INPUT_BASE = 9_001
         private const val RESCAN_ITEM = 10_000

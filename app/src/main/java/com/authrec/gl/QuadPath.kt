@@ -326,8 +326,9 @@ internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<
      * [map] is the image's pixel at its fragment (0, 0) and the step per fragment (x, y; ±1). The
      * log, or the [view], or that with the [dials] ([developForDials] and [pyramid] done); what
      * [developNr] made of the frame where that is it (the log beside a view with colour NR never had any).
+     * [share]: for an encoder ([PipelineShaders.SHARE]).
      */
-    fun draw(c: Colour, view: Boolean, dials: Dials?, map: IntArray) {
+    fun draw(c: Colour, view: Boolean, dials: Dials?, map: IntArray, share: Boolean = false) {
         val pass = when {
             dials != null -> Pass.FINISH
             packed == Packed.LOG -> if (view) Pass.UNPACKED_VIEW else Pass.UNPACKED
@@ -345,6 +346,7 @@ internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<
             setColour(p, c, view)
         }
         GLES30.glUniform4i(p["uMap"], map[0], map[1], map[2], map[3])
+        GLES30.glUniform1i(p["uShare"], if (share) 1 else 0)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
     }
 
@@ -406,7 +408,7 @@ internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<
     }
 
     /** [whole] as it is into the surface that is bound; [map]: see [draw]. */
-    fun drawWhole(map: IntArray) = copy(whole, map)
+    fun drawWhole(map: IntArray, share: Boolean) = copy(whole, map, share)
 
     /** The viewfinder's image of a [whole] that is log, into [small]: see [viewfinder]. */
     fun superpixelLook(c: Colour, width: Int, height: Int) {
@@ -499,11 +501,12 @@ internal class QuadPath(private val w: Int, private val h: Int, redOffset: Pair<
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
     }
 
-    private fun copy(image: Int, map: IntArray) {
+    private fun copy(image: Int, map: IntArray, share: Boolean = false) {
         val p = program(Pass.COPY)
         GLES30.glUseProgram(p.id)
         Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, image)
         GLES30.glUniform4iv(p["uMap"], 1, map, 0)
+        GLES30.glUniform1i(p["uShare"], if (share) 1 else 0)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
     }
 

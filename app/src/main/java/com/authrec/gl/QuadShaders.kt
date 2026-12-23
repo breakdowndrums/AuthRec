@@ -191,15 +191,16 @@ internal object QuadShaders {
         layout(binding = 0) uniform highp sampler2D uQuads;
         uniform ivec4 uMap;     // the image's pixel at the target's fragment (0, 0), and the step per fragment (±1)
         layout(location = 0) out highp vec4 oColour;
+        ${PipelineShaders.SHARE}
     """
 
     /** Develop, drawn into whatever takes the frame (the encoder's surface): the log. */
     val developLog = HEAD.trimIndent() + "\n" + DRAWN.trimIndent() + "\n" + log + mhcPixel +
-        "void main() { oColour = vec4(logOf(demosaic(uMap.xy + uMap.zw * ivec2(gl_FragCoord.xy))), 1.0); }\n"
+        "void main() { oColour = vec4(withSharedColour(logOf(demosaic(uMap.xy + uMap.zw * ivec2(gl_FragCoord.xy)))), 1.0); }\n"
 
     /** The view (a clip with the look baked in). */
     val developView = HEAD.trimIndent() + "\n" + DRAWN.trimIndent() + "\n" + log + PipelineShaders.viewCommon + mhcPixel +
-        "void main() { oColour = vec4(viewOf(logOf(demosaic(uMap.xy + uMap.zw * ivec2(gl_FragCoord.xy)))), 1.0); }\n"
+        "void main() { oColour = vec4(withSharedColour(viewOf(logOf(demosaic(uMap.xy + uMap.zw * ivec2(gl_FragCoord.xy))))), 1.0); }\n"
 
     /**
      * What the dials measure of a pixel, one image a level: log brightness, and beside it what Dehaze
@@ -509,6 +510,7 @@ internal object QuadShaders {
         layout(binding = 4) uniform highp sampler2D uViewB;
         uniform ivec4 uMap;
         layout(location = 0) out highp vec4 oColour;
+        ${PipelineShaders.SHARE}
         vec3 viewAt(ivec2 p) {
             uvec4 a = texelFetch(uViewA, p >> 1, 0);
             vec4 b = texelFetch(uViewB, p >> 1, 0);
@@ -520,7 +522,7 @@ internal object QuadShaders {
 
     /** The packed picture as it is: a clip with colour NR and no dials. */
     val unpacked = HEAD.trimIndent() + "\n" + PACKED.trimIndent() + "\n" +
-        "void main() { oColour = vec4(viewAt(uMap.xy + uMap.zw * ivec2(gl_FragCoord.xy)), 1.0); }\n"
+        "void main() { oColour = vec4(withSharedColour(viewAt(uMap.xy + uMap.zw * ivec2(gl_FragCoord.xy))), 1.0); }\n"
 
     /** The view of a packed log: a still from a clip that records log with colour NR. */
     val unpackedView = HEAD.trimIndent() + "\n" + PACKED.trimIndent() + "\n" + log + PipelineShaders.viewCommon +
@@ -565,7 +567,7 @@ internal object QuadShaders {
             float b1 = dot(k, vec4(texture(uL1, h0).r, texture(uL1, h10).r, texture(uL1, h01).r, texture(uL1, h1).r));
             vec4 coarse = k.x * texture(uCoarse, h0) + k.y * texture(uCoarse, h10) + k.z * texture(uCoarse, h01) + k.w * texture(uCoarse, h1);
             vec3 c = clamp(viewAt(p), 0.0, 1.0);
-            oColour = vec4(dials(c, $own, b1, coarse.xy, coarse.gba), 1.0);
+            oColour = vec4(withSharedColour(dials(c, $own, b1, coarse.xy, coarse.gba)), 1.0);
         }
     """.trimIndent()
 
@@ -652,6 +654,7 @@ internal object QuadShaders {
         layout(binding = 0) uniform highp sampler2D uView;
         uniform ivec4 uMap;
         layout(location = 0) out highp vec4 oColour;
+        ${PipelineShaders.SHARE}
         vec3 viewAt(ivec2 p) { return texelFetch(uView, p, 0).rgb; }
     """, size = "textureSize(uView, 0)", own = "brightnessAndDark(c).x")
 
@@ -670,7 +673,8 @@ internal object QuadShaders {
         layout(binding = 0) uniform highp sampler2D uImage;
         uniform ivec4 uMap;
         layout(location = 0) out highp vec4 oColour;
-        void main() { oColour = vec4(texelFetch(uImage, uMap.xy + uMap.zw * ivec2(gl_FragCoord.xy), 0).rgb, 1.0); }
+        ${PipelineShaders.SHARE}
+        void main() { oColour = vec4(withSharedColour(texelFetch(uImage, uMap.xy + uMap.zw * ivec2(gl_FragCoord.xy), 0).rgb), 1.0); }
     """.trimIndent()
 
     /**

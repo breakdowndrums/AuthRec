@@ -3,6 +3,7 @@ package com.authrec
 import android.os.Handler
 import android.os.SystemClock
 import com.authrec.gl.Renderer
+import kotlin.math.max
 import kotlin.math.sqrt
 
 /**
@@ -25,6 +26,9 @@ import kotlin.math.sqrt
  * background has the weaker peak: on the X14's 2.6x and the 15 Ultra's telephotos focus went to
  * the leaves behind a tapped berry), and following it waits longer before refocusing and only
  * ever searches near it, so a gust or a shaky hand can't send focus back to the background.
+ * It goes by whichever measure of detail stands clear of the noise ([FocusCurve]); if none does,
+ * or the spot has gone where searching near it finds nothing any more, it says so ([onNothing])
+ * instead of settling just anywhere. (Another scene altogether: camera.TapHold.)
  *
  * Positions are spaced evenly in sqrt(diopters), which puts more of them near infinity.
  */
@@ -36,6 +40,8 @@ class SoftwareAf(
     private val sensorClockNs: () -> Long,
     private val moveLens: (diopters: Float) -> Unit,
     private val onLocked: (diopters: Float) -> Unit,
+    /** A tapped spot shows nothing to focus on, or not any more; the search is over. */
+    private val onNothing: () -> Unit = {},
 ) {
     private enum class Phase { IDLE, COARSE, FINE, LOCAL, MONITOR }
 
@@ -55,12 +61,24 @@ class SoftwareAf(
     private var lastFrameSeen = 0L
     /** Frames exposed before this (sensor clock) predate the current move and are ignored. */
     private var movedAtNs = 0L
+    /** A spot's search: what it has seen, the measure it goes by, and what that shows out of focus. */
+    private val curve = FocusCurve(Renderer.SPOT_MEASURES)
+    private var measure = 0
+    private var floor = 0f
+    /** The first of a position's two readings, and its frame. */
+    private var reading: FloatArray? = null
+    private var readingFrame = 0L
+    /** What a followed spot shows lately, over a few frames, and from how many. */
+    private var lately = 0f
+    private var latelyFrames = 0
 
     /** [region]: left, top, right, bottom in 0..1 image coordinates. [spot]: a tapped subject. */
     fun start(region: FloatArray, continuous: Boolean, spot: Boolean = false) {
         cancel()
         this.continuous = continuous
         this.spot = spot
+        renderer.spotWanted = spot
+        localShifts = 0
         renderer.sharpnessRegion = region
         sweep(Phase.COARSE, List(COARSE_STEPS) { i -> toDiopters(i / (COARSE_STEPS - 1f)) })
     }
@@ -69,6 +87,7 @@ class SoftwareAf(
         phase = Phase.IDLE
         handler.removeCallbacks(tick)
         renderer.sharpnessRegion = null
+        renderer.spotWanted = false
     }
 
     val isSearching get() = phase == Phase.COARSE || phase == Phase.FINE || phase == Phase.LOCAL
@@ -80,6 +99,8 @@ class SoftwareAf(
         // carry the previous position's sharpness into the curve.
         plan = listOf(positions.first()) + positions
         results.clear()
+        curve.clear()
+        reading = null
         step = 0
         moveTo(plan[0])
         handler.removeCallbacks(tick)
@@ -102,8 +123,8 @@ class SoftwareAf(
         override fun run() {
             when (phase) {
                 Phase.IDLE -> return
-                Phase.MONITOR -> monitor()
-                else -> searchStep()
+                Phase.MONITOR -> if (spot) monitorSpot() else monitor()
+                else -> if (spot) spotStep() else searchStep()
             }
             if (phase != Phase.IDLE) handler.postDelayed(this, 15)
         }
@@ -121,30 +142,19 @@ class SoftwareAf(
             return
         }
         val bestIndex = results.indices.maxBy { results[it].second }
-        val chosen = if (phase == Phase.COARSE && spot) nearestPeak(bestIndex) else bestIndex
-        android.util.Log.d("AuthRec", "contrast AF $phase: " + results.joinToString { (d, v) -> "%.2fD=%.6f".format(d, v) } +
-            if (chosen != bestIndex) " → nearest clear peak %.2fD (strongest %.2fD)".format(results[chosen].first, results[bestIndex].first) else "")
+        val chosen = bestIndex
+        android.util.Log.d("AuthRec", "contrast AF $phase: " + results.joinToString { (d, v) -> "%.2fD=%.6f".format(d, v) })
         when (phase) {
             Phase.COARSE -> {
                 // The coarse pass runs far → near and reads each position before the lens has quite
                 // arrived, so its peak shows up about a step too near (X14 2.6x: 6.7 D coarse, 5.0 D
                 // fine). The fine window spans 3 coarse steps, two of them on the far side.
-                val u = toUnit(results[chosen].first)
-                val step = 1f / (COARSE_STEPS - 1)
-                val from = u - 2 * step
-                sweep(Phase.FINE, List(FINE_STEPS) { i -> toDiopters((from + 3 * step * i / (FINE_STEPS - 1)).coerceIn(0f, 1f)) })
+                fineSearch(results[chosen].first)
             }
             Phase.LOCAL -> {
                 val atEdge = bestIndex == 0 || bestIndex == results.lastIndex
                 when {
                     !atEdge -> lock(refine(bestIndex))
-                    // A followed spot: walk the window along towards its peak, never a full sweep
-                    // (that's what used to jump back to the background).
-                    spot && localShifts < MAX_LOCAL_SHIFTS -> {
-                        localShifts++
-                        localSearch(results[bestIndex].first)
-                    }
-                    spot -> lock(results[bestIndex].first)
                     // Peak at the edge of the local window: it moved further, do a full sweep.
                     else -> sweep(Phase.COARSE, List(COARSE_STEPS) { i -> toDiopters(i / (COARSE_STEPS - 1f)) })
                 }
@@ -153,21 +163,66 @@ class SoftwareAf(
         }
     }
 
-    /**
-     * For a tapped spot: the nearest coarse position that is a real peak (a local maximum that is
-     * a good share of the strongest and stands clearly above the curve's floor), else the strongest.
-     * Positions run from infinity to the closest focus, so a later index is nearer.
-     */
-    private fun nearestPeak(strongest: Int): Int {
-        val max = results[strongest].second
-        val min = results.minOf { it.second }
-        for (i in results.indices.reversed()) {
-            val v = results[i].second
-            val left = results.getOrNull(i - 1)?.second ?: Float.NEGATIVE_INFINITY
-            val right = results.getOrNull(i + 1)?.second ?: Float.NEGATIVE_INFINITY
-            if (v >= left && v >= right && v >= max * NEAR_PEAK_SHARE && v - min >= (max - min) * NEAR_PEAK_PROMINENCE) return i
+    /** The fine pass around the coarse one's peak at [d]. */
+    private fun fineSearch(d: Float) {
+        val step = 1f / (COARSE_STEPS - 1)
+        val from = toUnit(d) - 2 * step
+        sweep(Phase.FINE, List(FINE_STEPS) { i -> toDiopters((from + 3 * step * i / (FINE_STEPS - 1)).coerceIn(0f, 1f)) })
+    }
+
+    /** A tapped spot's [searchStep]: two readings at every position, and [FocusCurve] to judge them. */
+    private fun spotStep() {
+        val timedOut = SystemClock.elapsedRealtime() - stepStarted > STEP_TIMEOUT_MS && renderer.sharpnessTimestamp > movedAtNs
+        if (!settledFrame() && !timedOut) return
+        if (step > 0) {
+            val before = reading
+            if (before == null || renderer.frameCounter == readingFrame && !timedOut) {
+                if (before == null) {
+                    reading = renderer.spotDetail
+                    readingFrame = renderer.frameCounter
+                }
+                return
+            }
+            curve.add(before, renderer.spotDetail)
+            reading = null
         }
-        return strongest
+        step++
+        if (step < plan.size) {
+            moveTo(plan[step])
+            return
+        }
+        val at = plan.drop(1)
+        if (phase == Phase.COARSE) {
+            val m = curve.measure(Renderer.SPOT_NEAR)
+            describe(if (m < 0) 0 else m, at, if (m < 0) "nothing but noise" else "by measure $m")
+            if (m < 0) return nothing()
+            measure = m
+            floor = curve.floor(m)
+            return fineSearch(at[curve.peak(m, nearest = m < Renderer.SPOT_NEAR)])
+        }
+        val top = curve.top(measure)
+        describe(measure, at, "top at step %.1f".format(top))
+        val i = top.toInt().coerceAtMost(at.size - 2)
+        val best = toDiopters(toUnit(at[i]) + (toUnit(at[i + 1]) - toUnit(at[i])) * (top - i))
+        if (phase == Phase.LOCAL && (top == 0f || top == at.lastIndex.toFloat())) {
+            // Walk the window along towards its peak, never a full sweep (that's what used to jump back to the background).
+            if (localShifts++ < MAX_LOCAL_SHIFTS) return localSearch(best)
+            // Not found again there either: the spot is somewhere else altogether.
+            if (curve.values(measure).max() - floor < (baseline - floor) * SPOT_REFOCUS_DROP) return nothing()
+        }
+        lock(best)
+    }
+
+    private fun describe(m: Int, at: List<Float>, what: String) {
+        val v = curve.values(m)
+        android.util.Log.d("AuthRec", "contrast AF $phase: " + at.indices.joinToString { "%.2fD=%.6f".format(at[it], v[it]) } + " (noise %.6f), $what".format(curve.noise(m)))
+        if (phase == Phase.COARSE) android.util.Log.d("AuthRec", "contrast AF by measure, rise over noise: " +
+            (0 until Renderer.SPOT_MEASURES).joinToString { "%.1f (+%.0f %%)".format(curve.clarity(it), 100 * (curve.values(it).max() / curve.floor(it) - 1)) })
+    }
+
+    private fun nothing() {
+        cancel()
+        onNothing()
     }
 
     /** A short sweep of ±1 coarse step around [d]. */
@@ -201,11 +256,32 @@ class SoftwareAf(
             phase = Phase.MONITOR
             baseline = 0f
             lowFrames = 0
+            latelyFrames = 0
             lastFrameSeen = renderer.frameCounter
         } else {
             phase = Phase.IDLE
             renderer.sharpnessRegion = null
+            renderer.spotWanted = false
         }
+    }
+
+    /** [monitor] for a tapped spot: by the measure its search went by, over what that shows out of focus anyway. */
+    private fun monitorSpot() {
+        val frame = renderer.frameCounter
+        if (frame == lastFrameSeen || frame < minFrame) return
+        lastFrameSeen = frame
+        val s = renderer.spotDetail[measure]
+        lately = if (latelyFrames == 0) s else lately + (s - lately) * max(1f / (latelyFrames + 1), 0.15f)
+        if (++latelyFrames < 8) return
+        if (baseline == 0f) baseline = lately
+        if (lately - floor > (baseline - floor) * SPOT_REFOCUS_DROP) {
+            baseline = baseline * 0.98f + lately * 0.02f
+            lowFrames = 0
+            return
+        }
+        if (++lowFrames < SPOT_REFOCUS_FRAMES) return
+        localShifts = 0
+        localSearch(locked)
     }
 
     /**
@@ -221,15 +297,13 @@ class SoftwareAf(
             baseline = s
             return
         }
-        // Slowly follow gentle changes (light, small movement) so only real defocus triggers. A
-        // followed spot is more patient: leaves in the wind or a shaky hand dip it for a moment.
-        if (s > baseline * (if (spot) SPOT_REFOCUS_DROP else REFOCUS_DROP)) {
+        // Slowly follow gentle changes (light, small movement) so only real defocus triggers.
+        if (s > baseline * REFOCUS_DROP) {
             baseline = baseline * 0.98f + s * 0.02f
             lowFrames = 0
             return
         }
-        if (++lowFrames < (if (spot) SPOT_REFOCUS_FRAMES else REFOCUS_FRAMES)) return
-        localShifts = 0
+        if (++lowFrames < REFOCUS_FRAMES) return
         localSearch(locked)
     }
 
@@ -245,12 +319,9 @@ class SoftwareAf(
         private const val STEP_TIMEOUT_MS = 800L
         private const val REFOCUS_DROP = 0.6f
         private const val REFOCUS_FRAMES = 15
+        /** A followed spot is more patient: leaves in the wind or a shaky hand dip it for a moment. */
         private const val SPOT_REFOCUS_DROP = 0.5f
         private const val SPOT_REFOCUS_FRAMES = 30
         private const val MAX_LOCAL_SHIFTS = 2
-        /** A spot's nearer peak wins if it reaches this share of the strongest one … */
-        private const val NEAR_PEAK_SHARE = 0.45f
-        /** … and rises this far (share of the curve's range) above its lowest point. */
-        private const val NEAR_PEAK_PROMINENCE = 0.35f
     }
 }

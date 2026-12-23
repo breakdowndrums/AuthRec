@@ -16,6 +16,8 @@ import android.os.SystemClock
 import android.view.Surface
 import com.authrec.EventLog
 import com.authrec.camera.FrameMeta
+import com.authrec.camera.RawCamera
+import com.authrec.camera.TapHold
 import com.authrec.camera.SensorInfo
 import com.authrec.color.ColorMath
 import com.authrec.color.CubeLut
@@ -27,6 +29,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.log2
 import kotlin.math.max
 import kotlin.math.min
@@ -119,6 +122,40 @@ class Renderer(
     @Volatile var exposureTarget: Double = Double.NaN
     private var shownExposure = Double.NaN
     private var exposureComp = 1f
+
+    /** Auto exposure by the app, for this lens; null: the phone's own. A tapped spot (x, y, 0..1) counts most in it. */
+    @Volatile var meter: AutoExposure? = null
+        private set
+    fun meterByApp(habit: Float) { meter = AutoExposure(GRID_COLS, GRID_ROWS, habit) }
+    @Volatile var meterSpot: FloatArray? = null
+    /** The exposure (ISO × ns) at which the picture would have the brightness [meter] aims at, the user's EV not in it (NaN: not known yet). */
+    @Volatile var meteredExposure = Double.NaN
+        private set
+    private var meterTurn = 0
+    /** How much light there is, on whatever lens ([AutoExposure.light]; NaN: not known yet). */
+    @Volatile var light = Float.NaN
+        private set
+    private val lightMeter by lazy { AutoExposure(GRID_COLS, GRID_ROWS) }
+
+    private fun updateMeter(meta: FrameMeta?, frameExposure: Double, own: Boolean) {
+        // A frame that hasn't its own capture result says nothing about its exposure, but some phones' never match.
+        if (!own && levelWaited <= 10 || frameExposure.isNaN()) return
+        meterTurn++
+        val m = meter
+        if (m == null) {
+            if (meterTurn % 15 == 1) light = lightMeter.light(gridX, gridShade, exposureEv(meta, frameExposure))
+        } else if (meterTurn % 3 == 0) {
+            meteredExposure = frameExposure * 2.0.pow(m.missing(gridX, gridShade, ownGain(), exposureEv(meta, frameExposure), meterSpot).toDouble())
+            light = m.light
+        }
+    }
+
+    /** The gain this lens has by itself: no EV of the user's, no EVO, nothing on its way. */
+    private fun ownGain() = (if (autoGainEv.isNaN()) DEFAULT_GAIN_EV else autoGainEv) - nightCutHere
+
+    /** log2(ISO × ns ÷ f-number²): the f-number belongs to it, it differs between lenses, and on a few phones from frame to frame. */
+    private fun exposureEv(meta: FrameMeta?, frameExposure: Double) = if (frameExposure.isNaN()) Float.NaN else
+        log2(frameExposure.toFloat()) - (meta?.aperture?.takeIf { it > 0f }?.let { 2f * log2(it) } ?: 0f)
 
     /**
      * AE compensation asked of the camera, in EV (AE Auto / Locked; 0 in the modes that don't use
@@ -358,8 +395,9 @@ class Renderer(
             return
         }
         if (mode == Evo.Mode.RUN) evoMeasure.fill(gridX, gridShade, GRID_COLS, GRID_ROWS)
-        // The picture's gain without EVO's shift and the user's EV; value × gain has middle grey at 0.18.
-        val gain = currentGain() / 2f.pow(evo.viewEv + evoUserEv)
+        // The picture's gain without EVO's shift, the user's EV and what's left of the last lens's brightness
+        // (levelEv); value × gain has middle grey at 0.18.
+        val gain = currentGain() / 2f.pow(evo.viewEv + evoUserEv + levelEv)
         // What the user's EV leaves of the AE compensation range (their EV past it is digital gain).
         val compLo = sensor.evRange.lower * sensor.evStep
         val compHi = sensor.evRange.upper * sensor.evStep
@@ -408,6 +446,33 @@ class Renderer(
     /** Contrast of [sharpnessRegion] in the latest frame (brightness-normalised gradient energy). */
     @Volatile var sharpness: Float = 0f
         private set
+    /**
+     * What the middle of the picture (RawCamera.MIDDLE) shows, for the autofocus of a lens opened by
+     * itself: its detail in coarse blocks, and what noise alone would make of it. Measured on every
+     * [middleEvery]th frame (0: not at all).
+     */
+    class Middle(val timestamp: Long, val detail: Float, val noise: Float)
+    @Volatile var middle: Middle? = null
+        private set
+    @Volatile var middleEvery = 0
+    private var middleTurn = 0
+    /**
+     * With [spotWanted], what [sharpnessRegion] (a tapped spot) shows by coarser measures too: [sharpness], then
+     * the detail in blocks of 8×8 pixels and between every other one, there and over twice as wide an area
+     * ([measureSpot]). Read before [sharpnessTimestamp], it may be a frame newer, never older.
+     */
+    @Volatile var spotDetail = FloatArray(SPOT_MEASURES)
+        private set
+    @Volatile var spotWanted = false
+    /**
+     * A tapped spot's scene, a few times a second while [sceneWanted] (see TapHold): what the grid of
+     * green samples shows, averaged over [SCENE_FRAMES] frames.
+     */
+    @Volatile var scene: TapHold.Shot? = null
+    @Volatile var sceneWanted = false
+    private val sceneSums = FloatArray(TapHold.COLS * TapHold.ROWS)
+    private var sceneExposure = 0.0
+    private var sceneFrames = 0
     /** Sensor timestamp of the frame [sharpness] was measured on. */
     @Volatile var sharpnessTimestamp: Long = 0L
         private set
@@ -456,6 +521,8 @@ class Renderer(
         private set
     /** EV the night limit currently takes off the auto gain (eased, see [updateNightCut]). */
     @Volatile private var nightCut = 0f
+    /** What it is on its way to: this frame's. */
+    private var nightCutHere = 0f
     private var nightCutStarted = false
 
     /**
@@ -477,6 +544,7 @@ class Renderer(
             // (Of EVO's part of the compensation, what the sensor really did: a camera at its ISO
             // limit ignores a step, and the night limit mustn't react to one that changed nothing.)
             (log2(iso * 2f.pow(auto - (sensorCompEv - evoCorrectionEv)) / knee) * (1f - NIGHT_SLOPE)).coerceAtLeast(0f)
+        nightCutHere = target
         // ~0.4 s to follow, so ISO steps (Priority's, the ISP's) don't show as brightness steps;
         // a new lens starts where it belongs rather than bright and fading down.
         nightCut = if (nightCutStarted) nightCut + (target - nightCut) * 0.08f else target
@@ -485,7 +553,153 @@ class Renderer(
 
     /** All digital gain before the log curve, in EV (auto gain or its default after the night limit, plus the user's). */
     val totalGainEv: Float get() = (if (autoGainEv.isNaN()) DEFAULT_GAIN_EV else autoGainEv) - nightCut + exposureOffsetEv + compLagEv +
-        evoViewEv + evoCorrectionEv + steadyEv
+        evoViewEv + evoCorrectionEv + steadyEv + levelEv
+
+    // ---- The picture's brightness over a lens change (see LevelHandover) ----
+
+    /** EV of digital gain that keeps the brightness of the lens before this one, on its way to nothing. */
+    @Volatile private var levelEv = 0f
+    private var levelling: LevelHandover? = null
+    private var onLevelMeasured: ((Float) -> Unit)? = null
+    /** The last frame that had its own capture result (where there are any): its exposure and level (all gain added), its user EV and noise. */
+    private var leftExposure = Float.NaN
+    private var leftLevel = Float.NaN
+    private var leftGain = 0f
+    /** Frames since the camera's exposure last moved. */
+    private var stillFrames = 0
+    private var leftUserEv = 0f
+    private var leftMs = 0L
+    /** One of the last [KEEP_EVERY] frames as the next lens's are compared with it: how bright the picture was ([sampleShown]), at which exposure, how noisy. */
+    private val leftShown = FloatArray(GRID_COLS * GRID_ROWS)
+    private var leftShownExposure = Float.NaN
+    private var leftNoise: FloatArray? = null
+    private var keepTurn = 0
+    /** The same of the frame at hand, while it's being compared. */
+    private val shownHere = FloatArray(GRID_COLS * GRID_ROWS)
+    /** Frames in a row without their own capture result, and the time since the last that counted for a hand-over (s). */
+    private var levelWaited = 0
+    private var levelDt = 0f
+    /** When the last frame went through [updateLevel]. */
+    private var levelMs = 0L
+
+    /**
+     * What this lens showed last, for the next lens's renderer to start from ([startFrom]); null
+     * before its first frame. Once [release] has returned: the GL thread is through with it all then.
+     */
+    fun level(lens: String, equivMm: Float): LevelHandover.Level? {
+        if (leftLevel.isNaN()) return null
+        return LevelHandover.Level(lens, equivMm, leftLevel, leftExposure, leftUserEv, leftShown, GRID_COLS, GRID_ROWS, leftShownExposure, leftNoise, leftMs)
+    }
+
+    /**
+     * How many EV above [AutoExposure]'s line the phone's own exposure left the picture on this lens, for the
+     * lens the app exposes itself (NaN: it hadn't settled, or wasn't left alone). Once [release] has returned.
+     */
+    fun exposureHabit(): Float = if (meter != null || autoGainFrozen || !autoGainTrusted || leftLevel.isNaN() || stillFrames < 15) Float.NaN
+        else AutoExposure(GRID_COLS, GRID_ROWS).habit(gridX, gridShade, leftGain, leftExposure)
+
+    /**
+     * Before this lens's first frame: it takes over from [from] with a picture as bright. [ratio]:
+     * its focal length against that lens's; [known]: how much more exposure it needs than that one
+     * for the same brightness, if measured before (NaN: not), and [onMeasured] gets that (GL thread).
+     * [inClip]: a clip goes on with it.
+     */
+    fun startFrom(from: LevelHandover.Level, ratio: Float, known: Float, inClip: Boolean, onMeasured: (Float) -> Unit) = post {
+        levelling = LevelHandover(from, ratio, known, if (inClip) LevelHandover.EASE_CLIP else LevelHandover.EASE_VIEW)
+        levelDt = 0f
+        onLevelMeasured = onMeasured
+    }
+
+    private fun updateLevel(image: Image, meta: FrameMeta?, frameExposure: Double, own: Boolean, dt: Float) {
+        // The app was left and came back: the light it left is no measure any more (and with exposure locked it would stay one).
+        val now = SystemClock.elapsedRealtime()
+        if (levelMs != 0L && now - levelMs > LevelHandover.TOO_OLD_MS) {
+            levelling = null
+            levelEv = 0f
+        }
+        levelMs = now
+        val exposure = exposureEv(meta, frameExposure)
+        val h = levelling
+        // A photo's burst is developed once, at its first frame's exposure: the gain stays what it was at that one.
+        val burst = photo?.let { it.taken > 0 && !it.done } == true
+        // A result that isn't this frame's would put its brightness off by a step; but some phones' never match.
+        levelWaited = if (own) 0 else levelWaited + 1
+        val counts = own || levelWaited > 10
+        if (!burst) levelDt += dt
+        if (h != null && !burst && (counts || h.seconds == 0f)) {
+            if (h.seconds == 0f && now - h.leftMs > LevelHandover.TOO_OLD_MS) levelling = null
+            else {
+                val was = h.phase
+                val gain = totalGainEv - levelEv + log2(exposureComp)
+                val shown = if (meta != null && h.measuring) shownHere.also { sampleShown(image, meta, it) } else null
+                levelEv = h.frame(exposure, gain, evoUserEv, shown, meta?.noise, levelHeld, levelDt)
+                if (was == LevelHandover.Phase.HOLD && h.phase == LevelHandover.Phase.EASE) {
+                    h.worthRemembering().takeIf { !it.isNaN() }?.let { onLevelMeasured?.invoke(it) }
+                    EventLog.log("Brightness from ${h.lens} to $pacingLabel: %+.2f EV of exposure apart (%d frames, ±%.2f), held %.1f s, own level %+.2f EV away"
+                        .format(h.difference, h.frames, h.error, h.seconds, h.offAtStart))
+                }
+                if (h.phase == LevelHandover.Phase.DONE) levelling = null
+            }
+            levelDt = 0f
+        }
+        exposureRoom = if (levelling == null) Float.POSITIVE_INFINITY else max(0f, totalGainEv + log2(exposureComp))
+        if (counts && !exposure.isNaN()) {
+            leftExposure = exposure
+            leftLevel = exposure + totalGainEv + log2(exposureComp)
+            leftGain = ownGain()
+            stillFrames = if (abs(frameStepEv) < 0.03f) stillFrames + 1 else 0
+            leftUserEv = evoUserEv
+            leftMs = now
+            if (meta != null && keepTurn++ % KEEP_EVERY == 0) {
+                sampleShown(image, meta, leftShown)
+                leftShownExposure = exposure
+                leftNoise = meta.noise
+            }
+        }
+    }
+    /** Exposure is locked: so is a brightness taken over from another lens. */
+    @Volatile var levelHeld = false
+    /**
+     * By how many EV the camera's exposure can go up without the picture getting brighter than it's meant to be
+     * while a brightness is handed over: by the gain there is (which can't go under 0 EV, or what the sensor
+     * clipped would turn grey). Else without end.
+     */
+    @Volatile var exposureRoom = Float.POSITIVE_INFINITY
+        private set
+
+    // ---- The colours over a lens's first moments ----
+
+    /** The colour matrix frames are developed with instead of their own until [easeMatrix] is through, and the one it's on its way to: a photo's. */
+    private var easedMatrix: DoubleArray? = null
+    private var easingTo: DoubleArray? = null
+    /** For how long this lens has been delivering, up to [MATRIX_EASED_S]. */
+    private var matrixSeconds = 0f
+
+    /**
+     * Keeps the phone's colour matrix from jumping while a lens comes up. The X14's telephoto starts with
+     * one and has another from its fourth frame on, by both ways to it: in the owner's purple light the
+     * picture was pale for 0.1 s after a lens change, then saturated and 0.45 EV darker in one step, in
+     * clips too (2026-12-22). Now it goes over within half a second. After that every frame has its own.
+     */
+    private fun easeMatrix(meta: FrameMeta?, dt: Float) {
+        if (frameBreak) {
+            easedMatrix = null
+            easingTo = null
+            matrixSeconds = 0f
+        }
+        if (matrixSeconds >= MATRIX_EASED_S || !matrixEased) {
+            easedMatrix = null
+            easingTo = null
+            return
+        }
+        val to = meta?.ccm ?: return
+        easingTo = to
+        easedMatrix = easedMatrix?.let { from -> DoubleArray(9) { from[it] + (to[it] - from[it]) * (1 - exp(-dt / MATRIX_EASE_S)) } } ?: to
+        matrixSeconds += dt
+    }
+    /** Debug (adb levelmatch=false): every frame has the phone's matrix from the first on, as before. */
+    @Volatile var matrixEased = true
+
     @Volatile var lutStrength: Float = 1f
     /**
      * Tone balance of the view, -1..1 each (see PipelineShaders.finish `balanceTone`): pulls the
@@ -1628,30 +1842,37 @@ class Renderer(
         rawLogAverage(image, meta)?.let { raw ->
             rawExposure = frameExposure
             updateAutoGain(raw, frameExposure, meta?.isOf(timestamp) == true)
+            if (sceneWanted) lookAtScene(frameExposure) else sceneFrames = 0
         }
         updateExposureComp(frameExposure)
         val dt = if (lastTimestamp != 0L) ((timestamp - lastTimestamp) / 1e9f).coerceIn(0.001f, 0.2f) else 1f / 30
         frameBreak = lastTimestamp == 0L || timestamp - lastTimestamp > 500_000_000L || timestamp < lastTimestamp
         lastTimestamp = timestamp
         easeZoom(dt)
+        easeMatrix(meta, dt)
         updateCompLag(frameExposure, dt)
         updateEvo(meta, dt)
         updateSteady(frameExposure, meta?.isOf(timestamp) == true)
+        updateLevel(image, meta, frameExposure, meta?.isOf(timestamp) == true, dt)
+        updateMeter(meta, frameExposure, meta?.isOf(timestamp) == true)
         recording?.takeIf { !it.preroll && it.firstTimestamp >= 0 }?.noteExposure(timestamp, meta?.iso ?: 0, meta?.exposureNs ?: 0L,
             meta?.isOf(timestamp) == true, frameStepEv, if (rawBrightness > 0f) log2(rawBrightness) + totalGainEv else Float.NaN)
         if (expLogFrames > 0) {
             expLogFrames--
             evo.debugSensor = if (evoTestStep == 0f || expLogFrames == 0) Float.NaN else if ((expLogFrames / 75) % 2 == 0) evoTestStep else 0f
-            android.util.Log.i("AuthRec", "EXP %d iso %d ns %d %s off %.1f prev %s raw %.5f isp %.5f auto %.3f night %.3f lag %.3f view %.3f corr %.3f deliv %.3f grant %.3f comp %.3f steady %.3f total %.3f quick %d".format(
+            android.util.Log.i("AuthRec", "EXP %d iso %d ns %d %s off %.1f prev %s raw %.5f isp %.5f auto %.3f night %.3f lag %.3f view %.3f corr %.3f deliv %.3f grant %.3f comp %.3f steady %.3f level %.3f total %.3f quick %d light %.2f shows %.3f habit %+.2f metered %+.2f".format(
                 timestamp / 1_000_000, meta?.iso ?: 0, meta?.exposureNs ?: 0L, if (meta?.isOf(timestamp) == true) "own" else "other", ((meta?.timestamp ?: timestamp) - timestamp) / 1e6,
                 if (expLogPrev != 0L && metaArrived(expLogPrev)) "in" else "missing",
-                rawBrightness, ispBrightness(), autoGainEv, nightCut, compLagEv, evoViewEv, evoCorrectionEv, evoDelivered, evoGrantedEv, exposureComp, steadyEv, totalGainEv, quickFrames))
+                rawBrightness, ispBrightness(), autoGainEv, nightCut, compLagEv, evoViewEv, evoCorrectionEv, evoDelivered, evoGrantedEv, exposureComp, steadyEv, levelEv, totalGainEv, quickFrames,
+                *AutoExposure(GRID_COLS, GRID_ROWS).let { val h = it.habit(gridX, gridShade, ownGain(), exposureEv(meta, frameExposure)); arrayOf(it.light, it.shownMean, h) }, log2((meteredExposure / frameExposure).toFloat())))
         }
         expLogPrev = timestamp
         sharpnessRegion?.let {
             sharpness = measureSharpness(image, it)
+            if (spotWanted) spotDetail = measureSpot(image, it, sharpness)
             sharpnessTimestamp = timestamp
         }
+        if (middleEvery > 0 && ++middleTurn % middleEvery == 0) middle = measureMiddle(image, meta, timestamp)
         if (recording == null) tryQuads(meta)
         if (releasing) { // that can have taken long: see renderFrames
             image.close()
@@ -1831,7 +2052,7 @@ class Renderer(
         if (knockNow and 4 != 0 && knockTex == 0) knockTex = Gl.texture2D(GLES30.GL_RGBA16F, 1, 1, linear = true)
         if (knockNow and 256 != 0) Unit
         else if (quad != null && quadMap != null && knockNow and 4 == 0) {
-            if (quadSuper) quad.drawWhole(quadMap) else quad.draw(quadColour!!, rec.bakeLut, quadDials, quadMap)
+            if (quadSuper) quad.drawWhole(quadMap, shareColour) else quad.draw(quadColour!!, rec.bakeLut, quadDials, quadMap, shareColour)
             if (quadsRefused(rec)) return egl.makeCurrent(windowSurface)
         } else drawTexture(
             if (knockNow and 4 != 0) knockTex else if (quad != null && quadSuper) quad.whole
@@ -1842,6 +2063,7 @@ class Renderer(
             // nearly 1:1, where plain bilinear makes the noise beat.
             smooth = zoom <= 1.0005f && beatsWithNoise(target.width * rec.crop[2] / rec.outW),
             mirror = rec.mirror,
+            share = shareColour,
         )
         if (Recorder.debugBars) drawTestBars(rec.outW, rec.outH)
         // A second context: the next frame's develop pass rewrites the texture this draw reads, so
@@ -1939,6 +2161,51 @@ class Renderer(
     }
 
     /**
+     * How bright the picture is at each point of the grid: the mean of its red, green and blue, white-balanced,
+     * lens shading taken out, before any gain (NaN: one of them clipped). Green alone ([gridX]) does for one
+     * lens, but not from one to another: coloured light shows differently in the green of each sensor (X14 in a
+     * room lit purple: as bright on 1x and 2.6x by the green, but 0.45 EV apart in the picture, 2026-12-22).
+     */
+    private fun sampleShown(image: Image, meta: FrameMeta, out: FloatArray) {
+        val plane = image.planes[0]
+        val pixels = plane.buffer.asShortBuffer()
+        val strideShorts = plane.rowStride / 2
+        val width = w
+        if (gridLine.size < width) gridLine = ShortArray(width)
+        if (blueLine.size < width) blueLine = ShortArray(width)
+        val redRow = gridLine // red and one green
+        val blueRow = blueLine
+        val (rx, ry) = sensor.redOffset
+        val black = meta.blackLevel[0]
+        val range = meta.whiteLevel - black
+        val redGain = meta.wbGains[0] * wbShift[0]
+        val greenGain = (meta.wbGains[1] * wbShift[1] + meta.wbGains[2] * wbShift[2]) / 2f
+        val blueGain = meta.wbGains[3] * wbShift[3]
+        val cols = meta.shadingCols
+        val shading = meta.shading?.takeIf { cols > 0 && meta.shadingRows > 0 && it.size >= cols * meta.shadingRows * 4 }
+        var n = 0
+        for (gy in 1..GRID_ROWS) {
+            val y = (h * gy / (GRID_ROWS + 1)) and 1.inv()
+            pixels.position((y + ry) * strideShorts)
+            pixels.get(redRow, 0, width)
+            pixels.position((y + 1 - ry) * strideShorts)
+            pixels.get(blueRow, 0, width)
+            val shadeRow = (gy * meta.shadingRows / (GRID_ROWS + 1)) * cols
+            for (gx in 1..GRID_COLS) {
+                val x = (width * gx / (GRID_COLS + 1)) and 1.inv()
+                val r = ((redRow[x + rx].toInt() and 0xFFFF) - black) / range
+                val g = ((redRow[x + 1 - rx].toInt() and 0xFFFF) - black) / range
+                val b = ((blueRow[x + 1 - rx].toInt() and 0xFFFF) - black) / range
+                val s = (shadeRow + gx * cols / (GRID_COLS + 1)) * 4
+                out[n++] = if (r > 0.9f || g > 0.9f || b > 0.9f) Float.NaN
+                else if (shading == null) (r * redGain + g * greenGain + b * blueGain) / 3f
+                else (r * redGain * shading[s] + g * greenGain * shading[s + 1] + b * blueGain * shading[s + 3]) / 3f
+            }
+        }
+    }
+    private var blueLine = ShortArray(0)
+
+    /**
      * Focus measure for contrast AF: squared gradients (Tenengrad) of the green channel inside
      * [region], on 2×2-block averages of both greens to halve sensor noise, divided by the
      * mean, which cancels small exposure changes without amplifying noise in dark areas the way
@@ -2014,6 +2281,166 @@ class Renderer(
     private var colWeights = FloatArray(0)
 
     /**
+     * The middle's detail: [measureSharpness] on blocks of 8×8 pixels (16 greens of each), all counted
+     * alike. An eighth of the noise, and still plain to see when the lens is well out of focus: what
+     * little a dark room shows is lost in the noise of single pixels (X14's telephoto, in focus and 5
+     * diopters off: 15 and 1.5 against 1.02 and 0.94). About 3 ms.
+     */
+    private fun measureMiddle(image: Image, meta: FrameMeta?, timestamp: Long): Middle {
+        val plane = image.planes[0]
+        val pixels = plane.buffer.asShortBuffer()
+        val strideShorts = plane.rowStride / 2
+        val (rx, ry) = sensor.redOffset
+        val x0 = (RawCamera.MIDDLE[0] * w).toInt() / 8 * 8
+        val y0 = (RawCamera.MIDDLE[1] * h).toInt() / 8 * 8
+        val cols = ((RawCamera.MIDDLE[2] * w).toInt() - x0) / 8
+        val rowsOfBlocks = ((RawCamera.MIDDLE[3] * h).toInt() - y0) / 8
+        if (middleRow.size < cols * 8) middleRow = ShortArray(cols * 8)
+        val row = middleRow
+        var above = FloatArray(cols)
+        var here = FloatArray(cols)
+        var energy = 0.0
+        var level = 0.0
+        for (j in 0 until rowsOfBlocks) {
+            here.fill(0f)
+            for (k in MIDDLE_ROWS) {
+                pixels.position((y0 + j * 8 + k) * strideShorts + x0)
+                pixels.get(row, 0, cols * 8)
+                val green = if (k % 2 == ry) 1 - rx else rx
+                for (i in 0 until cols) {
+                    val o = i * 8 + green
+                    here[i] += ((row[o].toInt() and 0xFFFF) + (row[o + 2].toInt() and 0xFFFF) + (row[o + 4].toInt() and 0xFFFF) + (row[o + 6].toInt() and 0xFFFF)) / 16f
+                }
+            }
+            for (i in 0 until cols) {
+                level += here[i]
+                if (i > 0) energy += (here[i] - here[i - 1]).let { it * it }
+                if (j > 0) energy += (here[i] - above[i]).let { it * it }
+            }
+            above = here.also { here = above }
+        }
+        val mean = (level / (cols * rowsOfBlocks)).toFloat()
+        if (mean <= 0f) return Middle(timestamp, 0f, 0f)
+        // Noise by the sensor's own word (0: it doesn't say): two gradients of two blocks of 16 samples each. The
+        // word is on the safe side, twice what's there at the X14 telephoto's highest ISO.
+        val noise = meta?.noise?.let { n ->
+            val range = meta.whiteLevel - meta.blackLevel[0]
+            4f / 16 * (n[0] * ((mean - meta.blackLevel[0]) / range).coerceIn(0f, 1f) + n[1]) * range * range / mean
+        } ?: 0f
+        return Middle(timestamp, (energy / level).toFloat(), noise)
+    }
+    private var middleRow = ShortArray(0)
+
+    /** Adds this frame's grid to [sceneSums]; every [SCENE_FRAMES] frames that's a [scene]. */
+    private fun lookAtScene(exposure: Double) {
+        if (exposure.isNaN()) return
+        val sums = sceneSums
+        if (sceneFrames == 0) {
+            sums.fill(0f)
+            sceneExposure = 0.0
+        }
+        val grid = gridX
+        val shade = gridShade
+        val side = TapHold.SIDE
+        for (y in 0 until TapHold.ROWS * side) {
+            val row = y / side * TapHold.COLS
+            var i = y * GRID_COLS
+            for (x in 0 until TapHold.COLS) {
+                var sum = 0f
+                for (k in 0 until side) {
+                    sum += grid[i] * shade[i]
+                    i++
+                }
+                sums[row + x] += sum
+            }
+        }
+        sceneExposure += exposure
+        if (++sceneFrames < SCENE_FRAMES) return
+        scene = TapHold.shot(sums, sceneFrames, sceneExposure / sceneFrames)
+        sceneFrames = 0
+    }
+
+    /**
+     * What a tapped spot shows, for a search that has to do with little light: [fine] ([measureSharpness] of
+     * [region]), then the squared differences between neighbouring blocks of 8×8 pixels and between every other
+     * one, an eighth of the noise and less, weighted to the spot's middle; then both over twice as wide an area.
+     * About 0.5 ms (X14).
+     */
+    private fun measureSpot(image: Image, region: FloatArray, fine: Float): FloatArray {
+        val plane = image.planes[0]
+        val pixels = plane.buffer.asShortBuffer()
+        val strideShorts = plane.rowStride / 2
+        val (rx, ry) = sensor.redOffset
+        val u = (region[0] + region[2]) / 2
+        val v = (region[1] + region[3]) / 2
+        val halfX = region[2] - region[0] // twice as wide
+        val halfY = region[3] - region[1]
+        val x0 = ((u - halfX).coerceIn(0f, 1f) * w).toInt() / 8 * 8
+        val y0 = ((v - halfY).coerceIn(0f, 1f) * h).toInt() / 8 * 8
+        val cols = ((u + halfX).coerceIn(0f, 1f) * w).toInt() / 8 - x0 / 8
+        val rowsOfBlocks = ((v + halfY).coerceIn(0f, 1f) * h).toInt() / 8 - y0 / 8
+        val out = FloatArray(SPOT_MEASURES)
+        out[0] = fine
+        if (cols < 8 || rowsOfBlocks < 8) return out
+        if (middleRow.size < cols * 8) middleRow = ShortArray(cols * 8)
+        val row = middleRow
+        val blocks = FloatArray(cols * rowsOfBlocks)
+        for (j in 0 until rowsOfBlocks) for (k in MIDDLE_ROWS) {
+            pixels.position((y0 + j * 8 + k) * strideShorts + x0)
+            pixels.get(row, 0, cols * 8)
+            var o = if (k % 2 == ry) 1 - rx else rx
+            var at = j * cols
+            for (i in 0 until cols) {
+                blocks[at++] += ((row[o].toInt() and 0xFFFF) + (row[o + 2].toInt() and 0xFFFF) + (row[o + 4].toInt() and 0xFFFF) + (row[o + 6].toInt() and 0xFFFF)) / 16f
+                o += 8
+            }
+        }
+        // (The small area's Gaussian is measureSharpness's; the wide one's twice that.)
+        fun weights(n: Int, from: Int, size: Int, middle: Float, half: Float) = FloatArray(n) {
+            val t = ((from + it * 8 + 4f) / size - middle) / (0.55f * half)
+            kotlin.math.exp(-0.5f * t * t)
+        }
+        val nearX = weights(cols, x0, w, u, halfX / 2)
+        val nearY = weights(rowsOfBlocks, y0, h, v, halfY / 2)
+        val wideX = weights(cols, x0, w, u, halfX)
+        val wideY = weights(rowsOfBlocks, y0, h, v, halfY)
+        var near1 = 0f
+        var near2 = 0f
+        var near = 0f
+        var wide1 = 0f
+        var wide2 = 0f
+        var wide = 0f
+        for (j in 0 until rowsOfBlocks - 2) {
+            var at = j * cols
+            for (i in 0 until cols - 2) {
+                val c = blocks[at]
+                val x1 = blocks[at + 1] - c
+                val y1 = blocks[at + cols] - c
+                val x2 = blocks[at + 2] - c
+                val y2 = blocks[at + 2 * cols] - c
+                val e1 = x1 * x1 + y1 * y1
+                val e2 = x2 * x2 + y2 * y2
+                val a = nearX[i] * nearY[j]
+                val b = wideX[i] * wideY[j]
+                near1 += a * e1
+                near2 += a * e2
+                near += a * c
+                wide1 += b * e1
+                wide2 += b * e2
+                wide += b * c
+                at++
+            }
+        }
+        if (near > 0f && wide > 0f) {
+            out[1] = near1 / near
+            out[2] = near2 / near
+            out[3] = wide1 / wide
+            out[4] = wide2 / wide
+        }
+        return out
+    }
+
+    /**
      * The scene's brightness as the sensor has it (log2 of the RAW average over ISO × shutter, so
      * the camera's own exposure changes cancel out), lightly smoothed and over about a second:
      * apart by [SCENE_MOVED_EV], the scene has changed (see [updateAutoGain]).
@@ -2077,6 +2504,9 @@ class Renderer(
         shownExposure = if (shownExposure.isNaN()) frameExposure else shownExposure * (target / shownExposure).pow(0.12)
         exposureComp = (shownExposure / frameExposure).coerceIn(0.25, 4.0).toFloat()
     }
+
+    /** Debug (adb sharecolour=false): frames go to the encoder with every pixel's own colour, as before 2026-12-23 ([PipelineShaders.SHARE]). */
+    @Volatile var shareColour = true
 
     /** Debug (adb rawcopy=true): every frame's RAW is copied into rawTex, as before 2026-12-22, to compare. */
     @Volatile var rawCopy = false
@@ -2230,7 +2660,7 @@ class Renderer(
 
     /** White-balanced camera RGB → the linear light of log profile [p]'s gamut. */
     private fun colourMatrix(meta: FrameMeta?, p: LogProfile) = ColorMath.multiply(ColorMath.convert(Primaries.REC709, p.primaries),
-        meta?.ccm ?: doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
+        (if (photo?.let { it.final && !it.done } == true) easingTo else easedMatrix) ?: meta?.ccm ?: doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
 
     /** Pass 2: demosaic, colour noise reduction, colour, log, the view (and the clean log). */
     private fun develop(meta: FrameMeta?, target: DevelopTarget = developTarget()) {
@@ -2241,7 +2671,10 @@ class Renderer(
         val outH = target.height
         GLES30.glUseProgram(prog)
         if (prog in halfPrograms) quadPath!!.give(prog) else Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, linearTex)
-        if (prog == photoDevelopProgram) Gl.bindTexture(PipelineShaders.PHOTO_GREEN_UNIT, GLES30.GL_TEXTURE_2D, photoGreenTex)
+        if (prog == photoDevelopProgram) {
+            Gl.bindTexture(PipelineShaders.PHOTO_GREEN_UNIT, GLES30.GL_TEXTURE_2D, photoGreenTex)
+            GLES30.glUniform1i(Gl.uniform(prog, "uPlainDifference"), if (debugPhotoColour) 0 else 1)
+        }
         GLES31.glBindImageTexture(0, target.view, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
         if (knockNow and 32 != 0) {
             if (knockTex == 0) knockTex = Gl.texture2D(GLES30.GL_RGBA16F, 1, 1, linear = true)
@@ -3215,7 +3648,7 @@ class Renderer(
      * see Recording. [smooth]: B-spline instead of bilinear sampling (see [beatsWithNoise]).
      */
     private fun drawTexture(tex: Int, rotationQuarterTurns: Int, peakingTexel: Float = 0f, crop: FloatArray? = null,
-                            smooth: Boolean = false, mirror: Boolean = false) {
+                            smooth: Boolean = false, mirror: Boolean = false, share: Boolean = false) {
         GLES30.glUseProgram(displayProgram)
         Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, tex)
         GLES30.glUniform1i(Gl.uniform(displayProgram, "uImage"), 0)
@@ -3225,6 +3658,7 @@ class Renderer(
         GLES30.glUniform1i(Gl.uniform(displayProgram, "uPeaking"), if (peakingTexel > 0) 1 else 0)
         GLES30.glUniform1i(Gl.uniform(displayProgram, "uSmooth"), if (smooth) 1 else 0)
         GLES30.glUniform1i(Gl.uniform(displayProgram, "uMirror"), if (mirror) 1 else 0)
+        GLES30.glUniform1i(Gl.uniform(displayProgram, "uShare"), if (share) 1 else 0)
         GLES30.glUniform2f(Gl.uniform(displayProgram, "uTexel"), peakingTexel / w, peakingTexel / h)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
     }
@@ -4188,6 +4622,17 @@ class Renderer(
         /** The grid of RAW samples each frame is measured on (auto gain, clipping, EVO). */
         private const val GRID_COLS = 63
         private const val GRID_ROWS = 47
+        /** Of a lens's frames, every how manieth is kept for the next lens to be compared with (see updateLevel). */
+        private const val KEEP_EVERY = 10
+        /** Time constant a lens's first colour matrices are eased with (s), and for how long (see easeMatrix). */
+        private const val MATRIX_EASE_S = 0.25f
+        private const val MATRIX_EASED_S = 1.5f
+        /** Of a block's 8 rows, the ones [measureMiddle] reads: both kinds of green in both halves. */
+        private val MIDDLE_ROWS = intArrayOf(0, 1, 4, 5)
+        /** [spotDetail]'s measures; the first [SPOT_NEAR] are of the spot alone. */
+        const val SPOT_MEASURES = 5
+        const val SPOT_NEAR = 3
+        private const val SCENE_FRAMES = 6
         /** EVO brightens only below this effective ISO (sensor ISO × gain): scenes with light to spare. */
         private const val EVO_PUSH_MAX_ISO = 1600f
         /** The largest change of exposure taken for a short trip, in EV, and the frames it's given to come back (see steadyEv). */
@@ -4244,6 +4689,8 @@ class Renderer(
         @Volatile var debugPhotoDemosaic = true
         /** Debug (adb photonrold=true): a photo's colour NR as before 2026-12-19, the video one run [PHOTO_NR_PASSES] times on the view. */
         @Volatile var debugPhotoNrOld = false
+        /** Debug (adb photocolour=false): red and blue as plain differences from green, the dotted edges under blue light of before 2026-12-23. */
+        @Volatile var debugPhotoColour = true
         /** Levels of a photo's colour NR pyramid (the coarsest 32× smaller), its histograms' size, and the sigmas of colour detail Normal drops. */
         private const val NR_LEVELS = 5
         private const val NR_HIST = 2 * PipelineShaders.NR_BINS * PipelineShaders.NR_MAGS
