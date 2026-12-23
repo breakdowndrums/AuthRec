@@ -2052,7 +2052,7 @@ class Renderer(
         if (knockNow and 4 != 0 && knockTex == 0) knockTex = Gl.texture2D(GLES30.GL_RGBA16F, 1, 1, linear = true)
         if (knockNow and 256 != 0) Unit
         else if (quad != null && quadMap != null && knockNow and 4 == 0) {
-            if (quadSuper) quad.drawWhole(quadMap) else quad.draw(quadColour!!, rec.bakeLut, quadDials, quadMap)
+            if (quadSuper) quad.drawWhole(quadMap, shareColour) else quad.draw(quadColour!!, rec.bakeLut, quadDials, quadMap, shareColour)
             if (quadsRefused(rec)) return egl.makeCurrent(windowSurface)
         } else drawTexture(
             if (knockNow and 4 != 0) knockTex else if (quad != null && quadSuper) quad.whole
@@ -2063,6 +2063,7 @@ class Renderer(
             // nearly 1:1, where plain bilinear makes the noise beat.
             smooth = zoom <= 1.0005f && beatsWithNoise(target.width * rec.crop[2] / rec.outW),
             mirror = rec.mirror,
+            share = shareColour,
         )
         if (Recorder.debugBars) drawTestBars(rec.outW, rec.outH)
         // A second context: the next frame's develop pass rewrites the texture this draw reads, so
@@ -2504,6 +2505,9 @@ class Renderer(
         exposureComp = (shownExposure / frameExposure).coerceIn(0.25, 4.0).toFloat()
     }
 
+    /** Debug (adb sharecolour=false): frames go to the encoder with every pixel's own colour, as before 2026-12-23 ([PipelineShaders.SHARE]). */
+    @Volatile var shareColour = true
+
     /** Debug (adb rawcopy=true): every frame's RAW is copied into rawTex, as before 2026-12-22, to compare. */
     @Volatile var rawCopy = false
     private var rawBuffers: RawBuffers? = null
@@ -2667,7 +2671,10 @@ class Renderer(
         val outH = target.height
         GLES30.glUseProgram(prog)
         if (prog in halfPrograms) quadPath!!.give(prog) else Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, linearTex)
-        if (prog == photoDevelopProgram) Gl.bindTexture(PipelineShaders.PHOTO_GREEN_UNIT, GLES30.GL_TEXTURE_2D, photoGreenTex)
+        if (prog == photoDevelopProgram) {
+            Gl.bindTexture(PipelineShaders.PHOTO_GREEN_UNIT, GLES30.GL_TEXTURE_2D, photoGreenTex)
+            GLES30.glUniform1i(Gl.uniform(prog, "uPlainDifference"), if (debugPhotoColour) 0 else 1)
+        }
         GLES31.glBindImageTexture(0, target.view, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
         if (knockNow and 32 != 0) {
             if (knockTex == 0) knockTex = Gl.texture2D(GLES30.GL_RGBA16F, 1, 1, linear = true)
@@ -3641,7 +3648,7 @@ class Renderer(
      * see Recording. [smooth]: B-spline instead of bilinear sampling (see [beatsWithNoise]).
      */
     private fun drawTexture(tex: Int, rotationQuarterTurns: Int, peakingTexel: Float = 0f, crop: FloatArray? = null,
-                            smooth: Boolean = false, mirror: Boolean = false) {
+                            smooth: Boolean = false, mirror: Boolean = false, share: Boolean = false) {
         GLES30.glUseProgram(displayProgram)
         Gl.bindTexture(0, GLES30.GL_TEXTURE_2D, tex)
         GLES30.glUniform1i(Gl.uniform(displayProgram, "uImage"), 0)
@@ -3651,6 +3658,7 @@ class Renderer(
         GLES30.glUniform1i(Gl.uniform(displayProgram, "uPeaking"), if (peakingTexel > 0) 1 else 0)
         GLES30.glUniform1i(Gl.uniform(displayProgram, "uSmooth"), if (smooth) 1 else 0)
         GLES30.glUniform1i(Gl.uniform(displayProgram, "uMirror"), if (mirror) 1 else 0)
+        GLES30.glUniform1i(Gl.uniform(displayProgram, "uShare"), if (share) 1 else 0)
         GLES30.glUniform2f(Gl.uniform(displayProgram, "uTexel"), peakingTexel / w, peakingTexel / h)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
     }
@@ -4681,6 +4689,8 @@ class Renderer(
         @Volatile var debugPhotoDemosaic = true
         /** Debug (adb photonrold=true): a photo's colour NR as before 2026-12-19, the video one run [PHOTO_NR_PASSES] times on the view. */
         @Volatile var debugPhotoNrOld = false
+        /** Debug (adb photocolour=false): red and blue as plain differences from green, the dotted edges under blue light of before 2026-12-23. */
+        @Volatile var debugPhotoColour = true
         /** Levels of a photo's colour NR pyramid (the coarsest 32× smaller), its histograms' size, and the sigmas of colour detail Normal drops. */
         private const val NR_LEVELS = 5
         private const val NR_HIST = 2 * PipelineShaders.NR_BINS * PipelineShaders.NR_MAGS

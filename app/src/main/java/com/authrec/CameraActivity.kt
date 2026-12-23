@@ -1551,6 +1551,8 @@ class CameraActivity : Activity() {
 
     /** Debug (adb owntaps=true): on a lens opened by itself taps go to our contrast AF, as before 2026-12-23. */
     private var ownTaps = false
+    /** Debug (adb sharecolour=false): see [Renderer.shareColour]. */
+    private var shareColour = true
     private var tapHold: Runnable? = null
 
     /** Gives the focus (and metering) of a tap at (u, v) back to the camera once it looks at something else ([TapHold]). */
@@ -3399,6 +3401,7 @@ class CameraActivity : Activity() {
         r.superpixel = superpixel // made effective once the camera is set (applyAspect)
         r.cleanup = cleanup
         r.nrFast = nrFast
+        r.shareColour = shareColour
         camera = cam
         renderer = r
         exposeFromLast(cam)
@@ -4921,6 +4924,8 @@ class CameraActivity : Activity() {
      * photomerge = false (`--ez`: no burst merge, to compare), photoalign = false (`--ez`: merged
      * without aligning), photoshake = quads (`--ei`: each burst frame read that far off, 0 = off),
      * photoedge = false (`--ez`: merge burst frames past their own edge too, the smeared bands of before 2026-12-19),
+     * photocolour = false (`--ez`: a photo's red and blue as plain differences from green, before 2026-12-23), sharecolour = false (`--ez`:
+     * every pixel's own colour to the encoder), encopts = "key=value,…" | off (more settings for the encoder; its own are listed in logcat),
      * photodemosaic = false (`--ez`: photos demosaiced as video is, the dotted edges under LED light of before 2026-12-19),
      * photonr = 0..3 (`--ei`: a photo's colour NR: off, low, normal, high), photonrold = true (`--ez`: the video NR run
      * four times on the view, as before 2026-12-19),
@@ -5119,6 +5124,8 @@ class CameraActivity : Activity() {
             Recorder.debugDropFirstKey = it == "dropkey"
             Recorder.debugBars = it == "bars"
         }
+        if (extras.containsKey("sharecolour")) shareColour = extras.getBoolean("sharecolour").also { renderer?.shareColour = it }
+        extras.getString("encopts")?.let { Recorder.debugOptions = if (it == "off") "" else it }
         if (extras.containsKey("encpace")) Recorder.debugPace = extras.getInt("encpace")
         if (extras.containsKey("encbuffers")) Recorder.buffersAhead = extras.getBoolean("encbuffers")
         // Debug: pretend the battery is this hot (until the next real reading), e.g. fakeheat=47.5.
@@ -5146,6 +5153,7 @@ class CameraActivity : Activity() {
         extras.getString("infolevel")?.let { v -> InfoLevel.entries.find { it.name.equals(v, ignoreCase = true) }?.let { setInfoLevel(it) } }
         if (extras.containsKey("photonr")) setPhotoNr(extras.getInt("photonr"))
         if (extras.containsKey("photonrold")) Renderer.debugPhotoNrOld = extras.getBoolean("photonrold")
+        if (extras.containsKey("photocolour")) Renderer.debugPhotoColour = extras.getBoolean("photocolour")
         if (extras.containsKey("photodemosaic")) Renderer.debugPhotoDemosaic = extras.getBoolean("photodemosaic")
         if (extras.containsKey("texture") || extras.containsKey("clarity") || extras.containsKey("dehaze")) {
             setPhotoFinish(extras.getInt("texture", photoTexture), extras.getInt("clarity", photoClarity), extras.getInt("dehaze", photoDehaze))

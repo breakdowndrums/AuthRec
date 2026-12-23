@@ -199,6 +199,14 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
             (config.bitrateMbps * 1_000_000).coerceAtMost(maxBitrate), config.fps)
         codecName = info.name
         videoCodec = MediaCodec.createByCodecName(info.name)
+        if (debugOptions.isNotEmpty()) {
+            Log.i(TAG, "Encoder's own parameters: " + runCatching { videoCodec.supportedVendorParameters }.getOrElse { listOf(it.toString()) }.joinToString(" "))
+            debugOptions.split(',').forEach { o ->
+                val (key, value) = o.split('=', limit = 2).takeIf { it.size == 2 } ?: return@forEach
+                value.toIntOrNull()?.let { format.setInteger(key, it) } ?: format.setString(key, value)
+            }
+            EventLog.log("Encoder options: $debugOptions")
+        }
         videoCodec.setCallback(videoCallback, handler)
         // Before the encoder starts: its callbacks ask whether there will be a sound track.
         audio = if (config.audio) {
@@ -686,6 +694,9 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
         @Volatile var debugDropFirstKey = false
         /** Debug (adb encpace=fps): the pace asked of the encoder; 30 = the frame rate's, as before 2026-12-22; 0 = [paceFor]'s. */
         @Volatile var debugPace = 0
+
+        /** Debug (adb encopts="key=value,…"): more settings for the encoder's format, and its own ones listed in logcat. */
+        @Volatile var debugOptions = ""
 
         /** Debug (adb encbuffers=false): the encoder's buffers come with the first draws, as before 2026-12-22 ([makeBuffers]). */
         @Volatile var buffersAhead = true

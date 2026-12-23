@@ -850,10 +850,13 @@ internal object PipelineShaders {
     """.trimIndent()
 
     /**
-     * A photo's demosaic, step 2 (in the develop pass): red and blue as their difference from
-     * [photoGreen]'s green, which is smooth where the colours aren't: at a green site the mean of
-     * the two beside it, at a red or blue site the other colour's from the diagonal it changes
-     * less along.
+     * A photo's demosaic, step 2 (in the develop pass): red and blue from their samples beside the
+     * pixel (at a green site the two next to it, at a red or blue site the other colour's from the
+     * diagonal it changes less along), and as much more or less as [photoGreen]'s green is here than
+     * there, in proportion to how strong the colour is beside green. As a plain difference, one unit of green
+     * for one of red, a strand of tinsel in blue light got red it hasn't at every edge: green jumps there and red
+     * doesn't. A thin rim of bright dots (owner, 2026-12-23). Near the noise ([NOTHING]), and where the colour is the
+     * stronger, it is the difference still: in proportion there, green's noise came out in red up to twice as strong.
      */
     private val photoMain = """
         layout(binding = $PHOTO_GREEN_UNIT) uniform highp sampler2D uGreen;
@@ -863,8 +866,15 @@ internal object PipelineShaders {
             return texelFetch(uGreen, p, 0).r;
         }
 
-        /** The mosaic's colour at [p] minus green there: red's or blue's difference at their sites. */
-        float diff(ivec2 p) { return px(p) - green(p); }
+        const float NOTHING = 0.02;
+        uniform bool uPlainDifference;
+
+        /** Red or blue where green is [g], from two samples of it, [a] and [b], where green is [ga] and [gb]. */
+        float fromTwo(float g, float a, float b, float ga, float gb) {
+            float m = 0.5 * (a + b), mg = 0.5 * (ga + gb);
+            float k = uPlainDifference ? 1.0 : clamp((max(m, 0.0) + NOTHING) / (max(mg, 0.0) + NOTHING), 0.0, 1.0);
+            return m + (g - mg) * k;
+        }
 
         void main() {
             ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -879,8 +889,8 @@ internal object PipelineShaders {
             ivec2 site = (p + uRedOffset) & 1;
             vec3 cam;
             if (site.x != site.y) {
-                float across = G + 0.5 * ((W - green(p + ivec2(-1, 0))) + (E - green(p + ivec2(1, 0))));
-                float along = G + 0.5 * ((N - green(p + ivec2(0, -1))) + (S - green(p + ivec2(0, 1))));
+                float across = fromTwo(G, W, E, green(p + ivec2(-1, 0)), green(p + ivec2(1, 0)));
+                float along = fromTwo(G, N, S, green(p + ivec2(0, -1)), green(p + ivec2(0, 1)));
                 // Green on a red row has red beside it and blue above and below.
                 cam = site == ivec2(1, 0) ? vec3(across, G, along) : vec3(along, G, across);
             } else {
@@ -889,7 +899,7 @@ internal object PipelineShaders {
                 float d1 = abs((NW - gNW) - (SE - gSE)) + abs(2.0 * G - gNW - gSE);
                 float d2 = abs((NE - gNE) - (SW - gSW)) + abs(2.0 * G - gNE - gSW);
                 float w1 = (d2 + 1e-4) / (d1 + d2 + 2e-4);
-                float opp = G + mix(0.5 * ((NE - gNE) + (SW - gSW)), 0.5 * ((NW - gNW) + (SE - gSE)), w1);
+                float opp = mix(fromTwo(G, NE, SW, gNE, gSW), fromTwo(G, NW, SE, gNW, gSE), w1);
                 cam = site == ivec2(0, 0) ? vec3(C, G, opp) : vec3(opp, G, C);
             }
             // The same 3×3 binomial brightness as mhcAt's, for colour NR.
@@ -1888,6 +1898,24 @@ internal object PipelineShaders {
         }
     """.trimIndent()
 
+    /**
+     * For a draw into an encoder's surface ([uShare]): a pixel keeps its brightness and takes the colour of
+     * its 2×2 pixels. Video has one colour for those four, and the X14's converter takes one pixel's rather
+     * than their mean, so all the noise of single pixels (and a demosaic's dots under one-colour light) went into
+     * it, and the bits it cost were missing where colour changes gently: flat tiles on a windowsill lit pink
+     * (2026-12-23). The four are what a GPU shades together anyway, so their mean comes from its derivatives.
+     */
+    const val SHARE = """
+        uniform bool uShare;
+        vec3 withSharedColour(vec3 c) {
+            if (!uShare) return c;
+            vec2 side = 0.5 - vec2(ivec2(gl_FragCoord.xy) & 1);
+            vec3 m = c + dFdx(c) * side.x;
+            m += dFdy(m) * side.y;
+            return m + dot(c - m, vec3(0.2126, 0.7152, 0.0722));
+        }
+    """
+
     val displayVertex = """
         #version 300 es
         out vec2 vUv;
@@ -1925,6 +1953,7 @@ internal object PipelineShaders {
         uniform bool uSmooth;  // B-spline instead of bilinear (scales where noise beats)
         uniform vec2 uTexel;  // one source pixel in uv units
         out vec4 fragColor;
+$SHARE
 
         /**
          * Quintic B-spline sampling in 9 bilinear taps (each pair of its 6×6 weights is one tap).
@@ -1979,7 +2008,7 @@ internal object PipelineShaders {
                 float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
                 if (abs(gx) + abs(gy) > 0.08 + 0.2 * l) c = vec3(1.0, 0.1, 0.1);
             }
-            fragColor = vec4(c, 1.0);
+            fragColor = vec4(withSharedColour(c), 1.0);
         }
     """.trimIndent()
 }
