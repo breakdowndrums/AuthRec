@@ -9,6 +9,8 @@
 #   tools/evosim/run.sh level [trace]      the brightness over a lens change (LevelSim.java)
 #   tools/evosim/run.sh af [trace]         whether a lens focuses by itself (AfSim.java)
 #   tools/evosim/run.sh ae [trace]         the app's own auto exposure on such a lens (AeSim.java)
+#   tools/evosim/run.sh tap <dir>          when a tapped spot lets go of the focus, on real clips (TapSim.java)
+#   tools/evosim/run.sh tapaf              the search for focus on a tapped spot, in noise (TapAfSim.java)
 # Needs Android Studio's JDK; builds the Kotlin first (the classes Gradle leaves in app/build).
 R=${0:a:h:h:h}
 export JAVA_HOME="${JAVA_HOME:-/Applications/Android Studio.app/Contents/jbr/Contents/Home}"
@@ -18,5 +20,7 @@ CP="$R/app/build/intermediates/built_in_kotlinc/debug/compileDebugKotlin/classes
 if [ "$1" = white ]; then "$JAVA_HOME/bin/java" -cp "$CP" ${0:a:h}/WhiteSim.java "$2"
 elif [ "$1" = level ]; then "$JAVA_HOME/bin/java" -cp "$CP" ${0:a:h}/LevelSim.java "$@"
 elif [ "$1" = af ]; then "$JAVA_HOME/bin/java" -cp "$CP" ${0:a:h}/AfSim.java "$@"
+elif [ "$1" = tap ]; then "$JAVA_HOME/bin/java" -cp "$CP" ${0:a:h}/TapSim.java "$@"
+elif [ "$1" = tapaf ]; then "$JAVA_HOME/bin/java" -cp "$CP" ${0:a:h}/TapAfSim.java "$@"
 elif [ "$1" = ae ]; then T=$(mktemp -d); "$JAVA_HOME/bin/javac" -cp "$CP" -d $T ${0:a:h}/AeSim.java ${0:a:h}/LevelSim.java && "$JAVA_HOME/bin/java" -cp "$CP:$T" AeSim "$@"; rm -r $T
 else "$JAVA_HOME/bin/java" -cp "$CP" ${0:a:h}/EvoSim.java "$@"; fi

@@ -17,6 +17,7 @@ import android.view.Surface
 import com.authrec.EventLog
 import com.authrec.camera.FrameMeta
 import com.authrec.camera.RawCamera
+import com.authrec.camera.TapHold
 import com.authrec.camera.SensorInfo
 import com.authrec.color.ColorMath
 import com.authrec.color.CubeLut
@@ -455,6 +456,23 @@ class Renderer(
         private set
     @Volatile var middleEvery = 0
     private var middleTurn = 0
+    /**
+     * With [spotWanted], what [sharpnessRegion] (a tapped spot) shows by coarser measures too: [sharpness], then
+     * the detail in blocks of 8×8 pixels and between every other one, there and over twice as wide an area
+     * ([measureSpot]). Read before [sharpnessTimestamp], it may be a frame newer, never older.
+     */
+    @Volatile var spotDetail = FloatArray(SPOT_MEASURES)
+        private set
+    @Volatile var spotWanted = false
+    /**
+     * A tapped spot's scene, a few times a second while [sceneWanted] (see TapHold): what the grid of
+     * green samples shows, averaged over [SCENE_FRAMES] frames.
+     */
+    @Volatile var scene: TapHold.Shot? = null
+    @Volatile var sceneWanted = false
+    private val sceneSums = FloatArray(TapHold.COLS * TapHold.ROWS)
+    private var sceneExposure = 0.0
+    private var sceneFrames = 0
     /** Sensor timestamp of the frame [sharpness] was measured on. */
     @Volatile var sharpnessTimestamp: Long = 0L
         private set
@@ -1824,6 +1842,7 @@ class Renderer(
         rawLogAverage(image, meta)?.let { raw ->
             rawExposure = frameExposure
             updateAutoGain(raw, frameExposure, meta?.isOf(timestamp) == true)
+            if (sceneWanted) lookAtScene(frameExposure) else sceneFrames = 0
         }
         updateExposureComp(frameExposure)
         val dt = if (lastTimestamp != 0L) ((timestamp - lastTimestamp) / 1e9f).coerceIn(0.001f, 0.2f) else 1f / 30
@@ -1850,6 +1869,7 @@ class Renderer(
         expLogPrev = timestamp
         sharpnessRegion?.let {
             sharpness = measureSharpness(image, it)
+            if (spotWanted) spotDetail = measureSpot(image, it, sharpness)
             sharpnessTimestamp = timestamp
         }
         if (middleEvery > 0 && ++middleTurn % middleEvery == 0) middle = measureMiddle(image, meta, timestamp)
@@ -2309,6 +2329,115 @@ class Renderer(
         return Middle(timestamp, (energy / level).toFloat(), noise)
     }
     private var middleRow = ShortArray(0)
+
+    /** Adds this frame's grid to [sceneSums]; every [SCENE_FRAMES] frames that's a [scene]. */
+    private fun lookAtScene(exposure: Double) {
+        if (exposure.isNaN()) return
+        val sums = sceneSums
+        if (sceneFrames == 0) {
+            sums.fill(0f)
+            sceneExposure = 0.0
+        }
+        val grid = gridX
+        val shade = gridShade
+        val side = TapHold.SIDE
+        for (y in 0 until TapHold.ROWS * side) {
+            val row = y / side * TapHold.COLS
+            var i = y * GRID_COLS
+            for (x in 0 until TapHold.COLS) {
+                var sum = 0f
+                for (k in 0 until side) {
+                    sum += grid[i] * shade[i]
+                    i++
+                }
+                sums[row + x] += sum
+            }
+        }
+        sceneExposure += exposure
+        if (++sceneFrames < SCENE_FRAMES) return
+        scene = TapHold.shot(sums, sceneFrames, sceneExposure / sceneFrames)
+        sceneFrames = 0
+    }
+
+    /**
+     * What a tapped spot shows, for a search that has to do with little light: [fine] ([measureSharpness] of
+     * [region]), then the squared differences between neighbouring blocks of 8×8 pixels and between every other
+     * one, an eighth of the noise and less, weighted to the spot's middle; then both over twice as wide an area.
+     * About 0.5 ms (X14).
+     */
+    private fun measureSpot(image: Image, region: FloatArray, fine: Float): FloatArray {
+        val plane = image.planes[0]
+        val pixels = plane.buffer.asShortBuffer()
+        val strideShorts = plane.rowStride / 2
+        val (rx, ry) = sensor.redOffset
+        val u = (region[0] + region[2]) / 2
+        val v = (region[1] + region[3]) / 2
+        val halfX = region[2] - region[0] // twice as wide
+        val halfY = region[3] - region[1]
+        val x0 = ((u - halfX).coerceIn(0f, 1f) * w).toInt() / 8 * 8
+        val y0 = ((v - halfY).coerceIn(0f, 1f) * h).toInt() / 8 * 8
+        val cols = ((u + halfX).coerceIn(0f, 1f) * w).toInt() / 8 - x0 / 8
+        val rowsOfBlocks = ((v + halfY).coerceIn(0f, 1f) * h).toInt() / 8 - y0 / 8
+        val out = FloatArray(SPOT_MEASURES)
+        out[0] = fine
+        if (cols < 8 || rowsOfBlocks < 8) return out
+        if (middleRow.size < cols * 8) middleRow = ShortArray(cols * 8)
+        val row = middleRow
+        val blocks = FloatArray(cols * rowsOfBlocks)
+        for (j in 0 until rowsOfBlocks) for (k in MIDDLE_ROWS) {
+            pixels.position((y0 + j * 8 + k) * strideShorts + x0)
+            pixels.get(row, 0, cols * 8)
+            var o = if (k % 2 == ry) 1 - rx else rx
+            var at = j * cols
+            for (i in 0 until cols) {
+                blocks[at++] += ((row[o].toInt() and 0xFFFF) + (row[o + 2].toInt() and 0xFFFF) + (row[o + 4].toInt() and 0xFFFF) + (row[o + 6].toInt() and 0xFFFF)) / 16f
+                o += 8
+            }
+        }
+        // (The small area's Gaussian is measureSharpness's; the wide one's twice that.)
+        fun weights(n: Int, from: Int, size: Int, middle: Float, half: Float) = FloatArray(n) {
+            val t = ((from + it * 8 + 4f) / size - middle) / (0.55f * half)
+            kotlin.math.exp(-0.5f * t * t)
+        }
+        val nearX = weights(cols, x0, w, u, halfX / 2)
+        val nearY = weights(rowsOfBlocks, y0, h, v, halfY / 2)
+        val wideX = weights(cols, x0, w, u, halfX)
+        val wideY = weights(rowsOfBlocks, y0, h, v, halfY)
+        var near1 = 0f
+        var near2 = 0f
+        var near = 0f
+        var wide1 = 0f
+        var wide2 = 0f
+        var wide = 0f
+        for (j in 0 until rowsOfBlocks - 2) {
+            var at = j * cols
+            for (i in 0 until cols - 2) {
+                val c = blocks[at]
+                val x1 = blocks[at + 1] - c
+                val y1 = blocks[at + cols] - c
+                val x2 = blocks[at + 2] - c
+                val y2 = blocks[at + 2 * cols] - c
+                val e1 = x1 * x1 + y1 * y1
+                val e2 = x2 * x2 + y2 * y2
+                val a = nearX[i] * nearY[j]
+                val b = wideX[i] * wideY[j]
+                near1 += a * e1
+                near2 += a * e2
+                near += a * c
+                wide1 += b * e1
+                wide2 += b * e2
+                wide += b * c
+                at++
+            }
+        }
+        if (near > 0f && wide > 0f) {
+            out[1] = near1 / near
+            out[2] = near2 / near
+            out[3] = wide1 / wide
+            out[4] = wide2 / wide
+        }
+        return out
+    }
 
     /**
      * The scene's brightness as the sensor has it (log2 of the RAW average over ISO × shutter, so
@@ -4492,6 +4621,10 @@ class Renderer(
         private const val MATRIX_EASED_S = 1.5f
         /** Of a block's 8 rows, the ones [measureMiddle] reads: both kinds of green in both halves. */
         private val MIDDLE_ROWS = intArrayOf(0, 1, 4, 5)
+        /** [spotDetail]'s measures; the first [SPOT_NEAR] are of the spot alone. */
+        const val SPOT_MEASURES = 5
+        const val SPOT_NEAR = 3
+        private const val SCENE_FRAMES = 6
         /** EVO brightens only below this effective ISO (sensor ISO × gain): scenes with light to spare. */
         private const val EVO_PUSH_MAX_ISO = 1600f
         /** The largest change of exposure taken for a short trip, in EV, and the frames it's given to come back (see steadyEv). */

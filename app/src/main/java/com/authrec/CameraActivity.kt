@@ -42,6 +42,7 @@ import com.authrec.camera.Lens
 import com.authrec.camera.LensProbe
 import com.authrec.camera.LensRoutes
 import com.authrec.camera.RawCamera
+import com.authrec.camera.TapHold
 import com.authrec.isp.IspCamera
 import com.authrec.isp.IspModes
 import com.authrec.isp.IspRenderer
@@ -1474,6 +1475,7 @@ class CameraActivity : Activity() {
     /** Double-tap: focus (and metering) back to the whole scene, automatic. */
     internal fun resetFocusToAuto() {
         focusSquare.visibility = View.GONE
+        stopHoldingTap()
         if (capture.af == AfMode.MANUAL && !simple) return
         cutAfProof()
         stopSpotWatch()
@@ -1504,15 +1506,15 @@ class CameraActivity : Activity() {
      * spot (the mode stays "AF: Auto"); true: focus once there and hold ("AF: Locked").
      * Uses the ISP's AF; a lens whose ISP ignores the AF trigger (its state stays inactive) is
      * switched to our contrast AF for good. Zoom-routed lenses always use contrast AF for a spot:
-     * their native AF ignores regions and triggers. Those opened by themselves in their place do as
-     * well, though the X14's telephoto goes where it's told then: at once, and in a dim room better
-     * than ours, which is after 4 s of searching (2026-12-22). But ours is made for a near subject
-     * before a busy background ([SoftwareAf]), and whether the phone's gets that right isn't known.
+     * their native AF ignores regions and triggers. Those opened by themselves in their place go
+     * where they're told, the X14's telephoto at once; where that says it found nothing, ours looks.
+     * Unless [lock]ed, a spot has the focus until the camera looks at another scene ([holdTap]).
      */
     private fun focusAt(u: Float, v: Float, lock: Boolean = false) {
         val cam = camera ?: return
         cutAfProof()
-        if (hasAf() && (usesSoftwareAf() || cam.zoomRouted || aloneByChoice())) {
+        if (lock) stopHoldingTap() else holdTap(cam, u, v)
+        if (hasAf() && (usesSoftwareAf() || cam.zoomRouted || aloneByChoice() && ownTaps)) {
             runSoftwareAf(u, v, continuous = !lock)
             return
         }
@@ -1538,7 +1540,53 @@ class CameraActivity : Activity() {
                 runSoftwareAf(u, v, continuous = !lock)
             }
         }, 900)
+        if (aloneByChoice()) info.postDelayed({ // 5: it gave up
+            if (capture.af == AfMode.TAP && camera === cam && capture.focusPoint == PointF(u, v) && cam.latestMeta?.afState == 5) {
+                Log.i(TAG, "The phone's autofocus found nothing at the spot; looking ourselves")
+                runSoftwareAf(u, v, continuous = !lock)
+            }
+        }, 1500)
         if (!lock) watchSpot(cam, u, v)
+    }
+
+    /** Debug (adb owntaps=true): on a lens opened by itself taps go to our contrast AF, as before 2026-12-23. */
+    private var ownTaps = false
+    private var tapHold: Runnable? = null
+
+    /** Gives the focus (and metering) of a tap at (u, v) back to the camera once it looks at something else ([TapHold]). */
+    private fun holdTap(cam: RawCamera, u: Float, v: Float) {
+        stopHoldingTap()
+        val r = renderer ?: return
+        val hold = TapHold(u, v)
+        var last: TapHold.Shot? = null
+        r.scene = null
+        r.sceneWanted = true
+        var told = 0
+        val tick = object : Runnable {
+            override fun run() {
+                if (tapHold !== this) return
+                if (camera !== cam || renderer !== r || capture.focusPoint == null) return stopHoldingTap()
+                info.postDelayed(this, 100)
+                val shot = r.scene
+                if (shot == null || shot === last || photoBusy) return
+                last = shot
+                val gone = hold.look(SystemClock.elapsedRealtime(), shot)
+                if (cam.afVerbose && ++told % 5 == 0) Log.d(TAG, "Tap: scene %.2f, spot %.2f".format(hold.scene, hold.spot))
+                if (!gone) return
+                Log.i(TAG, "Another scene than the tap's (scene %.2f, spot %.2f): focus is the camera's again".format(hold.scene, hold.spot))
+                resetFocusToAuto()
+                updateUi()
+            }
+        }
+        tapHold = tick
+        info.postDelayed(tick, 100)
+    }
+
+    private fun stopHoldingTap() {
+        val tick = tapHold ?: return
+        info.removeCallbacks(tick)
+        tapHold = null
+        renderer?.sceneWanted = false
     }
 
     /**
@@ -1623,6 +1671,11 @@ class CameraActivity : Activity() {
             sensorClockNs = { if (cam.info.timestampsAreBoottime) SystemClock.elapsedRealtimeNanos() else System.nanoTime() },
             moveLens = { d -> capture = capture.copy(focusDiopters = d); cam.update(capture) },
             onLocked = { d -> Log.i(TAG, "contrast AF locked at %.2f diopters (%.2f m)".format(d, if (d > 0) 1 / d else Float.POSITIVE_INFINITY)) },
+            onNothing = {
+                note("Nothing to focus on there")
+                resetFocusToAuto()
+                updateUi()
+            },
         ).also { it.start(floatArrayOf(u - half, v - half, u + half, v + half), continuous, spot = meter) }
         updateUi()
     }
@@ -4815,6 +4868,7 @@ class CameraActivity : Activity() {
      * levelmatch = false (`--ez`: a lens starts at its own brightness, with whatever colours the phone gives its first
      *   frames, as before 2026-12-22: gl.LevelHandover, Renderer.easeMatrix),
      * rawlens = "open/physical" + zoom = ratio (stream an arbitrary route; not saved),
+     * owntaps = true (taps on a lens opened by itself go to our contrast AF),
      * afverbose = true|false (log AF state every frame), layout = 0..2 (session layout, see
      * RawCamera.variant), cmd = failcam (simulate a camera failure) | rescan, lock = true (with tap:
      * lock focus there), afreset = true (as a double-tap), fullpreview = true|false (full-res preview),
@@ -5016,6 +5070,7 @@ class CameraActivity : Activity() {
         if (extras.containsKey("strength") || extras.containsKey("sat") || extras.containsKey("vib")) {
             setLookAdjust(extras.getInt("strength", lutStrength), extras.getInt("sat", saturationPct), extras.getInt("vib", vibrancePct))
         }
+        if (extras.containsKey("owntaps")) ownTaps = extras.getBoolean("owntaps")
         if (extras.containsKey("afverbose")) camera?.afVerbose = extras.getBoolean("afverbose")
         extras.getString("tap")?.split(",")?.map { it.toFloat() }?.let { (u, v) -> focusAt(u, v, lock = extras.getBoolean("lock", false)) }
         if (extras.getBoolean("afreset", false)) resetFocusToAuto()
