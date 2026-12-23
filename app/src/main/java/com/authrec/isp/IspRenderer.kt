@@ -114,6 +114,8 @@ internal class IspRenderer(
         private set
     @Volatile var frames = 0L
         private set
+    /** After every camera picture handed to the screen (GL thread). */
+    @Volatile var onSwap: (() -> Unit)? = null
 
     private val thread = HandlerThread("isp-gl").apply { start() }
     private val handler = Handler(thread.looper)
@@ -345,6 +347,7 @@ internal class IspRenderer(
         if (windowSurface != EGL14.EGL_NO_SURFACE && (rec == null || !late || SystemClock.elapsedRealtimeNanos() - lastViewNs >= 100_000_000L)) {
             drawView()
             EGL14.eglSwapBuffers(egl.display, windowSurface)
+            onSwap?.invoke()
             lastViewNs = SystemClock.elapsedRealtimeNanos()
             statsViews++
             rec?.let { if (!it.preroll && !it.recorder.pauses.paused) it.viewFrames++ }

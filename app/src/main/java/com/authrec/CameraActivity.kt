@@ -591,6 +591,12 @@ class CameraActivity : Activity() {
             override fun surfaceCreated(holder: SurfaceHolder) = Unit
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
                 surface = Triple(holder, width, height)
+                if (lent != null) {
+                    lent = null
+                    renderer?.onSwap = null
+                    ispRenderer?.onSwap = null
+                    setGlassRects(glassRects)
+                }
                 attachSurface()
                 if (stageReady) stage?.attach(holder.surface, width, height)
             }
@@ -684,6 +690,7 @@ class CameraActivity : Activity() {
         priorityPanel = buildPriorityPanel()
 
         ui = if (classicUi) ClassicUi(this) else GlassUi(this)
+        current = java.lang.ref.WeakReference(this)
         setContentView(ui.root)
         updateUi()
         applyPose()
@@ -2810,7 +2817,10 @@ class CameraActivity : Activity() {
         // A stall seen by the watchdog leaves the device open; let go of it so it shows as available.
         cam.close()
         stopRecording("Stopped: camera problem ($reason)") // also cancels a warm-up
-        if (!resumed) return // onResume reopens
+        if (!resumed) {
+            awake = false
+            return // onResume reopens
+        }
         val noFrames = (renderer?.frameCounter ?: 0L) == 0L
         // Refused with the GPU's mark on the RAW stream, perhaps because of it: the same lens and layout
         // without it (camera.RawMark) before this counts against either. (Frames that landed but that a
@@ -2957,7 +2967,7 @@ class CameraActivity : Activity() {
     }
 
     private fun attachSurface() {
-        val (holder, w, h) = surface ?: return
+        val (holder, w, h) = surface ?: lent ?: return
         val isp = ispRenderer
         val ispCam = ispCamera
         if (isp != null && ispCam != null) {
@@ -3028,6 +3038,74 @@ class CameraActivity : Activity() {
         }
     }
 
+    /** The camera was started before this screen is back ([wake]). */
+    private var awake = false
+    private var wokenMs = 0L
+    private val asleep = Runnable {
+        if (!awake || resumed) return@Runnable
+        awake = false
+        camera?.close()
+        ispCamera?.close()
+    }
+
+    /**
+     * The gallery over this screen begins to go (a finger pushes it, or its ✕): the camera takes half a second to its first
+     * picture and needs no screen for it, so it starts now (fork, 2026-12-23). [on] false: the gallery stays after all; a
+     * finger that tries again within a moment finds it still running.
+     */
+    private var lent: Triple<SurfaceHolder, Int, Int>? = null
+
+    /**
+     * A surface of the gallery's to show the camera's picture on while a finger pushes the gallery off it (fork, 2026-12-23);
+     * this screen has none of its own
+     * until it's back. [fits]: it's held the way this screen was, so the controls' glass is where it belongs. [onShown]: the first new picture is there.
+     */
+    private fun lend(holder: SurfaceHolder, w: Int, h: Int, fits: Boolean, onShown: () -> Unit) {
+        if (resumed || isDestroyed || surface != null) return
+        lent = Triple(holder, w, h)
+        val r = renderer
+        val i = ispRenderer
+        if (!fits) {
+            r?.glassRects = emptyList()
+            i?.glassRects = emptyList()
+        }
+        fun count() = i?.frames ?: r?.frameCounter ?: 0L
+        val from = count()
+        val told = java.util.concurrent.atomic.AtomicBoolean(false)
+        val swapped = { if (count() > from && told.compareAndSet(false, true)) runOnUiThread(onShown) }
+        r?.onSwap = swapped
+        i?.onSwap = swapped
+        attachSurface()
+    }
+    private fun takeBack(holder: SurfaceHolder) {
+        if (lent?.first !== holder) return
+        lent = null
+        renderer?.onSwap = null
+        ispRenderer?.onSwap = null
+        if (surface == null) {
+            renderer?.detachSurface()
+            ispRenderer?.detachSurface()
+            setGlassRects(glassRects)
+        }
+    }
+
+    private fun wake(on: Boolean) {
+        info.removeCallbacks(asleep)
+        if (!on) {
+            if (awake) info.postDelayed(asleep, 1500)
+            return
+        }
+        if (resumed || isDestroyed || pendingScan || scanning || stopping) return
+        if (!awake) {
+            awake = true
+            wokenMs = SystemClock.elapsedRealtime()
+            camera?.open(capture)
+            openIsp()
+        }
+        // Whatever else happens, it doesn't run on for nobody.
+        info.postDelayed(asleep, 6000)
+    }
+
     override fun onResume() {
         super.onResume()
         registerReceiver(batteryReceiver, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -3039,10 +3117,15 @@ class CameraActivity : Activity() {
         applyView()
         updateUi()
         resumed = true
+        info.removeCallbacks(asleep)
+        val early = awake
+        awake = false
         if (pendingScan) findLensesThenStart(forceScan = true) else {
+            // (Open already, on the way back from the gallery: [wake]. A RAW camera takes a second call for nothing.)
             camera?.open(capture)
-            openIsp()
+            if (!early || ispCamera?.wanted != true) openIsp()
         }
+        if (early) EventLog.log("Camera started %d ms before the screen was back".format(SystemClock.elapsedRealtime() - wokenMs))
         // Once per phone and firmware, when the camera has settled (see RecordingCheck).
         if (recordingLimits == null) info.postDelayed({ startRecordingCheck() }, 5000)
     }
@@ -3125,6 +3208,8 @@ class CameraActivity : Activity() {
     }
 
     override fun onDestroy() {
+        info.removeCallbacks(asleep)
+        if (current?.get() === this) current = null
         getSystemService(android.hardware.camera2.CameraManager::class.java).unregisterAvailabilityCallback(availabilityCallback)
         renderer?.release()
         stage?.release()
@@ -3921,6 +4006,7 @@ class CameraActivity : Activity() {
 
     /** The gallery ([RecordingsActivity]) on Videos, or on [pictures]: the way up this screen is, turning with the phone where this one does. */
     internal fun openGallery(pictures: Boolean = false) {
+        com.authrec.ui.Behind.take(com.authrec.ui.Behind.camera, this, surfaceView, glassRects)
         startActivity(Intent(this, RecordingsActivity::class.java)
             .putExtra(RecordingsActivity.EXTRA_TAB, if (pictures) RecordingsActivity.TAB_PICTURES else null)
             .putExtra(LookEditorActivity.EXTRA_ORIENTATION, requestedOrientation)
@@ -4729,6 +4815,13 @@ class CameraActivity : Activity() {
     }
 
     companion object {
+        private var current: java.lang.ref.WeakReference<CameraActivity>? = null
+        /** The gallery is on its way out (or not after all): see [wake]. Main thread. */
+        internal fun comesBack(on: Boolean) { current?.get()?.wake(on) }
+        /** See [lend]. */
+        internal fun lendSurface(holder: SurfaceHolder, w: Int, h: Int, fits: Boolean, onShown: () -> Unit) { current?.get()?.lend(holder, w, h, fits, onShown) }
+        internal fun surfaceGone(holder: SurfaceHolder) { current?.get()?.takeBack(holder) }
+
         /** Renderer.photoNrStrength for [photoNr]'s off, low, normal, high. */
         private val PHOTO_NR_STRENGTHS = floatArrayOf(0f, 0.5f, 1f, 2f)
         private const val TAG = "AuthRec"

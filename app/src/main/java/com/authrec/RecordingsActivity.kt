@@ -45,6 +45,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import com.authrec.record.SoftwareTranscoder
 import com.authrec.record.Transcoder
+import com.authrec.ui.Behind
 import com.authrec.ui.DateRail
 import com.authrec.ui.Glass
 import com.authrec.ui.GlassDialog
@@ -68,7 +69,7 @@ import kotlin.math.abs
  * button (on the tab of the newest item) and from Settings → App → Gallery in either layout; the
  * camera is closed meanwhile.
  *
- * Videos: play (the phone's own player), share, compress and delete. Compress re-encodes a
+ * Videos: play ([PlayerActivity]), share, compress and delete. Compress re-encodes a
  * smaller copy on the CPU ([SoftwareTranscoder]: HEVC, H.264 or AV1); the original stays.
  * Pictures: a grid, pinched to see many small ones or a few large ([PhotoGrid]); a tap opens the
  * photo full screen (pinch or double-tap to zoom, swipe for the next, pinched small: back) with share, delete and "Open with…" (the phone's own viewer or editor). A DNG beside a
@@ -167,6 +168,7 @@ class RecordingsActivity : Activity() {
         kit = UiKit(this, glass = true)
         window.apply {
             setDecorFitsSystemWindows(false)
+            setBackgroundDrawable(ColorDrawable(Color.BLACK)) // seen as the screen slides away
             attributes = attributes.apply { layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS }
         }
         buildUi()
@@ -222,7 +224,10 @@ class RecordingsActivity : Activity() {
         super.onPause()
     }
 
+    private val createdMs = android.os.SystemClock.elapsedRealtime()
+
     override fun onDestroy() {
+        if (isFinishing) Behind.drop(Behind.camera, createdMs)
         cancelJob()
         thumbnails.shutdownNow()
         photoLoader.shutdownNow()
@@ -235,7 +240,9 @@ class RecordingsActivity : Activity() {
 
     /** The viewer closes first, then the gallery. */
     private fun back() {
-        if (viewing >= 0) closePhoto() else finish()
+        if (viewing >= 0) return closePhoto()
+        CameraActivity.comesBack(true)
+        finish()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -276,6 +283,43 @@ class RecordingsActivity : Activity() {
 
     // ---- Building the screen ----
 
+    // ---- The camera's screen, seen as this one is pushed off it ----
+
+    /** The camera's live picture ([CameraActivity.lendSurface]). Here from the start: a window's first SurfaceView makes it flash. */
+    private val feed by lazy {
+        android.view.SurfaceView(this).apply {
+            visibility = View.INVISIBLE
+            holder.addCallback(object : android.view.SurfaceHolder.Callback {
+                override fun surfaceCreated(holder: android.view.SurfaceHolder) = Unit
+                override fun surfaceChanged(holder: android.view.SurfaceHolder, format: Int, width: Int, height: Int) {
+                    CameraActivity.lendSurface(holder, width, height, fits = controls.visibility == View.VISIBLE) {
+                        still.animate().alpha(0f).setDuration(140).start()
+                    }
+                }
+                override fun surfaceDestroyed(holder: android.view.SurfaceHolder) = CameraActivity.surfaceGone(holder)
+            })
+        }
+    }
+    /** Its controls over that, and until the picture comes the two as they were, without the picture ([Behind]). */
+    private val controls by lazy { ImageView(this).apply { visibility = View.GONE } }
+    private val still by lazy { ImageView(this).apply { visibility = View.GONE } }
+
+    private fun showCamera(on: Boolean) {
+        val decor = window.decorView
+        // Only where this is held as the camera's screen was; else the picture alone.
+        val shot = Behind.camera.takeIf { on && it.picture?.width == decor.width && it.picture?.height == decor.height }
+        still.animate().cancel()
+        still.alpha = 1f
+        for ((v, b) in listOf(controls to shot?.controls, still to shot?.picture)) {
+            v.setImageBitmap(b)
+            v.visibility = if (b != null) View.VISIBLE else View.GONE
+        }
+        feed.visibility = if (on) View.VISIBLE else View.INVISIBLE
+    }
+
+    /** All of the screen: it goes with a finger that leaves. */
+    private val root by lazy { FrameLayout(this) }
+
     private fun buildUi() {
         // Behind everything the newest picture, blurred far and dark (as in Make a look): something
         // for the glass to sit on.
@@ -292,7 +336,7 @@ class RecordingsActivity : Activity() {
         headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(kit.button("✕") { finish() }.apply {
+            addView(kit.button("✕") { back() }.apply {
                 setPadding(dp(13), dp(8), dp(13), dp(8))
                 contentDescription = "Back to the camera"
             })
@@ -321,6 +365,21 @@ class RecordingsActivity : Activity() {
         fun FrameLayout.addRail(rail: DateRail) {
             rail.translationX = -dp(DateRail.WIDTH_DP).toFloat()
             addView(rail, FrameLayout.LayoutParams(dp(DateRail.WIDTH_DP), MATCH_PARENT))
+            // Held, its date stands beside the thumb too, which covers the pill.
+            val date = kit.label("", 15f).apply {
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                background = GlassDrawable(dp(18).toFloat(), solid = true)
+                setPadding(dp(16), dp(8), dp(16), dp(8))
+                alpha = 0f
+            }
+            addView(date, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START).apply { marginStart = dp(34) })
+            rail.onHeld = { name, y ->
+                if (name != null) {
+                    date.text = name
+                    date.translationY = (y - date.height / 2f).coerceIn(0f, (rail.height - date.height).coerceAtLeast(0).toFloat())
+                }
+                date.animate().alpha(if (name != null) 1f else 0f).setDuration(if (name != null) 90 else 200).start()
+            }
         }
         clipDates = DateRail(this, list)
         videoPage = FrameLayout(this).apply {
@@ -360,6 +419,24 @@ class RecordingsActivity : Activity() {
             addView(headerRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(pages, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = dp(10) })
             this.pages = listOf(videoPage, photoPage)
+            grip = { if (tab == 0) clipDates else photoGrid.rail }
+            // From the first page on to the right: back to the camera, the screen going with the finger.
+            onLeaveSoon = { CameraActivity.comesBack(it) }
+            onLeaveBy = {
+                if (it > 0f && root.translationX == 0f) {
+                    CameraActivity.comesBack(true)
+                    showCamera(true)
+                } else if (it == 0f) {
+                    showCamera(false)
+                    CameraActivity.comesBack(false)
+                }
+                root.translationX = it
+            }
+            onLeave = {
+                finish()
+                @Suppress("DEPRECATION") // its successor needs Android 14
+                overridePendingTransition(0, R.anim.leave)
+            }
             onMove = { at ->
                 kit.slideTrack(tabs, at)
                 // One has faded out before the other fades in: the two texts never lie over each other.
@@ -369,7 +446,7 @@ class RecordingsActivity : Activity() {
             onRest = { summaries.forEachIndexed { i, s -> if (i != tab) s.text = summaryTexts[i] } }
         }
         buildViewer()
-        val root = FrameLayout(this).apply {
+        root.apply {
             setBackgroundColor(Color.BLACK)
             addView(ambient, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(View(this@RecordingsActivity).apply { setBackgroundColor(0x66000000) }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -380,15 +457,27 @@ class RecordingsActivity : Activity() {
                 cutout = insets.getInsets(WindowInsets.Type.displayCutout())
                 content.edges = insets.getInsetsIgnoringVisibility(WindowInsets.Type.systemGestures())
                 arrange()
+                ownEdge()
                 if (viewing >= 0) arrangeViewer()
                 insets
             }
         }
-        setContentView(root)
+        setContentView(FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            for (v in listOf(feed, controls, still, root)) addView(v, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        })
         arrange()
     }
 
     private var cutout = android.graphics.Insets.NONE
+    /**
+     * The left edge is the gallery's: in full screen Android's back gesture only brings out the system bars at first, and the
+     * dates to run through are there too. The photo viewer leaves it alone.
+     */
+    private fun ownEdge() = root.post {
+        root.systemGestureExclusionRects = if (viewing >= 0) emptyList() else listOf(android.graphics.Rect(0, 0, dp(DateRail.WIDTH_DP + 14) + cutout.left, root.height))
+    }
+
     /** The shape [arrange] last put the summary in place for. */
     private var arrangedUpright: Boolean? = null
 
@@ -589,8 +678,14 @@ class RecordingsActivity : Activity() {
             setBackgroundColor(0xFF1A1D22.toInt())
             rounded(10)
         }
+        thumb.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) { if (v.tag == GONE) v.tag = null }
+            override fun onViewDetachedFromWindow(v: View) { v.tag = GONE }
+        })
         val key = Thumb(clip.uri, CLIP_THUMB_PX)
         photoThumbs.get(key)?.let { thumb.setImageBitmap(it) } ?: thumbnails.execute {
+            // Run past meanwhile (the dates' pill goes through hundreds in a second): not worth the wait of the rows in view.
+            if (thumb.tag == GONE) return@execute
             runCatching { photoThumbs.get(key) ?: contentResolver.loadThumbnail(clip.uri, Size(CLIP_THUMB_PX, 180), null).also { photoThumbs.put(key, it) } }
                 .onSuccess { bmp -> main.post { thumb.setImageBitmap(bmp) } }
         }
@@ -673,8 +768,11 @@ class RecordingsActivity : Activity() {
     }.getOrDefault(30)
 
     private fun play(c: Clip) = runCatching {
-        startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(c.uri, "video/mp4").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-    }.onFailure { say("No app to play videos: ${it.message}") }
+        Behind.take(Behind.gallery, this)
+        startActivity(Intent(this, PlayerActivity::class.java).setData(c.uri)
+            .putExtra(LookEditorActivity.EXTRA_ORIENTATION, requestedOrientation)
+            .putExtra(LookEditorActivity.EXTRA_FOLLOW_POSE, intent.getBooleanExtra(LookEditorActivity.EXTRA_FOLLOW_POSE, false)))
+    }.onFailure { say("Can't play it: ${it.message}") }
 
     private fun share(c: Clip) {
         startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("video/mp4")
@@ -847,6 +945,7 @@ class RecordingsActivity : Activity() {
     private fun closePhoto() {
         photoGrid.reveal(viewing)
         viewing = -1
+        ownEdge()
         decodeGen++
         viewer.animate().alpha(0f).setDuration(140).withEndAction {
             viewer.visibility = View.GONE
@@ -872,6 +971,7 @@ class RecordingsActivity : Activity() {
     private fun showPhoto(i: Int, enterFrom: Int) {
         val p = photos.getOrNull(i) ?: return closePhoto()
         viewing = i
+        ownEdge()
         val gen = ++decodeGen
         viewerName.text = p.name
         val mp = p.width.toLong() * p.height / 1_000_000
@@ -1266,6 +1366,7 @@ class RecordingsActivity : Activity() {
     }
 
     companion object {
+        private const val GONE = "gone"
         /** Which tab opens: [TAB_PICTURES], else Videos. */
         const val EXTRA_TAB = "tab"
         const val TAB_PICTURES = "pictures"

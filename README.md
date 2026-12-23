@@ -61,7 +61,8 @@ balance, colour matrix, lens shading).
   phone; as much or as little information over the image as you like
 - Gallery, a tap from the viewfinder: videos with Compress (HEVC / H.264 / AV1 on the CPU,
   size-capped for grain), photos in a grid you pinch (grouped by date from a step out), RAW
-  beside its JPEG as one; swipe from one to the other, dates up the left side
+  beside its JPEG as one; swipe from one to the other, dates up the left side (hold
+  them to run through the whole list); swipe right from the videos, or from one that plays, to go back
 
 ## Status
 

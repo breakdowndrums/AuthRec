@@ -415,6 +415,8 @@ class Renderer(
     /** Frames processed so far; lets callers wait for frames taken after a lens move. */
     @Volatile var frameCounter: Long = 0L
         private set
+    /** After every picture handed to the screen (GL thread). */
+    @Volatile var onSwap: (() -> Unit)? = null
 
     /** When the last RAW frame was processed (elapsedRealtime ms); for stall detection. */
     @Volatile var lastFrameMs: Long = 0L
@@ -4397,7 +4399,7 @@ class Renderer(
         }
     }
 
-    private fun EglCore.swapWindow() = EGL14.eglSwapBuffers(display, windowSurface)
+    private fun EglCore.swapWindow() = EGL14.eglSwapBuffers(display, windowSurface).also { onSwap?.invoke() }
 
     // Last in the class: the GL thread can start before the constructor is through, and then finds every field declared after this empty.
     init {

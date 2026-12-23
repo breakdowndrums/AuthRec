@@ -105,7 +105,17 @@ class IspCamera(
     private var target: Surface? = null
 
     @SuppressLint("MissingPermission") // the activity checks CAMERA first
-    fun open(target: Surface, modes: IspModes) = handler.post {
+    fun open(target: Surface, modes: IspModes) {
+        wanted = true
+        handler.post { openNow(target, modes) }
+    }
+    /** Open, or on its way there. */
+    @Volatile var wanted = false
+        private set
+
+    @SuppressLint("MissingPermission")
+    private fun openNow(target: Surface, modes: IspModes) {
+        wanted = true
         openRequestedMs = android.os.SystemClock.elapsedRealtime()
         this.target = target
         this.modes = modes
@@ -343,6 +353,7 @@ class IspCamera(
     fun close() = handler.post { closeNow() }
 
     private fun closeNow() {
+        wanted = false
         generation++
         runCatching { session?.close() }
         session = null

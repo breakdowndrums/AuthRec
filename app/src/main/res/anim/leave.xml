@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A screen that has been pushed away (ui/SwipeBack, ui/PageSlider): what is left of it is a picture of the one before (ui/Behind), which gives way to the real one once that has drawn. -->
+<alpha xmlns:android="http://schemas.android.com/apk/res/android"
+    android:duration="140"
+    android:fillAfter="true"
+    android:fillBefore="true"
+    android:fillEnabled="true"
+    android:fromAlpha="1"
+    android:startOffset="80"
+    android:toAlpha="0" />

@@ -37,6 +37,34 @@ internal class PageSlider(context: Context) : LinearLayout(context) {
     var onPage: (Int) -> Unit = {}
     /** The slide is over. */
     var onRest: () -> Unit = {}
+    /** What a finger on the left margin takes hold of ([DateRail]). */
+    interface Grip {
+        /** Whether there is anything to run through; whether [y] (its own) is on the pill. */
+        fun canHold(): Boolean
+        fun onPill(y: Float): Boolean
+        fun hold(y: Float)
+        fun drag(y: Float)
+        fun letGo()
+    }
+    /** The grip of the page shown. */
+    var grip: () -> Grip? = { null }
+    private var gripped: Grip? = null
+    private var mayGrip: Grip? = null
+    private val pagesTop get() = (pages.firstOrNull()?.parent as? View)?.top ?: 0
+
+    /**
+     * Pushed on to the right from the first page the whole screen goes: [onLeaveBy] with how far (px), [onLeave] once it's
+     * out. Null: the first page gives a little and comes back.
+     */
+    var onLeave: (() -> Unit)? = null
+    var onLeaveBy: (Float) -> Unit = {}
+    /** A finger seems about to do that (true), or did something else (false). */
+    var onLeaveSoon: (Boolean) -> Unit = {}
+    private var soon = false
+    private var leaving = false
+    /** How far the screen has gone with the finger, and so this view's coordinates with it. */
+    private var gone = 0f
+
     /** The strips at the sides where Android's back gesture starts: a touch there is left alone. */
     var edges: Insets = Insets.NONE
 
@@ -80,7 +108,7 @@ internal class PageSlider(context: Context) : LinearLayout(context) {
 
     override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
         follow(e)
-        return dragging
+        return dragging || gripped != null || leaving
     }
 
     @android.annotation.SuppressLint("ClickableViewAccessibility")
@@ -91,6 +119,56 @@ internal class PageSlider(context: Context) : LinearLayout(context) {
     }
 
     private fun follow(e: MotionEvent) {
+        if (leaving || grips(e)) return
+        if (gone == 0f) return track(e)
+        val still = MotionEvent.obtain(e).apply { offsetLocation(gone, 0f) }
+        track(still)
+        still.recycle()
+    }
+
+    /** A finger on the margin that goes up or down, or lies on the pill: the list's, not the pages'. */
+    private fun grips(e: MotionEvent): Boolean {
+        val y = e.y - pagesTop
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                gripped = null
+                mayGrip = null
+                val g = grip()
+                // (On the pill itself a thumb may be well beside it.)
+                val pill = g != null && g.onPill(y) && e.x < paddingLeft + dp(20)
+                if (g != null && !sliding && (pill || e.x < paddingLeft + dp(6)) && y >= 0 && g.canHold()) {
+                    downX = e.x
+                    downY = e.y
+                    mayGrip = g
+                    if (pill) take(g, y)
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val g = mayGrip
+                if (gripped == null && g != null) {
+                    if (abs(e.y - downY) > slop && abs(e.y - downY) > abs(e.x - downX)) take(g, y)
+                    else if (abs(e.x - downX) > slop) mayGrip = null
+                } else gripped?.drag(y)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val had = gripped != null
+                gripped?.letGo()
+                gripped = null
+                mayGrip = null
+                return had
+            }
+        }
+        return gripped != null
+    }
+
+    private fun take(g: Grip, y: Float) {
+        gripped = g
+        open = false
+        parent?.requestDisallowInterceptTouchEvent(true)
+        g.hold(y)
+    }
+
+    private fun track(e: MotionEvent) {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 tracker.clear()
@@ -99,12 +177,11 @@ internal class PageSlider(context: Context) : LinearLayout(context) {
                 downX = e.x
                 downY = e.y
                 dragging = false
-                open = pages.size > 1 && e.x >= edges.left && e.x < width - edges.right
+                open = pages.size > 1 && (onLeave != null || e.x >= edges.left) && e.x < width - edges.right
                 // Caught on its way: it stops under the finger, and nothing on it is tapped. (Nearly
                 // there it is let go on, or a quick tap after a swipe would do nothing; the tabs
                 // above always take a tap.)
-                val top = (pages.firstOrNull()?.parent as? View)?.top ?: 0
-                if (open && sliding && e.y >= top && abs(at - page) * width > dp(12)) grab(e.x)
+                if (open && sliding && e.y >= pagesTop && abs(at - page) * width > dp(12)) grab(e.x)
             }
             // Two fingers are a pinch, unless the page already moves.
             MotionEvent.ACTION_POINTER_DOWN -> if (!dragging) open = false
@@ -113,6 +190,10 @@ internal class PageSlider(context: Context) : LinearLayout(context) {
                 val i = e.findPointerIndex(pointer)
                 if (i < 0) return
                 val x = e.getX(i)
+                if (!dragging && open && !soon && onLeave != null && page == 0 && !sliding && x - downX > slop * 0.3f && abs(e.getY(i) - downY) < (x - downX) * SLANT) {
+                    soon = true
+                    onLeaveSoon(true)
+                }
                 if (!dragging && open) {
                     val dx = abs(x - downX)
                     val dy = abs(e.getY(i) - downY)
@@ -128,18 +209,25 @@ internal class PageSlider(context: Context) : LinearLayout(context) {
                 pointer = e.getPointerId(other)
                 grab(e.getX(other))
             }
-            MotionEvent.ACTION_UP -> if (dragging) {
+            MotionEvent.ACTION_UP -> if (!dragging) notSoon() else {
+                soon = false
                 tracker.addMovement(e)
                 dragTo(e.x)
                 tracker.computeCurrentVelocity(1000, maxSpeed)
                 letGo(-tracker.getXVelocity(pointer), e.eventTime)
             }
             // Taken away (Android's own gesture): back to where it was.
-            MotionEvent.ACTION_CANCEL -> if (dragging) {
+            MotionEvent.ACTION_CANCEL -> if (!dragging) notSoon() else {
+                soon = false
                 dragging = false
                 slideTo(page, 0f, SystemClock.uptimeMillis())
             }
         }
+    }
+
+    private fun notSoon() {
+        if (soon) onLeaveSoon(false)
+        soon = false
     }
 
     private fun grab(x: Float) {
@@ -155,6 +243,10 @@ internal class PageSlider(context: Context) : LinearLayout(context) {
     /** [v] in px a second, positive towards the next page. */
     private fun letGo(v: Float, timeMs: Long) {
         dragging = false
+        if (onLeave != null && at < 0f) {
+            if (v < -dp(FLICK_DP) || v < dp(FLICK_DP) && at < -1 / 3f) leave(-v) else slideTo(0, 0f, SystemClock.uptimeMillis())
+            return
+        }
         val to = when {
             abs(v) < dp(FLICK_DP) -> at.roundToInt()
             v > 0 -> floor(at).toInt() + 1
@@ -166,20 +258,34 @@ internal class PageSlider(context: Context) : LinearLayout(context) {
         slideTo(to, v * give / width.coerceAtLeast(1), timeMs)
     }
 
+    private fun leave(v: Float) {
+        leaving = true
+        sliding = false
+        ValueAnimator.ofFloat(at, -1f).apply {
+            duration = SwipeBack.leaveMs((1f + at) * width, v)
+            interpolator = android.view.animation.DecelerateInterpolator(1.3f)
+            addUpdateListener { place(it.animatedValue as Float) }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) { onLeave?.invoke() }
+            })
+            start()
+        }
+    }
+
     // ---- The ends: they give way ever less, up to REACH of the width ----
 
     private fun overshoot(p: Float) = maxOf(-p, p - pages.lastIndex, 0f)
 
     private fun resisted(p: Float): Float {
         val over = overshoot(p)
-        if (over <= 0f) return p
+        if (over <= 0f || p < 0 && onLeave != null) return p
         val soft = REACH * (1f - 1f / (over * GIVE / REACH + 1f))
         return if (p < 0) -soft else pages.lastIndex + soft
     }
 
     private fun unresisted(p: Float): Float {
         val soft = overshoot(p).coerceAtMost(REACH * 0.98f)
-        if (soft <= 0f) return p
+        if (soft <= 0f || p < 0 && onLeave != null) return p
         val over = soft / (REACH - soft) * REACH / GIVE
         return if (p < 0) -over else pages.lastIndex + over
     }
@@ -247,6 +353,14 @@ internal class PageSlider(context: Context) : LinearLayout(context) {
 
     private fun place(p: Float) {
         at = p
+        if (onLeave != null) {
+            val by = (-p).coerceAtLeast(0f) * width
+            if (by != gone) {
+                gone = by
+                onLeaveBy(by)
+            }
+        }
+        val p = if (onLeave != null) p.coerceAtLeast(0f) else p
         pages.forEachIndexed { i, v ->
             v.translationX = ((i - p) * width).roundToInt().toFloat()
             if (v.visibility != VISIBLE && (abs(i - p) < 1f || drawnOnce)) v.visibility = VISIBLE

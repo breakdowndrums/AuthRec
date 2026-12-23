@@ -14,6 +14,7 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlin.math.abs
 
 /**
  * The dates of a list or grid, written up its left margin (owner, 2026-12-21: "text vertically
@@ -22,9 +23,99 @@ import java.util.Locale
  * pill beside them says the very day of the row it stands at; it goes down the margin as far as
  * one has come through the list.
  *
- * It lies left of [list] (same height), takes no touches, and is the list's scroll listener.
+ * A finger on the margin takes hold of the pill and runs through the whole list with it (fork, 2026-12-22). The margin
+ * lies outside its page, so [PageSlider] hands the touches on ([PageSlider.Grip]).
+ *
+ * It lies left of [list] (same height) and is the list's scroll listener.
  */
-internal class DateRail(context: Context, private val list: AbsListView) : View(context) {
+internal class DateRail(context: Context, private val list: AbsListView) : View(context), PageSlider.Grip {
+    /** Held: the date it stands at and how far down (this view's px); null: let go. */
+    var onHeld: (String?, Float) -> Unit = { _, _ -> }
+    /** The finger's place on the pill, from its top; NaN: not held. */
+    private var grip = Float.NaN
+    private var heldY = 0f
+    private var heldName = ""
+    private val held get() = !grip.isNaN()
+
+    override fun onPill(y: Float) = shown > 0.3f && y > pill.top - dp(16) && y < pill.bottom + dp(16)
+    override fun canHold() = days.isNotEmpty() && (list.canScrollVertically(1) || list.canScrollVertically(-1))
+
+    override fun hold(y: Float) {
+        removeCallbacks(hide)
+        list.smoothScrollBy(0, 0) // a fling on its way ends here
+        fadeTo(1f)
+        placePill(list.firstVisiblePosition / columns, (list.lastVisiblePosition / columns).coerceAtMost(days.lastIndex))
+        // Taken where it is, or it comes to the finger.
+        grip = if (y > pill.top && y < pill.bottom) y - pill.top else pillLength / 2
+        heldName = ""
+        performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+        drag(y)
+    }
+
+    override fun drag(y: Float) {
+        if (!held) return
+        heldY = y
+        val room = (height - pillLength - dp(8)).coerceAtLeast(1f)
+        scrollTo(((y - grip) / room).coerceIn(0f, 1f))
+        invalidate()
+        // The rows are only there after the next layout.
+        post { if (held) sayDate() }
+    }
+
+    override fun letGo() {
+        if (!held) return
+        grip = Float.NaN
+        onHeld(null, 0f)
+        invalidate()
+        removeCallbacks(hide)
+        postDelayed(hide, LINGER_MS)
+    }
+
+    private fun sayDate() {
+        val first = list.firstVisiblePosition / columns
+        val last = (list.lastVisiblePosition / columns).coerceAtMost(days.lastIndex)
+        if (first > last) return
+        val name = placePill(first, last) ?: return
+        if (name != heldName) {
+            if (heldName.isNotEmpty()) performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+            heldName = name
+        }
+        onHeld(name, pill.centerY())
+    }
+
+    /** The list to [p] of its way (0 its top, 1 its foot). */
+    private fun scrollTo(p: Float) {
+        val count = list.count
+        if (list.childCount == 0 || count == 0) return
+        if (p <= 0f) return list.setSelection(0)
+        val (above, seen, high) = where()
+        val goal = p * (days.size - seen).coerceAtLeast(0f)
+        val by = goal - above
+        // Near by it's scrolled, so it moves by pixels; further on it's set to the row.
+        if (abs(by) < 2.5f * seen.coerceAtLeast(1f)) list.scrollListBy((by * high).toInt())
+        else list.setSelection((if (p >= 1f) count - 1 else goal.toInt() * columns).coerceIn(0, count - 1))
+    }
+
+    /** Rows gone by above, rows in view, and a row's height with its gap. */
+    private fun where(): Triple<Float, Float, Float> {
+        val first = list.firstVisiblePosition / columns
+        val last = (list.lastVisiblePosition / columns).coerceAtMost(days.lastIndex)
+        var above = first.toFloat()
+        var seen = 0f
+        var high = 0f
+        var rows = 0
+        for (r in first..last) {
+            val c = child(r) ?: break
+            val h = c.height.coerceAtLeast(1).toFloat()
+            above += (-c.top / h).coerceIn(0f, 1f)
+            seen += (minOf(c.bottom, height) - maxOf(c.top, 0)).coerceAtLeast(0) / h
+            high += h
+            rows++
+        }
+        val step = child(first + 1)?.let { b -> child(first)?.let { a -> (b.top - a.top).toFloat() } }
+        return Triple(above, seen, step ?: if (rows > 0) high / rows else 1f)
+    }
+
     /** What the hints name. */
     enum class Level { DAY, MONTH, YEAR }
 
@@ -53,6 +144,7 @@ internal class DateRail(context: Context, private val list: AbsListView) : View(
         list.setOnScrollListener(object : AbsListView.OnScrollListener {
             override fun onScrollStateChanged(view: AbsListView, state: Int) {
                 removeCallbacks(hide)
+                if (held) return
                 if (state == AbsListView.OnScrollListener.SCROLL_STATE_IDLE) postDelayed(hide, LINGER_MS) else fadeTo(1f)
             }
 
@@ -129,7 +221,8 @@ internal class DateRail(context: Context, private val list: AbsListView) : View(
         val pillAt = if (shown > 0f) placePill(first, last) else null
         hints(canvas, first, last)
         if (pillAt != null) {
-            sheen.drawLit(canvas, pill, pill.width() / 2, Glass.TAB_PILL, (Color.alpha(Glass.TAB_PILL) * shown).toInt())
+            val tone = if (held) Glass.ACCENT else Glass.TAB_PILL
+            sheen.drawLit(canvas, pill, pill.width() / 2, tone, (Color.alpha(tone) * shown).toInt())
             text.textSize = sp(PILL_SP)
             write(canvas, pillAt, pill.centerY() + text.measureText(pillAt) / 2, shown)
         }
@@ -186,19 +279,14 @@ internal class DateRail(context: Context, private val list: AbsListView) : View(
             pillLength = days.distinct().maxOf { text.measureText(exactOf(it)) } + dp(20)
         }
         // Rows gone by, against all but the ones in view: 0 at the top, 1 at the foot.
-        var above = first.toFloat()
-        var seen = 0f
-        for (r in first..last) {
-            val c = child(r) ?: break
-            val h = c.height.coerceAtLeast(1).toFloat()
-            above += (-c.top / h).coerceIn(0f, 1f)
-            seen += (minOf(c.bottom, height) - maxOf(c.top, 0)).coerceAtLeast(0) / h
-        }
+        val (above, seen) = where()
         val rest = days.size - seen
         val p = if (rest > 0f) (above / rest).coerceIn(0f, 1f) else 0f
-        val w = minOf(width.toFloat(), dp(18).toFloat())
+        val w = if (held) width.toFloat() else minOf(width.toFloat(), dp(18).toFloat())
         val room = (height - pillLength - dp(8)).coerceAtLeast(0f)
-        pill.set((width - w) / 2, p * room, (width + w) / 2, p * room + pillLength)
+        // Under the finger while it's held: rows of several heights would let it run ahead or behind.
+        val top = if (held) (heldY - grip).coerceIn(0f, room) else p * room
+        pill.set((width - w) / 2, top, (width + w) / 2, top + pillLength)
         val beside = (first..last).firstOrNull { r -> (child(r)?.bottom ?: 0) >= pill.centerY() } ?: last
         return exactOf(days[beside])
     }
