@@ -378,7 +378,9 @@ class CameraActivity : Activity() {
         private set
     internal lateinit var focusSquare: View
         private set
+    /** Classic's; the Glass layout has the sun ([sunDial]) instead. */
     internal lateinit var exposureSlider: ExposureSlider
+    internal lateinit var sunDial: com.authrec.ui.SunDial
         private set
     internal lateinit var focusBar: LinearLayout
         private set
@@ -605,7 +607,11 @@ class CameraActivity : Activity() {
             override fun onDown(e: MotionEvent) = true
             override fun onSingleTapUp(e: MotionEvent): Boolean { onPreviewTap(e.x, e.y, lock = false); return true }
             override fun onLongPress(e: MotionEvent) = onPreviewTap(e.x, e.y, lock = true)
-            override fun onDoubleTap(e: MotionEvent): Boolean { resetFocusToAuto(); return true }
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                resetFocusToAuto()
+                if (!classicUi) setExposureEv(0f)
+                return true
+            }
         })
         // Pinch: zoom. A pinch's fingers aren't taps: the tap detector is told the touch was cancelled.
         val pinch = android.view.ScaleGestureDetector(this, object : android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -615,7 +621,44 @@ class CameraActivity : Activity() {
             }
         })
         var pinching = false
+        // Up or down on the picture while the sun shows: the exposure.
+        var mayLight = false
+        var lighting = false
+        var lightX = 0f
+        var lightY = 0f
+        val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+        fun light(e: MotionEvent): Boolean {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    lighting = false
+                    mayLight = !classicUi && sunDial.up
+                    lightX = e.x
+                    lightY = e.y
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> if (!lighting) mayLight = false
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = kotlin.math.abs(e.x - lightX)
+                    val dy = kotlin.math.abs(e.y - lightY)
+                    if (!lighting && mayLight && !pinching) {
+                        if (dy > slop && dy > dx) {
+                            lighting = true
+                            // Not a tap, nor a long press.
+                            MotionEvent.obtain(e).apply { action = MotionEvent.ACTION_CANCEL }.also { gestures.onTouchEvent(it); it.recycle() }
+                            sunDial.grab(e.y)
+                        } else if (dx > slop) mayLight = false
+                    } else if (lighting) sunDial.drag(e.y)
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (lighting) {
+                    lighting = false
+                    mayLight = false
+                    sunDial.letGo()
+                    return true
+                }
+            }
+            return lighting
+        }
         surfaceView.setOnTouchListener { _, e ->
+            if (light(e)) return@setOnTouchListener true
             pinch.onTouchEvent(e)
             if (pinch.isInProgress && !pinching) {
                 pinching = true
@@ -635,6 +678,7 @@ class CameraActivity : Activity() {
             background = GradientDrawable().apply { setStroke(4, Color.WHITE) }
             visibility = View.GONE
         }
+        sunDial = com.authrec.ui.SunDial(this) { ev -> setExposureEv(ev, fromSlider = true) }.apply { range = EV_RANGE }
         exposureSlider = ExposureSlider(this, glass = !classicUi) { ev -> setExposureEv(ev, fromSlider = true) }
         focusBar = buildFocusBar()
         priorityPanel = buildPriorityPanel()
@@ -1079,6 +1123,8 @@ class CameraActivity : Activity() {
             AeMode.PRIORITY -> -EV_RANGE..EV_RANGE
             AeMode.MANUAL -> 0f..0f // all digital gain: ISO and shutter are set by hand
         }
+        sunDial.value = exposureEv
+        sunDial.sensorRange = exposureSlider.sensorRange
         // Classic's panel of steppers; Glass shows the limits inside its Exposure panel.
         priorityPanel.visibility = if (classicUi && !simple && capture.ae == AeMode.PRIORITY && priorityPanelOpen) View.VISIBLE else View.GONE
         updatePriorityPanel()
@@ -1277,6 +1323,30 @@ class CameraActivity : Activity() {
     }
 
     /** Where the viewfinder shows the RAW camera's image (the renderer's own sums); null without a camera or surface. */
+    /** The sun beside a tap on the picture (not on the bands around it). With the ISP source that is all a tap does: the camera focuses by itself there. */
+    private fun showSun(x: Float, y: Float) {
+        val (_, _, vh) = surface ?: return
+        val place = viewPlace() ?: ispPlace() ?: return
+        if (x < place.x || x > place.x + place.w || y < vh - place.y - place.h || y > vh - place.y) return
+        // Beside the focus square (52 dp), where there is one.
+        sunDial.showAt(x, y, dp(30).toFloat(), surfaceView.width, surfaceView.height)
+    }
+    /** The sun again, without a tap on the picture, which would focus there: in the middle. */
+    internal fun showSun() {
+        if (closePanels()) return
+        val (_, _, vh) = surface ?: return
+        val place = viewPlace() ?: ispPlace() ?: return
+        sunDial.showAt(place.x + place.w / 2f, vh - place.y - place.h / 2f, 0f, surfaceView.width, surfaceView.height)
+    }
+    private fun ispPlace(): Renderer.Placement? {
+        val (_, vw, vh) = surface ?: return null
+        val cam = ispCamera ?: return null
+        val quarter = displayQuarterTurns % 2 == 1
+        val w = cam.size.width.toFloat()
+        val h = cam.size.height.toFloat()
+        return Renderer.place(if (quarter) h / w else w / h, ispFrame(cam).third, bandAcross = !quarter, vw, vh, viewFill)
+    }
+
     private fun viewPlace(): Renderer.Placement? {
         val (_, vw, vh) = surface ?: return null
         val cam = camera ?: return null
@@ -1414,6 +1484,7 @@ class CameraActivity : Activity() {
     private fun onPreviewTap(x: Float, y: Float, lock: Boolean) {
         // A tap on the image first dismisses any open panel.
         if (closePanels()) return
+        if (!classicUi) showSun(x, y)
         val (_, _, vh) = surface ?: return
         val place = viewPlace() ?: return
         if (capture.af == AfMode.MANUAL && !simple) return
@@ -3759,6 +3830,7 @@ class CameraActivity : Activity() {
         val shutter = result?.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME)?.takeIf { it > 0 }?.let { "1/${(1e9 / it).toInt()}" } ?: "-"
         val (fw, fh) = ispFrame(cam)
         exposureSlider.warn = false
+        sunDial.warn = false
         droppedFrames = stats.droppedWhileRecording
         lastEffectiveIso = iso
         ispMetered = result?.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME)?.takeIf { it > 0 }
@@ -4150,6 +4222,7 @@ class CameraActivity : Activity() {
         val gainEv = renderer?.totalGainEv ?: 0f
         val effectiveIso = m?.iso?.let { (it * Math.pow(2.0, gainEv.toDouble())).roundToInt() }
         exposureSlider.warn = (effectiveIso ?: 0) >= NOISY_ISO
+        sunDial.warn = exposureSlider.warn
         droppedFrames = stats.droppedWhileRecording
         lastEffectiveIso = effectiveIso
         maybeSuggestEdr()

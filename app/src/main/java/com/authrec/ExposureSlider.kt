@@ -158,14 +158,19 @@ class ExposureSlider(context: Context, private val glass: Boolean = false, priva
 
     private fun set(v: Float) {
         if (v == value) return
-        // A tick for every whole stop crossed (and landing on 0).
-        if (floor(v) != floor(value) || v == 0f) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        if (wholeStop(value, v)) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         value = v
         invalidate()
         onChange(v)
     }
 
     companion object {
+        /**
+         * Whether a whole stop is reached or passed on the way [from] → [to] (in steps of 0.1): the same ones up and down.
+         * (By their rounding down alone, going down ticked a step late, at 1.9 and 0.9.)
+         */
+        fun wholeStop(from: Float, to: Float) = if (to > from) floor(to) > floor(from) else kotlin.math.ceil(to) < kotlin.math.ceil(from)
+
         const val AMBER = 0xFFFFB300.toInt()
         /** Width (px) the layouts add on the slider's left for the number as it grows while dragged. */
         const val LABEL_ROOM = 130

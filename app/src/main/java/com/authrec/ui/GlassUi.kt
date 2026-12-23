@@ -23,7 +23,6 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import com.authrec.CameraActivity
-import com.authrec.ExposureSlider
 import com.authrec.camera.AeMode
 import com.authrec.camera.AfMode
 import com.authrec.color.LogProfile
@@ -230,6 +229,22 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     private val evoChip = kit.button("EVO") { a.setEvo(!a.evoOn) }
     private val adjustChip = kit.button("Adjust") { toggle(adjustPanel) }
     private val resChip = kit.button("") { a.setSuperpixel(!a.superpixel) }
+    private var evTappedMs = 0L
+    /** The exposure compensation while it isn't 0, as the sun that sets it goes by itself: a tap brings that back (without focusing), a double-tap or a long press sets 0. */
+    private val evChip: Button = kit.button("") {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - evTappedMs < android.view.ViewConfiguration.getDoubleTapTimeout()) {
+            evTappedMs = 0L
+            a.setExposureEv(0f)
+        } else {
+            evTappedMs = now
+            a.showSun()
+        }
+    }.apply {
+        setPadding(a.dp(10), a.dp(6), a.dp(10), a.dp(6))
+        visibility = View.GONE
+        setOnLongClickListener { a.setExposureEv(0f); true }
+    }
     private val settingsChip = kit.button("⚙  Settings") { toggle(settingsSheet) }
 
     // ---- Top: REC timer, hint ----
@@ -856,13 +871,14 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         addView(a.surfaceView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         addView(a.focusSquare, FrameLayout.LayoutParams(a.dp(52), a.dp(52)))
         (a.focusSquare.background as? android.graphics.drawable.GradientDrawable)?.cornerRadius = a.dp(10).toFloat()
+        addView(a.sunDial, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         addView(controls, FrameLayout.LayoutParams(screenW, screenH, Gravity.CENTER))
         // Back to front. The REC pill sits in the mode switch's place (locked while recording):
         // over the image it covered Pro's statistics (owner, 2026-10-21).
-        // The hint after the EV slider: the slider's view reaches 130 px left of its capsule (room
+        // (As it was with the EV slider, now Classic's:) the hint after it: the slider's view reaches 130 px left of its capsule (room
         // for its number) and takes touches from 40 px left of it, which is where the hint's ✕ is.
         // The zoom ruler after both controls it can lie over (EV slider, Pro bar), for its drags.
-        listOf(a.info, recPill, modeBox, leftColumn, settingsChip, a.exposureSlider, hint, recordButton, lensColumn,
+        listOf(a.info, recPill, modeBox, leftColumn, settingsChip, evChip, hint, recordButton, lensColumn,
             flipButton, pauseButton, snapButton, galleryButton, mirrorButton, torchButton, proBarScroll, zoomRuler,
             aePanel, isoPanel, shutterPanel, wbPanel, fpsPanel, a.focusBar, a.priorityPanel, adjustPanel, settingsSheet, lookSheet,
         ).forEach { controls.addView(it) }
@@ -883,6 +899,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     override val rotatesWithScreen: Boolean get() = true
 
     override fun onScreenTurned() {
+        a.sunDial.hide()
         arrange()
         update()
     }
@@ -969,7 +986,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         place(settingsChip, WRAP_CONTENT, WRAP_CONTENT, bottom or start, left = a.dp(20), bottom = a.dp(16))
 
         // Right margin: the EV slider against the image, then the lens column / record / flip.
-        place(a.exposureSlider, sliderW + ExposureSlider.LABEL_ROOM, (screenH * 0.66f).toInt(), Gravity.CENTER_VERTICAL or end, right = rightColumnW)
+        place(evChip, WRAP_CONTENT, WRAP_CONTENT, top or end, right = rightColumnW + a.dp(8), top = a.dp(52))
         place(recordButton, recSize, recSize, top or end, right = (rightColumnW - recSize) / 2, top = recTop)
         val roundRight = (rightColumnW - a.dp(46)) / 2
         place(flipButton, a.dp(46), a.dp(46), bottom or end, right = roundRight, bottom = a.dp(18))
@@ -1006,8 +1023,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     /**
      * The phone upright: the image fills the width between two bands. Above it the mode switch
      * and settings, with look / eDR / adjust in a row; below it the lens track over the record
-     * button, flip and gallery on the side that is landscape's bottom, torch / mirror on the other. The EV slider runs down the image's
-     * right edge, the Pro bar along its bottom (scrolling where it's too wide), panels above that.
+     * button, flip and gallery on the side that is landscape's bottom, torch / mirror on the other. The Pro bar runs along the
+     * image's bottom (scrolling where it's too wide), panels above that.
      */
     private fun arrangeUpright(w: Int, h: Int) {
         val top = Gravity.TOP
@@ -1061,8 +1078,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         for (b in listOf(mirrorButton, torchButton)) place(b, a.dp(40), a.dp(40), top or (if (turn == 270) start else end),
             left = if (turn == 270) smallIn else 0, right = if (turn == 270) 0 else smallIn, top = recCentre - a.dp(20))
 
-        val sliderH = (imageW * 0.6f).toInt()
-        place(a.exposureSlider, sliderW + ExposureSlider.LABEL_ROOM, sliderH, top or end, top = imgTop + (imageW - sliderH) / 2 - a.dp(30))
+        place(evChip, WRAP_CONTENT, WRAP_CONTENT, top or end, right = a.dp(10), top = imgTop + a.dp(50))
         // Tighter chips, so the whole bar fits the width (FPS and RESET were scrolled out of sight).
         tightenProBar(true)
         place(proBarScroll, WRAP_CONTENT, WRAP_CONTENT, bottom or centreH, left = a.dp(4), right = a.dp(4), bottom = below + a.dp(10))
@@ -1107,7 +1123,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         return RectF(r).also { toScreen.mapRect(it) }
     }
 
-    /** Every visible glass shape (capsules, the record button, the EV slider) in surface pixels. */
+    /** Every visible glass shape (capsules, the record button) in surface pixels. */
     private fun publishGlass() {
         val out = ArrayList<GlassRect>(48)
         screenToSurface.reset()
@@ -1148,7 +1164,6 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         val radius: Float
         when {
             v === recordButton -> { box = recordButton.glassBox(); radius = box.width() / 2f }
-            v === a.exposureSlider -> { box = a.exposureSlider.glassBox(); radius = 30f }
             v.background is GlassDrawable -> { box = android.graphics.RectF(0f, 0f, v.width.toFloat(), v.height.toFloat()); radius = (v.background as GlassDrawable).radius }
             else -> { box = null; radius = 0f }
         }
@@ -1854,7 +1869,6 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         rulerShown = f
         zoomRuler.alpha = f
         val under = if (rulerUp) 0f else 1f - f
-        a.exposureSlider.alpha = if (upright) 1f else under
         proBarScroll.alpha = if (upright) under else 1f
         zoomRuler.visibility = if (f > 0f) View.VISIBLE else View.GONE
     }
@@ -2070,8 +2084,10 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         // The focus bar sits where the panels open, and showed through them (QA, 2026-11-13): it
         // waits while one is open. ([CameraActivity.updateUi] shows it; this runs after, and on its own.)
         a.focusBar.visibility = if (a.manualFocus && panels.none { it.visibility == View.VISIBLE }) View.VISIBLE else View.GONE
-        // Upright the EV slider runs down the image, where the panels open.
-        a.exposureSlider.visibility = if (upright && panels.any { it.visibility == View.VISIBLE }) View.INVISIBLE else View.VISIBLE
+        // (The panels open over the picture.)
+        evChip.text = "☀  " + SunDial.textOf(a.exposureEv)
+        evChip.contentDescription = "Exposure compensation ${SunDial.textOf(a.exposureEv)}"
+        evChip.visibility = if (a.exposureEv != 0f && panels.none { it.visibility == View.VISIBLE }) View.VISIBLE else View.GONE
         if (!pro) listOf(aePanel, isoPanel, shutterPanel, wbPanel, fpsPanel).forEach { it.visibility = View.GONE }
         val ae = a.capture.ae
         setCaption(aeChip, when (ae) {

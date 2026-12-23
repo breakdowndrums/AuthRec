@@ -41,6 +41,8 @@ balance, colour matrix, lens shading).
 
 **Exposure, focus, clean-up**
 - AE Auto / Priority / Locked / Manual, ISO and shutter dials
+- Exposure compensation where you tap: a sun beside the finger, slide up or down on the picture
+  (its value stays, on a chip, until a double-tap)
 - Tap to focus and follow, long-press to lock; native or contrast-detect AF; focus peaking
 - Temporal colour noise reduction (Quality or Fast) with hot pixel fix
 - Torch for video and photos
