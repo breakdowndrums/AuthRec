@@ -33,6 +33,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.ln
+import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
@@ -102,6 +103,10 @@ internal class IspRenderer(
      * with a frame is what it shows, to 0.3 % (with zoom overrides on it was 5 % off, and this overshot; 2026-12-22).
      */
     private var madeUp = 1f
+    /** And by what the camera is behind while it waits ([IspShot.held]). */
+    private var held = 1f
+    /** How far the frame is moved ([IspShot.aside]). */
+    private var aside: FloatArray? = null
     private var wanted = 0f
     private val follow = ZoomShown()
     private var zoomAt = 0L
@@ -121,6 +126,11 @@ internal class IspRenderer(
         val shot = shotOf(timestamp)
         val exact = shot == null || hasShot(timestamp)
         val ratio = if (exact) shot?.zoomRatio ?: 1f else ratioBefore * ratioStep
+        held = if (exact) shot?.held ?: 1f else if (held > 1f) held * ratioStep else 1f
+        // The next lens is there already: nothing of it to be enlarged.
+        if (held > 1f && ownRatio(shot?.lens) > ratio / held * 1.01f) held = 1f
+        if (exact) aside = shot?.aside
+        if (held == 1f) aside = null
         if (exact) ratioStep = (ratio / ratioBefore).coerceIn(0.8f, 1.25f)
         ratioBefore = ratio
         val realBefore = realRatio
@@ -143,7 +153,7 @@ internal class IspRenderer(
         }
     }
     /** With the margin stabilization keeps (as Renderer.shownZoom). */
-    private val shownZoom get() = zoom * madeUp * (stab?.zoom ?: 1f)
+    private val shownZoom get() = zoom * madeUp * held * (stab?.zoom ?: 1f)
     private fun zoomed(crop: FloatArray?): FloatArray? {
         val z = shownZoom
         if (z <= 1.0005f) return crop
@@ -429,7 +439,9 @@ internal class IspRenderer(
         stepZoom(timestamp)
         stab?.let {
             val shot = shotOf(timestamp)
-            it.frame(timestamp, shot?.exposureNs ?: 0L, shot?.skewNs ?: 0L, zoom * madeUp, lensZoom = realRatio)
+            // (What the picture is moved by isn't there for it.)
+            val moved = aside?.let { a -> max(abs(a[0]), abs(a[1])) } ?: 0f
+            it.frame(timestamp, shot?.exposureNs ?: 0L, shot?.skewNs ?: 0L, 1f / (1f / (zoom * madeUp * held) + 2.3f * moved), lensZoom = realRatio / held)
         }
         if (fadesLenses && y2y) runCatching { stepFade(timestamp) }.onFailure {
             fade = null
@@ -510,6 +522,9 @@ internal class IspRenderer(
     fun zoomMoves() { zoomHintMs = SystemClock.elapsedRealtime() }
 
     private var fade: LensFade? = null
+    /** The picture kept is shown instead of the camera's ([IspShot.astray]); for how many frames. */
+    private var frozen = false
+    private var frozenFor = 0
     /** The picture on screen as of the last frame, ready to be kept, and the one a fade goes out from: the signal, only what the zoom shows, top row first. */
     private val keptTex = IntArray(2)
     private val keptFbo = IntArray(2)
@@ -536,6 +551,7 @@ internal class IspRenderer(
 
     /** After a frame is shown: a copy of it, while a lens change may come with the next one. */
     private fun keepPicture() {
+        if (frozen) { keptFrame = frames; return }
         val lens = shotOf(surfaceTexture.timestamp)?.lens
         keptLens = lens
         if (lens == null || fade == null && SystemClock.elapsedRealtime() - zoomHintMs > 3000) return
@@ -572,6 +588,7 @@ internal class IspRenderer(
             if (shot.lens != wayLens || wayNoted.isEmpty()) wayNoted.append(" [").append(shot.lens).append(']')
             wayNoted.append(' ').append((shot.zoomRatio * 100).roundToInt())
             if (madeUp > 1.003f) wayNoted.append('>').append((realRatio * madeUp * 100).roundToInt())
+            if (held > 1.003f) wayNoted.append('h')
             if (dt > 0.05f) wayNoted.append('!')
         }
         wayLens = shot.lens
@@ -587,7 +604,7 @@ internal class IspRenderer(
         val dt = if (fadeAt in 1 until timestamp) ((timestamp - fadeAt) / 1e9f).coerceAtMost(0.1f) else 0.033f
         fadeAt = timestamp
         val shot = shotOf(timestamp) ?: return
-        val seen = realRatio * shownZoom
+        val seen = realRatio * shownZoom / held // (that has it already)
         val times = seen / lastZoom
         lastZoom = seen
         // Behind a finger it goes at the pace made here, else at the camera's own.
@@ -600,6 +617,14 @@ internal class IspRenderer(
         if (abs(shot.zoomRatio / lastRatio - 1f) > 0.002f) zoomMoves()
         lastRatio = shot.zoomRatio
         val lens = shot.lens
+        val before = frozen
+        frozen = shot.astray && lens == keptLens && keptFrame == frames - 1 && frozenFor < 6
+        frozenFor = if (frozen) frozenFor + 1 else 0
+        if (frozen) {
+            if (!before && ++fadesLogged <= 120) EventLog.log("Lens $lens moved at once at zoom %.2f: the picture before stays".format(shot.zoomRatio))
+            fade?.let { it.step(dt); it.assume(times); if (it.over) fade = null }
+            return
+        }
         if (lens != null && keptLens != null && lens != keptLens) {
             if (keptFrame == frames - 1) {
                 // By the second, not by the frame: the first frame of another lens can come 8 ms after the last one's.
@@ -723,6 +748,13 @@ internal class IspRenderer(
     private fun drawPicture(out: Int, rotationQuarterTurns: Int, mirrored: Boolean, crop: FloatArray?, warp: FloatArray?) {
         val f = fade
         GLES30.glDisable(GLES30.GL_BLEND)
+        if (frozen) {
+            // The last picture that was where it belongs, at the zoom of now.
+            keeping = 1 - keeping
+            drawKept(out, rotationQuarterTurns, mirrored, LensFade.keptCrop(crop ?: FULL, floatArrayOf(1f, 0f, 0f), shownZoom, (lastZoom / keptZoom).coerceAtLeast(1f), 0f, 0f), null, 1f)
+            keeping = 1 - keeping
+            return
+        }
         if (f == null) {
             useProgram(out, rotationQuarterTurns, mirrored, crop, warp)
             drawFrame()
@@ -897,7 +929,8 @@ internal class IspRenderer(
         GLES30.glUniform1i(Gl.uniform(program, "uRotation"), rotationQuarterTurns)
         GLES30.glUniform1i(Gl.uniform(program, "uMirror"), if (mirrored) 1 else 0)
         val c = crop ?: FULL
-        GLES30.glUniform4f(Gl.uniform(program, "uCrop"), c[0], c[1], c[2], c[3])
+        val by = aside.takeIf { !kept }
+        GLES30.glUniform4f(Gl.uniform(program, "uCrop"), c[0] - (by?.get(0) ?: 0f), c[1] - (by?.get(1) ?: 0f), c[2], c[3])
         if (kept) GLES30.glUniform4f(Gl.uniform(program, "uBox"), 0f, 0f, 1f, 1f)
         else GLES30.glUniform4f(Gl.uniform(program, "uBox"), box[0], box[1], box[2], box[3])
         // An 8-bit code c arrives as c / 255, a 10-bit one as c / 1023.

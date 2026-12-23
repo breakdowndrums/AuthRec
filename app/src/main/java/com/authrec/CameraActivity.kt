@@ -5060,6 +5060,7 @@ class CameraActivity : Activity() {
         try {
             val size = IspCamera.streamSize(this, id, superpixel) ?: error("no video size of the sensor's shape")
             cam = IspCamera(this, cameraHandler, id, null, ratio, size) { reason -> runOnUiThread { onIspFailure(cam, reason) } }
+            cam.waits = seamless?.waits
             // One GL context for the viewfinder and the encoder: the recording's bit depth up front.
             rendererTenBit = codec.tenBit && recordingLimits?.tenBit != false
             r = IspRenderer(size.width, size.height, cam.timestampsAreBoottime, true, true, rendererTenBit,

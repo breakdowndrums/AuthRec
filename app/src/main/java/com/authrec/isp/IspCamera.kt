@@ -62,7 +62,13 @@ data class IspModes(
 )
 
 /** What the camera says of one frame, for its stabilization. */
-internal class IspShot(val timestamp: Long, val exposureNs: Long, val skewNs: Long, val zoomRatio: Float, val lens: String? = null, val iso: Int = 0, val gain: Int = 100)
+internal class IspShot(val timestamp: Long, val exposureNs: Long, val skewNs: Long, val zoomRatio: Float, val lens: String? = null, val iso: Int = 0, val gain: Int = 100,
+    /** The camera waits at less zoom than [zoomRatio], by this much ([IspCamera.waits]): the rest is to be enlarged. */
+    val held: Float = 1f,
+    /** The wide lens's last one or two after a wait: moved by the phone all at once, not to be shown. */
+    val astray: Boolean = false,
+    /** How far it is to be moved to lie as the next lens's (IspWait.aside), shares of this frame; null: not at all. */
+    val aside: FloatArray? = null)
 
 /**
  * The ISP source's camera (prototype): one processed video stream in 10-bit HLG
@@ -190,6 +196,7 @@ class IspCamera(
             val config = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs, { handler.post(it) },
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(s: CameraCaptureSession) {
+                        fresh = true
                         if (gen != generation) { s.close(); return }
                         session = s
                         ahead = 0
@@ -211,6 +218,12 @@ class IspCamera(
 
     // The zoom ratio now asked for and where it is going. Camera thread, but for the target.
     @Volatile private var zoomNow = zoom
+    /** Null: it never waits. */
+    @Volatile internal var waits: IspWait? = null
+    /** Since the camera started it hasn't gone from the wide lens to the next: the time the phone gets it wrong. */
+    private var fresh = true
+    /** What a request is for, and what it asks the camera for; [after]: IspWait.after; [aside]: IspWait.aside. */
+    private class Meant(val zoom: Float, val asked: Float, val after: Boolean, val aside: FloatArray?)
     @Volatile private var zoomTarget = zoom
     /** A tap's way, how many frames of it are asked for, and which one that counts for. */
     @Volatile private var glide: ZoomGlide? = null
@@ -248,6 +261,7 @@ class IspCamera(
             val before = zoomNow
             zoomNow = if (way != null) way.at(++glideFrames / modes.fps.toFloat()) else follow.step(before, to, 1f / modes.fps, MOST_SPEED, MOST_GAIN)
             if (way != null) follow.speed = if (zoomNow == to) 0f else kotlin.math.ln(zoomNow / before) * modes.fps
+            waits?.step(before, zoomNow, fresh)
             next += request(d, everyFrame = true).build()
             noteAsked(zoomNow)
         }
@@ -374,21 +388,29 @@ class IspCamera(
 
     private var activeLens: String? = null
     private var lensChanges = 0
-    private fun noteResult(result: TotalCaptureResult) {
+    private fun noteResult(result: TotalCaptureResult, meant: Meant?) {
         val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+        val reported = result.get(CaptureResult.CONTROL_ZOOM_RATIO)?.takeIf { it > 0f } ?: 1f
+        val lens = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+        val w = waits
+        w?.note(result, lens, reported)
+        val ratio = if (meant != null && meant.zoom > meant.asked && kotlin.math.abs(reported / meant.asked - 1f) < 0.01f) meant.zoom else reported
         synchronized(shots) {
             shots.addLast(IspShot(timestamp, result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L, result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L,
-                result.get(CaptureResult.CONTROL_ZOOM_RATIO)?.takeIf { it > 0f } ?: 1f, result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID),
-                result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0, result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100))
+                ratio, lens,
+                result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0, result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100, ratio / reported,
+                w != null && meant?.after == true && lens == w.wide && reported > w.from * 1.02f,
+                if (ratio > reported && lens == w?.wide) meant?.aside?.let { floatArrayOf(it[0] * reported, it[1] * reported) } else null))
             while (shots.size > 40) shots.removeFirst()
         }
         val active = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
         notePace(result, timestamp, active)
         if (active != activeLens) {
-            if (activeLens != null && ++lensChanges <= 20) {
+            if (activeLens != null && ++lensChanges <= 60) {
                 com.authrec.EventLog.log("ISP camera $openId: lens $activeLens → $active at zoom %.2f, inside the running stream".format(
-                    result.get(CaptureResult.CONTROL_ZOOM_RATIO) ?: 0f))
+                    result.get(CaptureResult.CONTROL_ZOOM_RATIO) ?: 0f) + (w?.let { ", distance %.1f, moved by the phone up to %.1f %%".format(it.distance, it.moved * 100) + (if (fresh) ", the first since the start" else "") } ?: ""))
             }
+            if (w != null && activeLens == w.wide && active != null) fresh = false
             activeLens = active
         }
     }
@@ -406,7 +428,7 @@ class IspCamera(
     private open inner class Results : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(cs: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
             latestResult = result
-            noteResult(result)
+            noteResult(result, request.tag as? Meant)
             resultsSeen++
         }
         override fun onCaptureBufferLost(cs: CameraCaptureSession, request: CaptureRequest, target: Surface, frame: Long) {
@@ -440,7 +462,10 @@ class IspCamera(
         val m = modes
         set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, m.fpsRange ?: Range(m.fps, m.fps))
         if (zoomNow != 1f || zoomTarget != 1f) {
-            set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomNow)
+            val w = waits
+            val meant = zoomNow.let { z -> Meant(z, w?.waitsAt?.takeIf { it > 0f && it < z } ?: z, w?.after == true, w?.takeIf { it.waitsAt == it.from }?.aside(z)) }
+            set(CaptureRequest.CONTROL_ZOOM_RATIO, meant.asked)
+            setTag(meant)
             if (android.os.Build.VERSION.SDK_INT >= 34 && zoomOverride) set(CaptureRequest.CONTROL_SETTINGS_OVERRIDE,
                 if (everyFrame) CameraMetadata.CONTROL_SETTINGS_OVERRIDE_OFF else CameraMetadata.CONTROL_SETTINGS_OVERRIDE_ZOOM)
         }

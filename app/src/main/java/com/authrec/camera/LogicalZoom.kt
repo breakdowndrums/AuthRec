@@ -8,6 +8,7 @@ import android.os.Build
 import android.util.Range
 import com.authrec.EventLog
 import com.authrec.isp.IspCamera
+import com.authrec.isp.IspWait
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -29,6 +30,19 @@ class LogicalZoom private constructor(
     private val lensMm get() = behind.map { it.second }
     /** The zoom ratio from which lens [id] can show what is asked: under it, it stands at its whole frame, whatever ratio the camera reports. */
     fun ownRatio(id: String?): Float = behind.firstOrNull { it.first == id }?.let { it.second / baseMm } ?: 0f
+    /**
+     * Where the camera is made to wait before its next lens takes over (IspWait); null: nowhere. Measured on the X14 (2026-12-24,
+     * camera 8, frame by frame): from 0.70 on it moves the 0.6x's picture, evenly up to the change of lens, to where it takes
+     * the 1x's to lie. Mostly that is right to 1 %. But with something near by, and now and then on the first zoom after the
+     * start, it was off by 12 to 27 %, in and out: a lunge into the corner. Asked for 0.70 and then 1.02 it doesn't move it at
+     * all. The same with the 1x's picture from 2.30 on: by 5 % and 21 % within a frame each, on the way to a 2.58 that
+     * it shows with its 1x all the same (its 2.6x comes from 2.61 on).
+     */
+    internal val waits: IspWait? get() {
+        if (!Build.MODEL.startsWith("23127PN0C") || behind.size < 2 || !near(behind[0].second / baseMm, 0.6f)) return null
+        val tele = behind.getOrNull(2)?.let { near(it.second / baseMm, 2.58f) } == true
+        return IspWait(0.70f, behind[1].second / baseMm * 0.999f, behind[0].first, if (tele) 2.26f else Float.MAX_VALUE, if (tele) 2.605f else Float.MAX_VALUE)
+    }
     /** Its longest lens, where that's clearly a tele: id and equivalent focal length. */
     val tele: Pair<String, Float>? get() = behind.lastOrNull()?.takeIf { it.second > baseMm * 1.7f }
 
