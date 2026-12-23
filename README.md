@@ -16,9 +16,9 @@ balance, colour matrix, lens shading).
 - HEVC 10-bit, HEVC 8-bit, H.264; up to 150 Mbps
 - 4:3, 16:9, 2:1, 2.39:1 and vertical support; the viewfinder shows the frame beside the controls
   or as large as the screen allows
-- ISP source as an option: the camera's own 10-bit HLG video with your log and look on top, for
-  far less heat, with the phone's sharpening, noise reduction and colour boost turned down where
-  it allows (its tone stays in the picture)
+- ISP source as an option: the phone's own finished picture (8-bit), as it is (Native) or with a
+  look on it, without a second film curve; its sharpening, noise reduction and colour boost can
+  each be turned off. For lower load; the look and adjustments are kept apart from RAW's
 - Electronic stabilization by the gyroscope (Off / Standard / Strong: 10 or 20 % of the picture
   on each axis), row by row against rolling shutter; the lens's own stabilization rests meanwhile
 - Pause / resume, stills while recording (the recorded frame, with the look)

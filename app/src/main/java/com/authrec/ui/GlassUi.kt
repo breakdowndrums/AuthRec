@@ -601,20 +601,31 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     private val lookMarks = mutableListOf<Pair<Button, () -> Boolean>>()
     /** What the list was built from: rebuilt when it changes (a LUT imported, a profile saved). */
     private var lookKey: List<Any?> = emptyList()
-    /** With the ISP source: how much of the phone's own picture (fork, 2026-12-23: on top of this menu), as in Settings → Video. */
-    private val ispPicture = CameraActivity.IspLook.entries.let { all -> kit.track(all.map { it.label }) { a.setIspLook(all[it]) } }
-    private val ispPictureNote = kit.label("Native is the phone's own picture: looks apply to the other three.", 11f, dim = true).apply {
-        setPadding(a.dp(4), a.dp(6), a.dp(4), 0)
+    /** With the ISP source: what the phone does to its picture, each part on or off (fork, 2026-12-23: on top of this menu), as in Settings. */
+    private val ispParts = CameraActivity.IspPart.entries.map { p ->
+        p to kit.button(if (p == CameraActivity.IspPart.NOISE) "Denoise" else p.label) { a.setIspPart(p, !a.ispPart(p)) }.apply {
+            textSize = 12f
+            setPadding(a.dp(11), a.dp(9), a.dp(11), a.dp(9))
+        }
+    }
+    private val ispPicture = LinearLayout(a).apply {
+        orientation = LinearLayout.VERTICAL
+        addView(kit.label("The phone's own processing", 11f, dim = true).apply { setPadding(a.dp(4), 0, a.dp(4), a.dp(6)) })
+        addView(LinearLayout(a).apply {
+            orientation = LinearLayout.HORIZONTAL
+            ispParts.forEach { (_, b) -> addView(b, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = a.dp(6) }) }
+        })
     }
     private fun updateIspPicture() {
-        val isp = a.source == CameraActivity.Source.ISP && !a.photo
-        val native = isp && a.ispLook == CameraActivity.IspLook.NATIVE
-        ispPicture.first.visibility = if (isp) View.VISIBLE else View.GONE
-        // (Not in a clip: the camera's stream may have to be another.)
-        ispPicture.first.alpha = if (a.recording || a.warmingUp || a.stopping) 0.4f else 1f
-        ispPicture.second(a.ispLook.ordinal)
-        ispPictureNote.visibility = if (native) View.VISIBLE else View.GONE
-        lookPager.alpha = if (native) 0.45f else 1f
+        ispPicture.visibility = if (a.source == CameraActivity.Source.ISP && !a.photo) View.VISIBLE else View.GONE
+        val busy = a.recording || a.warmingUp || a.stopping
+        ispParts.forEach { (p, b) ->
+            val can = a.ispPartOffered(p)
+            kit.setOn(b, a.ispPart(p) || !can)
+            b.isEnabled = can && !busy
+            b.alpha = if (b.isEnabled) 1f else 0.4f
+            b.contentDescription = p.label + if (a.ispPart(p)) ", on" else ", off"
+        }
     }
 
     private val lookSheet: View = LinearLayout(a).apply {
@@ -639,10 +650,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             addView(View(a), LinearLayout.LayoutParams(0, 1, 1f))
             addView(kit.button("✕") { toggle(lookSheet) })
         })
-        // (Narrower cells: the four fit the sheet's 320 dp.)
-        addView(ispPicture.first.apply { (0 until childCount).forEach { getChildAt(it).apply { setPadding(a.dp(9), paddingTop, a.dp(9), paddingBottom) } } },
-            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = a.dp(10) })
-        addView(ispPictureNote)
+        addView(ispPicture, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = a.dp(10) })
         addView(lookPager, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = a.dp(4) })
         showLookTab(0, animate = false)
     }
@@ -656,7 +664,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         toggle(lookSheet)
     }
 
-    private fun currentLookKey(): List<Any?> = listOf(System.identityHashCode(a.views), System.identityHashCode(a.profiles), a.simple,
+    private fun currentLookKey(): List<Any?> = listOf(System.identityHashCode(a.views), System.identityHashCode(a.profiles), a.simple, a.viewsIsp,
         a.shelved, a.profilesUsable(), (a.currentView() as? CameraActivity.ViewEntry.CubeFile)?.let { it.file.path + a.lutInputOf(it.file) })
 
     /** [showCurrent]: scroll to the look in use (on opening); otherwise keep the scroll where it was. */
@@ -702,7 +710,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = a.dp(4) })
 
         val usable = a.profilesUsable()
-        val stored = a.profiles.count { a.isShelved(it) } + a.views.count { a.isShelved(it) && !(a.simple && it is CameraActivity.ViewEntry.LogView) }
+        val stored = a.profiles.count { a.isShelved(it) } + a.views.count { a.isShelved(it) && a.viewOffered(it) }
         note(shelfRows, if (stored == 0) "Nothing is stored away. Hold a look, LUT or profile in Looks and choose Store away: it leaves the " +
             "list, stays on the phone, and comes back from here."
             else "Out of the list, still on the phone. Tap one to use it as it is; Take out puts it back in Looks.")
@@ -726,12 +734,13 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
 
         val groups = listOf<Pair<String, (CameraActivity.ViewEntry) -> Boolean>>(
-            "Looks" to { it is CameraActivity.ViewEntry.LogView || it is CameraActivity.ViewEntry.BuiltIn },
+            "The phone's picture" to { a.viewsIsp && a.forPhone(it) },
+            "Looks" to { (it is CameraActivity.ViewEntry.LogView || it is CameraActivity.ViewEntry.BuiltIn) && !(a.viewsIsp && a.forPhone(it)) },
             "Your looks" to { it is CameraActivity.ViewEntry.UserLook },
             "LUTs" to { it is CameraActivity.ViewEntry.CubeFile },
         )
         for ((name, inGroup) in groups) {
-            val items = a.views.withIndex().filter { (_, v) -> inGroup(v) && !(a.simple && v is CameraActivity.ViewEntry.LogView) }
+            val items = a.views.withIndex().filter { (_, v) -> inGroup(v) && a.viewOffered(v) }
             // The section says what they are: no "★ " / "LUT " in front, nor ".cube.txt" behind.
             for ((into, away) in listOf(lookRows to false, shelfRows to true)) {
                 val shown = items.filter { (_, v) -> a.isShelved(v) == away }
@@ -806,6 +815,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     private val photoRows = mutableListOf<View>()
     /** The ISP source's own rows: only there while it is the source. */
     private val ispRows = mutableListOf<View>()
+    /** Rows about the log: the ISP source has none. */
+    private val rawRows = mutableListOf<View>()
     private lateinit var settingsScroll: ScrollView
     /** The sheet is about to open. */
     private var settingsOpened: () -> Unit = { settingsScroll.scrollTo(0, 0) }
@@ -1280,7 +1291,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
      * smaller where it's long: "★ Intense-Gre…" said less than the chip has room for (QA, 2026-11-13).
      */
     private fun setLookCaption() {
-        val name = if (a.ispNative) "Native" else a.currentView()?.let { a.plainName(it) } ?: ""
+        val name = a.currentView()?.let { a.plainName(it) } ?: ""
         val room = lookChip.width - lookChip.paddingLeft - lookChip.paddingRight
         val wide = android.graphics.Paint(lookChip.paint).apply { typeface = Typeface.create(lookChip.typeface, Typeface.BOLD) }.measureText(name)
         val fit = if (room > 0 && wide > room) (room / wide).coerceAtLeast(0.8f) else 1f
@@ -1478,23 +1489,19 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         choice("Source", true, CameraActivity.Source.entries.map { it.label to it }, {
             sourceNote.text = when {
                 !a.ispOffered() -> "ISP needs the camera's own 10-bit HLG video, which this lens doesn't offer."
-                a.source == CameraActivity.Source.ISP -> "The camera's own 10-bit video with your log and look on top: little work for the phone, " +
-                    "but its noise reduction, sharpening and tone are in the picture. Exposure and focus are automatic (EV and the locks work)." +
+                a.source == CameraActivity.Source.ISP -> "The phone's own finished video (8-bit), as it is or with a look on top; its sharpening, " +
+                    "noise reduction and colour boost can each be turned off. Exposure and focus are automatic (EV and the locks work)." +
                     if (a.ispZoomsThrough) " Zooming goes through the lenses without a break, in a clip too." else ""
                 else -> ""
             }
             sourceNote.visibility = if (sourceNote.text.isEmpty() || a.simple) View.GONE else View.VISIBLE
             a.source
         }, usable = { it == CameraActivity.Source.RAW || a.ispOffered() }, note = sourceNote) { a.setSource(it) }
-        // How much of the phone's own look the ISP source keeps: as in the flat list.
-        val ispLookNote = kit.label("", 11f, dim = true)
-        ispRows += choice("ISP picture", true, CameraActivity.IspLook.entries.map { it.label to it }, {
-            ispLookNote.text = if (a.source == CameraActivity.Source.ISP) "Natural: the phone's sharpening off, its noise reduction at the least, its colour boost down. " +
-                    "Clean keeps the full noise reduction. Phone + log leaves its processing as it is. These three become log, for your look. " +
-                    "Native is the phone's own picture and colours, as its video comes: no log, no look." else ""
-            ispLookNote.visibility = if (ispLookNote.text.isEmpty() || a.simple) View.GONE else View.VISIBLE
-            a.ispLook
-        }, usable = { a.source == CameraActivity.Source.ISP }, note = ispLookNote) { a.setIspLook(it) }
+        // What the phone does to its picture, each by itself (as on top of the look sheet).
+        CameraActivity.IspPart.entries.forEach { p ->
+            ispRows += choice("Phone's ${p.label.lowercase()}", true, listOf("On" to true, "Off" to false), { a.ispPart(p) },
+                usable = { a.ispPartOffered(p) }) { a.setIspPart(p, it) }
+        }
         frame()
         choice("Frame rate", false, listOf("24" to 24, "25" to 25, "30" to 30), { a.capture.fps }) { a.setFps(it) }
         // Electronic, by the gyroscope: Standard gives up 10 % of the picture on each axis, Strong 20 %.
@@ -1524,8 +1531,9 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
 
         // Picture. Photos always get the full clean-up (Renderer.takePhoto), so its rows are video's.
         into = picture.content
-        videoRows += choice("Record", true, listOf("Look" to true, "Log" to false), { a.bakeLut }) { a.setBake(it) }
-        choice("Log profile", true, LogProfile.entries.map { it.label to it }, { a.profile }) { a.setProfile(it) }
+        rawRows += choice("Record", true, listOf("Look" to true, "Log" to false), { a.bakeLut }) { a.setBake(it) }
+        ispRows += choice("Record", true, listOf("With look" to true, "Without" to false), { a.bakeLut }) { a.setBake(it) }
+        rawRows += choice("Log profile", true, LogProfile.entries.map { it.label to it }, { a.profile }) { a.setProfile(it) }
         videoRows += choice("Clean-up", true, listOf("Off" to 0, "Pixels" to 1, "+ Colour" to 2, "+ Colour+" to 3), { a.cleanup }) { a.setCleanup(it) }
         // It's the colour clean-up's: greyed out while Clean-up is Off or Pixels.
         videoRows += choice("Colour NR", true, listOf("Quality" to false, "Fast" to true), { a.nrFast }, usable = { a.cleanup >= 2 }) { a.setNrFast(it) }
@@ -1679,23 +1687,19 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         videoRows += choice("Source", true, CameraActivity.Source.entries.map { it.label to it }, {
             sourceNote.text = when {
                 !a.ispOffered() -> "ISP needs the camera's own 10-bit HLG video, which this lens doesn't offer."
-                a.source == CameraActivity.Source.ISP -> "The camera's own 10-bit video with your log and look on top: little work for the phone, " +
-                    "but its noise reduction, sharpening and tone are in the picture. Exposure and focus are automatic (EV and the locks work)." +
+                a.source == CameraActivity.Source.ISP -> "The phone's own finished video (8-bit), as it is or with a look on top; its sharpening, " +
+                    "noise reduction and colour boost can each be turned off. Exposure and focus are automatic (EV and the locks work)." +
                     if (a.ispZoomsThrough) " Zooming goes through the lenses without a break, in a clip too." else ""
                 else -> ""
             }
             sourceNote.visibility = if (sourceNote.text.isEmpty() || a.simple) View.GONE else View.VISIBLE
             a.source
         }, usable = { it == CameraActivity.Source.RAW || a.ispOffered() }, note = sourceNote) { a.setSource(it) }
-        val ispLookNote = kit.label("", 11f, dim = true)
-        videoRows += ispLookNote
-        ispRows += choice("ISP picture", true, CameraActivity.IspLook.entries.map { it.label to it }, {
-            ispLookNote.text = if (a.source == CameraActivity.Source.ISP) "Natural: the phone's sharpening off, its noise reduction at the least, its colour boost down. " +
-                    "Clean keeps the full noise reduction. Phone + log leaves its processing as it is. These three become log, for your look. " +
-                    "Native is the phone's own picture and colours, as its video comes: no log, no look." else ""
-            ispLookNote.visibility = if (ispLookNote.text.isEmpty() || a.simple) View.GONE else View.VISIBLE
-            a.ispLook
-        }, usable = { a.source == CameraActivity.Source.ISP }, note = ispLookNote) { a.setIspLook(it) }
+        // What the phone does to its picture, each by itself (as on top of the look sheet).
+        CameraActivity.IspPart.entries.forEach { p ->
+            ispRows += choice("Phone's ${p.label.lowercase()}", true, listOf("On" to true, "Off" to false), { a.ispPart(p) },
+                usable = { a.ispPartOffered(p) }) { a.setIspPart(p, it) }
+        }
         choice("Frame", false, CameraActivity.FrameAspect.entries.map { it.label to it }, { a.aspect }) { a.setAspect(it) }
         val viewNote = kit.label("", 11f, dim = true)
         choice("Viewfinder", false, listOf("Fit" to false, "Fill" to true), { viewFillNote(viewNote); a.viewFill }, note = viewNote) { a.setViewFill(it) }
@@ -1711,8 +1715,9 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         }, usable = { a.codecOffered(it) }, note = codecNote) { a.setCodec(it) }
         videoRows += choice("Bitrate (Mbps)", true, (CameraActivity.BITRATES_2K + CameraActivity.BITRATES_4K).distinct().sorted().map { "$it" to it },
             { a.bitrateMbps }, offered = { it in a.bitrateOptions() }) { a.setBitrate(it) }
-        videoRows += choice("Record", true, listOf("Look" to true, "Log" to false), { a.bakeLut }) { a.setBake(it) }
-        choice("Log profile", true, LogProfile.entries.map { it.label to it }, { a.profile }) { a.setProfile(it) }
+        rawRows += choice("Record", true, listOf("Look" to true, "Log" to false), { a.bakeLut }) { a.setBake(it) }
+        ispRows += choice("Record", true, listOf("With look" to true, "Without" to false), { a.bakeLut }) { a.setBake(it) }
+        rawRows += choice("Log profile", true, LogProfile.entries.map { it.label to it }, { a.profile }) { a.setProfile(it) }
         // Photos always get the full clean-up (Renderer.takePhoto).
         videoRows += choice("Clean-up", true, listOf("Off" to 0, "Pixels" to 1, "+ Colour" to 2, "+ Colour+" to 3), { a.cleanup }) { a.setCleanup(it) }
         // Quality: the history checked against each pixel's neighbours (best against trails, the
@@ -2226,7 +2231,9 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         if (a.photo) videoRows.forEach { it.visibility = View.GONE }
         else videoRows.forEach { if (it is LinearLayout && it !in proSettings) it.visibility = View.VISIBLE }
         photoRows.forEach { it.visibility = if (a.photo) View.VISIBLE else View.GONE }
-        ispRows.forEach { it.visibility = if (!a.photo && a.source == CameraActivity.Source.ISP) View.VISIBLE else View.GONE }
+        val isp = !a.photo && a.source == CameraActivity.Source.ISP
+        ispRows.forEach { it.visibility = if (isp && (pro || it !in proSettings)) View.VISIBLE else View.GONE }
+        rawRows.forEachIndexed { i, it -> it.visibility = if (!isp && pro && (!a.photo || i % 2 == 1)) View.VISIBLE else View.GONE } // (even: Record, a clip's)
     }
 
     /** ISO / shutter chips and dials: the camera's own values while auto exposure runs. */

@@ -52,7 +52,7 @@ internal class IspRenderer(
     private val timestampsAreBoottime: Boolean,
     /** false: let the driver convert Y'CbCr → R'G'B' even when it can hand over the codes. */
     private val wantY2y: Boolean,
-    /** The phone's own picture as it comes, in the viewfinder and the clip: no log, no look. Its stream is plain 8-bit video. */
+    /** The phone's own finished picture (plain 8-bit Rec.709 video), as it comes or with a look on it (IspShaders.phoneView). Else: HLG, made into log (the lab). */
     private val native: Boolean = false,
     /** Bit depth of the one EGL config the viewfinder and the encoder share: the codec's. */
     private val tenBit: Boolean,
@@ -209,6 +209,7 @@ internal class IspRenderer(
 
     @Volatile private var pendingLut: CubeLut? = null
     @Volatile private var lutEnabled = false
+    @Volatile private var lutOnPhone = false
     private var lutTex = 0
     private var lutSize = 2
 
@@ -291,8 +292,9 @@ internal class IspRenderer(
         windowSurface = EGL14.EGL_NO_SURFACE
     }
 
-    /** null shows the plain log. */
-    fun setLut(lut: CubeLut?) {
+    /** null shows the plain log, or the phone's picture. [onPhone]: a table on that picture (Looks.bakeForPhone), not on log. */
+    fun setLut(lut: CubeLut?, onPhone: Boolean = false) {
+        if (lut != null) lutOnPhone = onPhone
         pendingLut = lut
         lutEnabled = lut != null
     }
@@ -860,6 +862,11 @@ internal class IspRenderer(
     }
     /** The signal as it is; made of the codes here, as the driver's own conversion lifted the blacks of the X14's 0.6x in a recording (fork, 2026-12-22). */
     private val nativeOut get() = if (y2y) 2 else 3
+    /** Nothing is to be done to the phone's picture: it's passed on untouched. */
+    private val plain get() = !lutEnabled && abs(saturation - 1f) < 0.001f && abs(vibrance) < 0.001f && abs(gainEv) < 0.01f &&
+        abs(toneHighlights) < 0.001f && abs(toneShadows) < 0.001f
+    /** IspShaders' uOut for the native picture [withLook] or without. */
+    private fun nativeOut(withLook: Boolean) = if (withLook && !plain) 1 else nativeOut
 
     // What the camera's frames hold, for the event log: as a clip starts and a second into it.
     private var probeIn = -1
@@ -902,10 +909,14 @@ internal class IspRenderer(
         val kg = 1f - kr - kb
         GLES30.glUniform4f(Gl.uniform(program, "uMatrix"), 2 * (1 - kr), 2 * kb * (1 - kb) / kg, 2 * kr * (1 - kr) / kg, 2 * (1 - kb))
         val p = profile
-        GLES30.glUniform1f(Gl.uniform(program, "uGain"), NOMINAL_GAIN * 2f.pow(gainEv) * if (kept) 1f else lift)
+        GLES30.glUniform1f(Gl.uniform(program, "uGain"), if (native) 2f.pow(gainEv) else NOMINAL_GAIN * 2f.pow(gainEv) * if (kept) 1f else lift)
+        GLES30.glUniform1i(Gl.uniform(program, "uPhone"), if (native) 1 else 0)
+        GLES30.glUniform1i(Gl.uniform(program, "uLutOnPhone"), if (lutOnPhone) 1 else 0)
         GLES30.glUniform1f(Gl.uniform(program, "uLift"), if (kept) 1f else lift.pow(if (native) 1 / 2.2f else 0.5f))
         GLES30.glUniformMatrix3fv(Gl.uniform(program, "uToTarget"), 1, false,
             ColorMath.toGlColumnMajor(ColorMath.convert(Primaries.REC2020, p.primaries)), 0)
+        if (native) GLES30.glUniformMatrix3fv(Gl.uniform(program, "uFrom709"), 1, false,
+            ColorMath.toGlColumnMajor(ColorMath.convert(Primaries.REC709, p.primaries)), 0)
         GLES30.glUniform1i(Gl.uniform(program, "uCurve"), p.shaderId)
         // The view half, per pixel (PipelineShaders.viewCommon; no baked view LUT in the prototype).
         GLES30.glUniform1i(Gl.uniform(program, "uUseLut"), if (lutEnabled) 1 else 0)
@@ -951,7 +962,7 @@ internal class IspRenderer(
         // The part of the image on screen: the zoom's middle, less what Fill puts past the screen.
         val crop = place.crop(quarter, shownZoom)
         val warp = stab?.warp
-        val out = if (native) nativeOut else if (showLook) 1 else 0
+        val out = if (native) nativeOut(true) else if (showLook) 1 else 0
         val rects = glassRects
         drawnRects = rects
         if (rects.isNotEmpty()) {
@@ -1056,7 +1067,7 @@ internal class IspRenderer(
         // Half turns baked in like the RAW path (a front camera is upside down in landscape);
         // the frame's centre band of the image (open gate: all of it).
         val keep = rec.keep
-        drawPicture(if (native) nativeOut else if (rec.bake) 1 else 0, if (rotation == 2) 2 else 0, mirror, zoomed(floatArrayOf(0f, (1f - keep) / 2f, 1f, keep)), stab?.warp)
+        drawPicture(if (native) nativeOut(rec.bake) else if (rec.bake) 1 else 0, if (rotation == 2) 2 else 0, mirror, zoomed(floatArrayOf(0f, (1f - keep) / 2f, 1f, keep)), stab?.warp)
         EGLExt.eglPresentationTimeANDROID(egl.display, rec.surface, timestamp - rec.originNs)
         val s0 = SystemClock.elapsedRealtimeNanos()
         val swapped = EGL14.eglSwapBuffers(egl.display, rec.surface)

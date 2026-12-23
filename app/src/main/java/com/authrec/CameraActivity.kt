@@ -487,7 +487,13 @@ class CameraActivity : Activity() {
         profile = runCatching { LogProfile.valueOf(prefs.getString("profile", null)!!) }.getOrDefault(LogProfile.APPLE_LOG)
         codec = runCatching { VideoCodec.valueOf(prefs.getString("codec", null)!!) }.getOrDefault(VideoCodec.HEVC_10)
         source = runCatching { Source.valueOf(prefs.getString("source", null)!!) }.getOrDefault(Source.RAW)
-        ispLook = runCatching { IspLook.valueOf(prefs.getString("ispLook", null)!!) }.getOrDefault(IspLook.NATURAL)
+        // (Before the switches: one of four pictures.)
+        val off = prefs.getStringSet("ispOff", null) ?: when (prefs.getString("ispLook", null)) {
+            "NATURAL" -> IspPart.entries.map { it.name }.toSet()
+            "CLEAN" -> setOf(IspPart.SHARPENING.name, IspPart.COLOUR.name)
+            else -> emptySet()
+        }
+        IspPart.entries.filterTo(ispOff) { it.name in off }
         bitrateMbps = prefs.getInt("bitrate", 150)
         bakeLut = prefs.getBoolean("recordLook", true)
         cleanup = prefs.getInt("cleanup", 2)
@@ -551,21 +557,21 @@ class CameraActivity : Activity() {
             .putString("profile", profile.name)
             .putString("codec", codec.name)
             .putString("source", source.name)
-            .putString("ispLook", ispLook.name)
+            .putStringSet("ispOff", ispOff.map { it.name }.toSet())
             .putInt("bitrate", bitrateMbps)
-            .putBoolean("recordLook", bakeLut)
+            .putBoolean(homeKey("recordLook"), bakeLut)
             .putInt("cleanup", cleanup)
             .putBoolean("nrFast", nrFast)
-            .putBoolean("edrOn", edrOn)
+            .putBoolean(homeKey("edrOn"), edrOn)
             .putBoolean("evo", evoOn)
             .putInt("evoStrength", evoStrength)
             .putInt("edrHi", edrHighlights)
             .putInt("edrLo", edrShadows)
             .remove("toneHi")
             .remove("toneLo")
-            .putInt("lutStrength", lutStrength)
-            .putInt("saturation", saturationPct)
-            .putInt("vibrance", vibrancePct)
+            .putInt(homeKey("lutStrength"), lutStrength)
+            .putInt(homeKey("saturation"), saturationPct)
+            .putInt(homeKey("vibrance"), vibrancePct)
             .putInt("wbWarm", wbWarmth)
             .putInt("wbTint", wbTint)
             .putBoolean("mirrorFront", mirrorFront)
@@ -581,7 +587,7 @@ class CameraActivity : Activity() {
             .putInt("prioIsoMin", limits.isoMin)
             .putInt("prioIsoMax", limits.isoMax)
             .putBoolean("prioLowIso", limits.preferLowIso)
-            .putString("view", views.getOrNull(viewIndex)?.label)
+            .putString(homeKey("view"), views.getOrNull(viewIndex)?.label)
             .apply()
     }
 
@@ -2305,7 +2311,7 @@ class CameraActivity : Activity() {
     }
 
     /** A look's or LUT's name as the lists show it under their headings: no "★ " / "LUT ", no ".cube.txt". */
-    internal fun plainName(v: ViewEntry) =
+    internal fun plainName(v: ViewEntry) = if (viewsIsp && v is ViewEntry.BuiltIn && v.look === Looks.REC709) "Native" else
         v.label.removePrefix("★ ").removePrefix("LUT ").replace(Regex("""(\.cube)?(\.txt)?$""", RegexOption.IGNORE_CASE), "")
 
     /**
@@ -2359,7 +2365,7 @@ class CameraActivity : Activity() {
 
     /** Picks look or LUT [i] of [views]. */
     internal fun selectView(i: Int) {
-        if (i !in views.indices || (simple && views[i] is ViewEntry.LogView)) return
+        if (i !in views.indices || ((simple || viewsIsp) && views[i] is ViewEntry.LogView)) return
         viewIndex = i
         applyView()
         settingsChanged()
@@ -2375,7 +2381,7 @@ class CameraActivity : Activity() {
     /** Sets everything [p] holds at once (one save, one redraw); its look is found by name. */
     internal fun applyProfile(p: Profile) {
         if (recorder != null || stopping || photoBusy) return
-        val look = views.indexOfFirst { it.label == p.look }.takeIf { it >= 0 && !(simple && views[it] is ViewEntry.LogView) }
+        val look = views.indexOfFirst { it.label == p.look }.takeIf { it >= 0 && !((simple || viewsIsp) && views[it] is ViewEntry.LogView) }
         look?.let { viewIndex = it }
         lutStrength = p.lutStrength.coerceIn(0, 100)
         saturationPct = p.saturation.coerceIn(0, 200)
@@ -2390,6 +2396,7 @@ class CameraActivity : Activity() {
         photoDehaze = p.dehaze.coerceIn(-100, 100)
         profile = p.logProfile
         renderer?.profile = profile
+        ispRenderer?.profile = profile
         aspect = p.aspect
         superpixel = p.superpixel
         bitrateMbps = p.bitrate
@@ -2520,14 +2527,14 @@ class CameraActivity : Activity() {
         menu.menu.add(PROFILE_GROUP, PROFILE_IMPORT, 4 + profiles.size, "Import a preset file…")
         val first = 5 + profiles.size  // the looks' place in the menu, after the profiles
         views.forEachIndexed { i, v ->
-            if ((simple && v is ViewEntry.LogView) || isShelved(v)) return@forEachIndexed
+            if (!viewOffered(v) || isShelved(v)) return@forEachIndexed
             val group = when (v) {
                 ViewEntry.LogView -> 0
                 is ViewEntry.BuiltIn -> 1
                 is ViewEntry.UserLook -> 2
                 is ViewEntry.CubeFile -> 3
             }
-            menu.menu.add(group, i, first + i, (if (i == viewIndex) "● " else "") + v.label)
+            menu.menu.add(group, i, first + i, (if (i == viewIndex) "● " else "") + if (viewsIsp && forPhone(v)) plainName(v) else v.label)
         }
         // An imported LUT is built for one log format; ours gets converted to it before the lookup.
         val cube = views.getOrNull(viewIndex) as? ViewEntry.CubeFile
@@ -4012,13 +4019,14 @@ class CameraActivity : Activity() {
         applyPhotoFinish()
         // After the swap: these write to the current renderer (exposure was lost on lens switches
         // when it ran before it, e.g. Manual's digital EV).
+        useViewsOf(isp = false)
         applyTone()
         applyLookAdjust()
         applyWbShift()
         applyExposure()
         r.glassRects = glassRects
         applyAspect()
-        refreshViews(selectLabel = prefs.getString("view", null))
+        refreshViews(selectLabel = prefs.getString(homeKey("view"), null))
         applyView()
         attachSurface()
         resetFocusForLens()
@@ -4852,29 +4860,69 @@ class CameraActivity : Activity() {
     }
 
     /**
-     * How much of the phone's own video look the ISP source keeps (owner, 1.0.0: "super saturated
-     * and sharpened"): Natural turns its sharpening off, its noise reduction to the least and its
-     * colour boost down ([IspCamera.naturalModes]); Clean is Natural with the phone's full
-     * noise reduction; Phone + log leaves the camera's defaults. All three are turned into log for the look.
-     * Native isn't: the phone's plain Rec.709 video as it comes, no log, no look.
+     * The ISP source is the phone's own finished picture, 8-bit Rec.709 as its video comes, as it is
+     * or with a look on it (IspShaders.phoneView). What the phone does to it can be turned off by parts
+     * (fork, 2026-12-23;
+     * instead of Native / Natural / Clean / Phone + log): [IspCamera.processing].
      */
-    internal enum class IspLook(val label: String) { NATIVE("Native"), NATURAL("Natural"), CLEAN("Clean"), PHONE("Phone + log") }
-    /** What is shown and recorded is the phone's own picture: looks, log and eDR have no part in it. */
-    internal val ispNative get() = ispRunning && ispLook == IspLook.NATIVE
-    internal var ispLook = IspLook.NATURAL
+    internal enum class IspPart(val label: String) { SHARPENING("Sharpening"), NOISE("Noise reduction"), COLOUR("Colour boost") }
+    private val ispOff = java.util.EnumSet.noneOf(IspPart::class.java)
+
+    internal fun ispPart(p: IspPart) = p !in ispOff
+    /** Whether [p] can be turned off on this camera (assumed until it is open). */
+    internal fun ispPartOffered(p: IspPart) = p != IspPart.COLOUR || ispCamera.let { it == null || it.saturationDown != null }
+    private fun ispPartsText() = if (ispOff.isEmpty()) "the phone's picture" else "phone's picture without " + ispOff.joinToString(", ") { it.label.lowercase() }
+
+    internal fun setIspPart(p: IspPart, on: Boolean) {
+        if (on == ispPart(p) || recorder != null || stopping) return
+        if (on) ispOff -= p else ispOff += p
+        settingsChanged()
+        val cam = ispCamera ?: return
+        // Request keys only: the running session takes them, nothing reopens.
+        cam.update(ispModes())
+        EventLog.log("ISP: ${ispPartsText()} (asked ${cam.describeModes()}; so far ${cam.processed()})")
+        info.postDelayed({ if (ispCamera === cam) EventLog.log("ISP: now ${cam.processed()}") }, 1000)
+    }
+
+    /** The switches as a dialog (the Classic layout). */
+    internal fun askIspParts() {
+        if (recorder != null || stopping) return
+        val all = IspPart.entries.filter { ispPartOffered(it) }
+        android.app.AlertDialog.Builder(this).setTitle("The phone's own processing")
+            .setMultiChoiceItems(all.map { it.label }.toTypedArray(), all.map { ispPart(it) }.toBooleanArray()) { _, i, on -> setIspPart(all[i], on) }
+            .setPositiveButton("Done", null).show()
+    }
+
+    // ---- Look and adjustments, one set for each source ----
+    // The phone's picture is graded already: what suits the RAW picture would be too much on it.
+
+    /** The set in use is the ISP source's (else RAW's, photos included). */
+    internal var viewsIsp = false
         private set
 
-    internal fun cycleIspLook() = setIspLook(IspLook.entries[(ispLook.ordinal + 1) % IspLook.entries.size])
+    private fun homeKey(name: String) = if (viewsIsp) "isp.$name" else name
 
-    internal fun setIspLook(l: IspLook) {
-        if (l == ispLook || recorder != null || stopping) return
-        val other = (l == IspLook.NATIVE) != (ispLook == IspLook.NATIVE)
-        ispLook = l
-        EventLog.log("ISP picture: ${l.name}")
-        settingsChanged()
-        // Another stream for the native picture; else request keys only: the running session takes them, nothing reopens.
-        if (other && ispCamera != null && !scanning) restartPipeline() else ispCamera?.update(ispModes())
+    /** Changes to the other source's look and adjustments as its pipeline is built. The caller applies them. */
+    private fun useViewsOf(isp: Boolean) {
+        if (isp == viewsIsp) return
+        // (Before the first list there is nothing of the other's to keep.)
+        if (views.isNotEmpty()) savePrefs()
+        viewsIsp = isp
+        lutStrength = prefs.getInt(homeKey("lutStrength"), 100)
+        saturationPct = prefs.getInt(homeKey("saturation"), 100)
+        vibrancePct = prefs.getInt(homeKey("vibrance"), 0)
+        edrOn = prefs.getBoolean(homeKey("edrOn"), false)
+        bakeLut = prefs.getBoolean(homeKey("recordLook"), true)
     }
+
+    /** Whether the lists offer [v] now: no log of the phone's finished picture, and its own looks only there. */
+    internal fun viewOffered(v: ViewEntry) = when {
+        v is ViewEntry.LogView -> !simple && !viewsIsp
+        v is ViewEntry.BuiltIn && v.look in Looks.phonePresets -> viewsIsp
+        else -> true
+    }
+    /** The phone's picture itself, or a look made for it. */
+    internal fun forPhone(v: ViewEntry) = v is ViewEntry.BuiltIn && (v.look === Looks.REC709 || v.look in Looks.phonePresets)
 
     private fun ispModes(cam: IspCamera? = ispCamera): IspModes {
         val base = IspModes(fps = capture.fps, evSteps = ispEvSteps, aeLock = capture.ae == AeMode.LOCKED, awbLock = capture.awbLock,
@@ -4884,8 +4932,8 @@ class CameraActivity : Activity() {
                 if (ispRenderer?.stab?.on != true) it
                 else it.copy(stabilization = CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF, ois = CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF)
             }
-        if (ispLook == IspLook.NATIVE) return base.copy(hlg = false)
-        return if (ispLook == IspLook.PHONE || cam == null) base else cam.naturalModes(base, fullNr = ispLook == IspLook.CLEAN)
+            .copy(hlg = false)
+        return cam?.processing(base, ispPart(IspPart.SHARPENING), ispPart(IspPart.NOISE), ispPart(IspPart.COLOUR)) ?: base
     }
 
     // ---- The ISP source's exposure in a clip (IspExposure: why) ----
@@ -4901,7 +4949,7 @@ class CameraActivity : Activity() {
     /** What the frame measured last was exposed with. */
     private fun ispSeen(): com.authrec.isp.IspExposure.Setting? = ispRenderer?.levelsShot?.takeIf { it.exposureNs > 0 && it.iso > 0 }
         ?.let { com.authrec.isp.IspExposure.Setting(it.exposureNs, it.iso, it.gain) }
-    private fun ispLight(): Float? = ispRenderer?.let { r -> r.levels?.let { com.authrec.isp.IspExposure.lightOf(it, r.fullNow, ispLook != IspLook.NATIVE) } }
+    private fun ispLight(): Float? = ispRenderer?.let { r -> r.levels?.let { com.authrec.isp.IspExposure.lightOf(it, r.fullNow, false) } }
     /** The lens the X14 meters darker in a clip: its 2.6x. Id and equivalent focal length. */
     private fun ispTele(): Pair<String, Float>? = ispSeamless?.tele ?: lenses.getOrNull(lensIndex)?.takeIf { ispSeamless == null && it.equivFocalMm > 40f }?.let { it.sensorId to it.equivFocalMm }
 
@@ -5014,7 +5062,7 @@ class CameraActivity : Activity() {
             cam = IspCamera(this, cameraHandler, id, null, ratio, size) { reason -> runOnUiThread { onIspFailure(cam, reason) } }
             // One GL context for the viewfinder and the encoder: the recording's bit depth up front.
             rendererTenBit = codec.tenBit && recordingLimits?.tenBit != false
-            r = IspRenderer(size.width, size.height, cam.timestampsAreBoottime, true, ispLook == IspLook.NATIVE, rendererTenBit,
+            r = IspRenderer(size.width, size.height, cam.timestampsAreBoottime, true, true, rendererTenBit,
                 RawCamera.focalShares(cam.characteristics).let { (fx, fy) -> FrameStabilizer(gyro, cam.sensorOrientation, cam.front, cam.timestampsAreBoottime, fx, fy) },
                 cam::shotOf) { stats -> runOnUiThread { showIspStats(stats) } }
         } catch (e: Exception) {
@@ -5023,7 +5071,7 @@ class CameraActivity : Activity() {
             note("The ISP source isn't available on ${lens?.label} (${e.message}): using RAW")
             return false
         }
-        EventLog.log("ISP source on lens ${lens?.key}: camera $id" + (if (ratio != 1f) " at zoom %.2f".format(ratio) else "") + (if (seamless != null) " (zooms through the lenses)" else "") + ", ${cam.size.width}x${cam.size.height} ${if (ispLook == IspLook.NATIVE) "Rec.709, native" else "HLG10"}")
+        EventLog.log("ISP source on lens ${lens?.key}: camera $id" + (if (ratio != 1f) " at zoom %.2f".format(ratio) else "") + (if (seamless != null) " (zooms through the lenses)" else "") + ", ${cam.size.width}x${cam.size.height} Rec.709, ${ispPartsText()}")
         rendererLens = lens?.key
         // Exposure and focus are the camera's own here.
         if (capture.ae == AeMode.MANUAL || capture.ae == AeMode.PRIORITY || capture.af != AfMode.CONTINUOUS || capture.focusPoint != null) {
@@ -5051,13 +5099,14 @@ class CameraActivity : Activity() {
         }
         r.profile = profile
         r.zoom = seamless?.digital(shownMm) ?: zoom
+        useViewsOf(isp = true)
         applyStab()
         applyTone()
         applyLookAdjust()
         applyExposure()
         r.glassRects = glassRects
         applyAspect()
-        refreshViews(selectLabel = prefs.getString("view", null))
+        refreshViews(selectLabel = prefs.getString(homeKey("view"), null))
         applyView()
         attachSurface()
         updateUi()
@@ -5152,8 +5201,8 @@ class CameraActivity : Activity() {
         recordStartMs = SystemClock.elapsedRealtime()
         lastResult = null
         EventLog.log("Recording ${w}x$h (${aspect.label}) ${recCodec.name} $bitrateMbps Mbps ${capture.fps} fps on ${lenses.getOrNull(lensIndex)?.key}, " +
-            "ISP source (${cam.size.width}x${cam.size.height} ${if (ispNative) "Rec.709" else "HLG"}, ${ispLook.name} = ${cam.describeModes()}), " +
-            (if (ispNative) "the phone's own picture, " else "${profile.name}, ${if (bakeLut || simple) "look baked" else "log"}, ") +
+            "ISP source (${cam.size.width}x${cam.size.height} Rec.709, ${ispPartsText()}: ${cam.describeModes()}), " +
+            "${currentView()?.let { plainName(it) }}${if (bakeLut || simple) "" else " (not recorded)"}, " +
             "eDR ${if (edrOn) "$edrHighlights/$edrShadows" else "off"}, AE ${capture.ae.name.lowercase()} EV %+.1f, ".format(exposureEv) +
             (if (mirrored()) "mirrored, " else "") + (if (turn != 0) "turned $turn°, " else "") + "battery %.1f °C".format(batteryTempC))
         cam.resetTiming()
@@ -5205,8 +5254,8 @@ class CameraActivity : Activity() {
             if (!simple && infoLevel < InfoLevel.FULL) appendBriefInfo("$fw×$fh" + if (aspect != FrameAspect.OPEN_GATE) " ${aspect.label}" else "", iso, shutter)
             if (!simple && infoLevel == InfoLevel.FULL) {
                 if (isNotEmpty()) append("\n")
-                append("$fw×$fh" + (if (aspect != FrameAspect.OPEN_GATE) " ${aspect.label}" else "") + " · ISP source, ${ispLook.label.lowercase()} · " +
-                    (if (ispNative) "records the phone's own picture" else "${profile.label} · records " + (if (bakeLut) "the look" else "Log")) + "\n")
+                append("$fw×$fh" + (if (aspect != FrameAspect.OPEN_GATE) " ${aspect.label}" else "") + " · ISP source, ${ispPartsText()} · " +
+                    "records " + (if (bakeLut) "the look" else "without the look") + "\n")
                 append("ISO ${iso ?: "-"} · $shutter · %.1f fps · frame %.1f ms".format(stats.fps, stats.glMs))
                 if (stats.viewFps < stats.fps - 2) append(" · view %.0f fps".format(stats.viewFps))
                 ispRenderer?.lutInput?.takeIf { it != profile && views.getOrNull(viewIndex) is ViewEntry.CubeFile }
@@ -5270,8 +5319,8 @@ class CameraActivity : Activity() {
         val userLooks = files.filter { it.name.endsWith(Look.SUFFIX) }
             .mapNotNull { f -> runCatching { ViewEntry.UserLook(Look.load(f)) }.getOrNull() }
         val cubes = files.filter { it.extension.equals("cube", ignoreCase = true) }.map { ViewEntry.CubeFile(it) }
-        views = listOf(ViewEntry.LogView) + Looks.presets.map { ViewEntry.BuiltIn(it) } + userLooks + cubes
-        viewIndex = views.indexOfFirst { it.label == selectLabel }.takeIf { it >= 0 } ?: 1
+        views = listOf(ViewEntry.LogView) + (Looks.presets + Looks.phonePresets).map { ViewEntry.BuiltIn(it) } + userLooks + cubes
+        viewIndex = views.indexOfFirst { it.label == selectLabel }.takeIf { it >= 0 && !(viewsIsp && views[it] is ViewEntry.LogView) } ?: 1
     }
 
     /** Picks a file to import: a .cube LUT or a preset ([importFile] tells them apart). */
@@ -5541,8 +5590,9 @@ class CameraActivity : Activity() {
         if (renderer == null && ispRenderer == null) return
         val lut = when (val v = views.getOrNull(viewIndex)) {
             null, ViewEntry.LogView -> null
-            is ViewEntry.BuiltIn -> v.look.toLut(profile)
-            is ViewEntry.UserLook -> v.look.toLut(profile)
+            // (The phone's picture is there already: nothing to look up.)
+            is ViewEntry.BuiltIn -> if (!ispRunning) v.look.toLut(profile) else if (v.look === Looks.REC709) null else v.look.toPhoneLut()
+            is ViewEntry.UserLook -> if (ispRunning) v.look.toPhoneLut() else v.look.toLut(profile)
             is ViewEntry.CubeFile -> runCatching { CubeLut.parse(v.file) }
                 .onFailure { lastResult = "LUT error: ${it.message}" }
                 .getOrNull()
@@ -5566,8 +5616,7 @@ class CameraActivity : Activity() {
         }
         ispRenderer?.let {
             it.lutInput = lutIn
-            it.showLook = shown != null // the Log view: the log as recorded
-            it.setLut(shown)
+            it.setLut(shown, onPhone = views.getOrNull(viewIndex) !is ViewEntry.CubeFile)
         }
         viewLut = shown
         hardChecks = 0
@@ -5848,7 +5897,8 @@ class CameraActivity : Activity() {
             if (extras.containsKey("photoraw")) setPhotoRaw(extras.getBoolean("photoraw"))
             extras.getString("codec")?.let { setCodec(VideoCodec.valueOf(it)) }
             extras.getString("source")?.let { v -> Source.entries.firstOrNull { it.name == v }?.let { setSource(it) } }
-            extras.getString("isplook")?.let { v -> IspLook.entries.firstOrNull { it.name == v }?.let { setIspLook(it) } }
+            // --es ispoff SHARPENING,NOISE,COLOUR (any of them; "" = all on)
+            extras.getString("ispoff")?.let { v -> IspPart.entries.forEach { setIspPart(it, it.name !in v.split(",")) } }
             extras.getString("stab")?.let { v -> Stab.entries.firstOrNull { it.name == v }?.let { setStab(it) } }
             if (extras.containsKey("bitrate")) bitrateMbps = extras.getInt("bitrate")
             if (extras.containsKey("bake")) bakeLut = extras.getBoolean("bake")

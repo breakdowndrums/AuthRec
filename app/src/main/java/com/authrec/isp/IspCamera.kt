@@ -519,29 +519,39 @@ class IspCamera(
     }.getOrNull()
 
     /**
-     * [base] with the phone's own look turned down as far as this camera lets it (owner, 1.0.0:
-     * "super saturated and sharpened"), by what the X14's HAL honoured in the HLG10 stream
-     * (feedback item 136):
-     *  - sharpening off (EDGE_MODE_OFF: the halos and the crunch go, and a third of the noise with them),
-     *  - noise reduction at MINIMAL unless [fullNr] (grain instead of smeared shadows; OFF is five times the noise),
-     *  - the colour boost down where the camera has Qualcomm's saturation dial and is a Xiaomi: two steps under
-     *    its default (X14: 5 → 3, chroma × 0.6), which is where ordinary colours match the RAW path's (the default
+     * [base] with parts of the phone's own processing turned down as far as this camera lets it (owner,
+     * 1.0.0: "super saturated and sharpened"; 2026-12-23: each by itself), by what the X14's HAL honoured
+     * in the HLG10 stream (feedback item 136):
+     *  - without [sharpening]: EDGE_MODE_OFF (the halos and the crunch go, and a third of the noise with them),
+     *  - without [noiseReduction]: MINIMAL (grain instead of smeared shadows; OFF is five times the noise),
+     *  - without [colourBoost]: two steps down where the camera has Qualcomm's saturation dial and is a Xiaomi
+     *    (X14: 5 → 3, chroma × 0.6), which is where ordinary colours match the RAW path's (the default
      *    shows them 1.6× as saturated, one step down still 1.3–1.4×; the most saturated colours end about 0.75×).
      *    Other makers' defaults aren't known, so theirs stay.
      * Only modes the camera lists are asked for, so elsewhere this changes less or nothing.
      */
-    fun naturalModes(base: IspModes, fullNr: Boolean): IspModes {
+    fun processing(base: IspModes, sharpening: Boolean, noiseReduction: Boolean, colourBoost: Boolean): IspModes {
         val edges = characteristics.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
         val nrs = characteristics.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
         return base.copy(
-            edge = if (edges?.contains(CameraMetadata.EDGE_MODE_OFF) == true) CameraMetadata.EDGE_MODE_OFF else base.edge,
-            noiseReduction = if (!fullNr && nrs?.contains(CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL) == true) CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL else base.noiseReduction,
-            vendor = base.vendor + listOfNotNull(saturationDown()),
+            edge = if (!sharpening && edges?.contains(CameraMetadata.EDGE_MODE_OFF) == true) CameraMetadata.EDGE_MODE_OFF else base.edge,
+            noiseReduction = if (!noiseReduction && nrs?.contains(CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL) == true) CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL else base.noiseReduction,
+            vendor = base.vendor + listOfNotNull(if (colourBoost) null else saturationDown),
         )
     }
 
+    /** What of [processing] the camera says it did with the last frame, for the event log. */
+    fun processed(): String {
+        val r = latestResult ?: return "no result"
+        return "edge ${r.get(CaptureResult.EDGE_MODE)}, NR ${r.get(CaptureResult.NOISE_REDUCTION_MODE)}, saturation ${vendorResult(r, QTI_SATURATION, "i:0") ?: "—"}" +
+            (vendorRefused[QTI_SATURATION]?.let { " (refused: $it)" } ?: "")
+    }
+
+    /** null: the colour boost can't be turned down here. */
+    val saturationDown: Pair<String, String>? by lazy { findSaturationDown() }
+
     /** Qualcomm's saturation dial two steps under its default, as a vendor tag for [IspModes.vendor]; null without the dial. */
-    private fun saturationDown(): Pair<String, String>? {
+    private fun findSaturationDown(): Pair<String, String>? {
         if (!android.os.Build.MANUFACTURER.equals("Xiaomi", ignoreCase = true)) return null
         // [min, max, default, step] (X14: 0 10 5 1).
         val range = runCatching { characteristics.get(CameraCharacteristics.Key(QTI_SATURATION_RANGE, IntArray::class.java)) }.getOrNull() ?: return null

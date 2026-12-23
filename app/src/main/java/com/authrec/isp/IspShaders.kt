@@ -75,6 +75,9 @@ internal object IspShaders {
         uniform vec4 uBendAt;      // place in that grid = ½ + (uv − ½) · x + yz; w: how much of it (0: none)
         uniform float uKept;       // the kept picture: how much of it is seen
         uniform vec4 uNew;         // the kept picture: place in the new one = xy + uv · zw
+        uniform bool uPhone;       // the native picture (Rec.709, developed by the phone): see phoneView
+        uniform bool uLutOnPhone;  // the table takes the phone's picture itself (Looks.bakeForPhone), not log
+        uniform mat3 uFrom709;     // linear Rec.709 → the log profile's primaries
         uniform float uGain;       // on scene light (HLG's peak = 1) before the log curve
         uniform mat3 uToTarget;    // linear BT.2020 → the log profile's primaries
         uniform int uCurve;        // LogProfile.shaderId
@@ -112,6 +115,43 @@ internal object IspShaders {
             return vec3(encodeLogAs(uCurve, lin.r), encodeLogAs(uCurve, lin.g), encodeLogAs(uCurve, lin.b));
         }
 
+        float undevelop(float s) {
+            s = clamp(s, 0.0, 1.0);
+            float y = s <= 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4);
+            float a = 2.51 - 2.43 * y, b = 0.03 - 0.59 * y;
+            return (sqrt(b * b + 0.56 * a * y) - b) / (2.0 * a) / 0.6;
+        }
+
+        float develop(float x) {
+            float v = max(0.6 * x, 0.0);
+            float y = clamp(v * (2.51 * v + 0.03) / (v * (2.43 * v + 0.59) + 0.14), 0.0, 1.0);
+            return y <= 0.0031308 ? 12.92 * y : 1.055 * pow(y, 1.0 / 2.4) - 0.055;
+        }
+
+        /**
+         * A look on the phone's finished picture without a second film curve. Every look starts
+         * with one (Looks.render: filmic, then sRGB), made for undeveloped light; so ours is taken
+         * off the phone's picture first, exactly. The look then puts it back, and what's left is
+         * the look alone. Our looks come as a table on the picture with both steps in it (exact, where
+         * a table on log was up to 45 codes off in the purest colours); imported LUTs get log. Plain Rec.709 gives the phone's picture as it was, without a table.
+         */
+        vec3 phoneView(vec3 s) {
+            vec3 lin = vec3(undevelop(s.r), undevelop(s.g), undevelop(s.b)) * uGain;
+            if (uTone) {  // as balanceTone, on the light itself
+                float y = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+                if (y > 1e-5) {
+                    float e = log2(y / 0.18);
+                    lin *= exp2(0.6 * uToneHi * softplus(e - 1.0, 0.5) + 2.5 * uToneLo * tanh(softplus(-1.0 - e, 0.5) / 5.0));
+                }
+            }
+            vec3 plain = vec3(develop(lin.r), develop(lin.g), develop(lin.b));
+            if (!uUseLut) return look(plain);
+            if (uLutOnPhone) return look(mix(plain, lutTetra(plain), uLutStrength));
+            vec3 t = uFrom709 * lin;
+            vec3 c = vec3(encodeLogAs(uCurve, t.r), encodeLogAs(uCurve, t.g), encodeLogAs(uCurve, t.b));
+            return look(mix(plain, lutTetra(uLutConvert ? toLutInput(c) : c), uLutStrength));
+        }
+
         void main() {
             if (uOut == 3) { fragColor = vec4(sampled(vUv), 1.0); return; }
             vec2 at = vUv;
@@ -126,6 +166,7 @@ internal object IspShaders {
             """ else ""}
             vec3 hlg = hlgSignal(at);
             if (uOut == 2) { fragColor = vec4(hlg * uLift * uTintGain + uTintAdd, a); return; }
+            if (uPhone) { fragColor = vec4(phoneView(hlg * uLift * uTintGain + uTintAdd), a); return; }
             vec3 logc = logOf(hlg * uTintGain + uTintAdd);
             fragColor = vec4(uOut == 1 ? viewOf(logc) : logc, a);
         }

@@ -187,6 +187,11 @@ data class Look(val name: String, val params: LookParams, val file: File? = null
         return Looks.bake(name, params, profile, size).also { synchronized(Look) { lastKey = key; lastLut = it } }
     }
 
+    /** The look for the phone's finished picture ([Looks.bakeForPhone]); the last one is kept. */
+    fun toPhoneLut(): CubeLut = synchronized(Look) {
+        lastPhone?.takeIf { it.first == this }?.second ?: Looks.bakeForPhone(name, params).also { lastPhone = this to it }
+    }
+
     fun save(dir: File): File {
         val f = File(dir, "${safeName(name)}$SUFFIX")
         f.writeText(JSONObject().put("name", name).put("params", params.toJson()).toString(2))
@@ -197,6 +202,7 @@ data class Look(val name: String, val params: LookParams, val file: File? = null
         const val SUFFIX = ".look.json"
         private var lastKey: Triple<Look, LogProfile, Int>? = null
         private var lastLut: CubeLut? = null
+        private var lastPhone: Pair<Look, CubeLut>? = null
 
         fun load(f: File): Look {
             val j = JSONObject(f.readText())
@@ -244,6 +250,47 @@ object Looks {
             mixSat = listOf(0f, 0f, 0.35f, -0.55f, -0.3f, -0.15f, -0.15f, -0.15f),
             mixLum = listOf(0f, 0.05f, 0.08f, -0.2f, 0f, -0.05f, 0f, 0f))),
     )
+
+    /**
+     * Looks for the ISP source, on the phone's finished picture (fork, 2026-12-23). Gentler than
+     * [presets]: contrast, colour and sharpness are the phone's already. [REC709] is that picture itself.
+     */
+    val phonePresets = listOf(
+        Look("Soft", LookParams(contrast = -0.12f, highlights = -0.3f, shadows = 0.25f, temperature = 0.05f, vibrance = 0.1f, tone = 2)),
+        Look("Vivid", LookParams(contrast = 0.12f, vibrance = 0.28f, saturation = 1.03f)),
+        Look("Clean", LookParams(temperature = -0.1f, contrast = 0.08f, highlights = -0.12f, saturation = 0.95f)),
+        Look("Golden Hour", LookParams(temperature = 0.16f, highlights = -0.15f, vibrance = 0.1f,
+            shadowHue = 20f, shadowTint = 0.12f, highlightHue = 42f, highlightTint = 0.35f)),
+        Look("Cinema", LookParams(contrast = 0.2f, highlights = -0.22f, saturation = 0.93f,
+            shadowHue = 195f, shadowTint = 0.4f, highlightHue = 34f, highlightTint = 0.28f)),
+        Look("Film Print", LookParams(contrast = 0.1f, highlights = -0.3f, fade = 0.32f, saturation = 0.88f,
+            shadowHue = 165f, shadowTint = 0.16f, highlightHue = 46f, highlightTint = 0.24f)),
+        Look("Night", LookParams(temperature = -0.2f, contrast = 0.2f, shadows = -0.12f, vibrance = 0.15f,
+            shadowHue = 218f, shadowTint = 0.4f, highlightHue = 25f, highlightTint = 0.3f)),
+        Look("Black & White", LookParams(mono = true, contrast = 0.25f, highlights = -0.1f)),
+    )
+
+    /** [p] as a table on the phone's finished picture (sRGB-coded Rec.709): our film curve off, then the whole look. */
+    fun bakeForPhone(name: String, p: LookParams, size: Int = 33): CubeLut {
+        val out = FloatArray(size * size * size * 3)
+        val curve = ToneCurve.of(p.curve)
+        val light = DoubleArray(size) { unfilmic(srgbDecode(it.toDouble() / (size - 1))) }
+        var i = 0
+        for (b in 0 until size) for (g in 0 until size) for (r in 0 until size) {
+            val rgb = render(doubleArrayOf(light[r], light[g], light[b]), p, curve)
+            for (c in 0..2) out[i++] = rgb[c].toFloat()
+        }
+        return CubeLut("$name (phone's picture)", size, out)
+    }
+
+    /** The light [filmic] makes [y] of. */
+    private fun unfilmic(y: Double): Double {
+        val a = 2.51 - 2.43 * y
+        val b = 0.03 - 0.59 * y
+        return (sqrt(b * b + 0.56 * a * y) - b) / (2 * a) / 0.6
+    }
+
+    private fun srgbDecode(s: Double) = if (s <= 0.04045) s / 12.92 else ((s + 0.055) / 1.055).pow(2.4)
 
     fun bake(name: String, p: LookParams, profile: LogProfile, size: Int = 33): CubeLut {
         val toRec709 = ColorMath.convert(profile.primaries, Primaries.REC709)

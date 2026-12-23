@@ -72,7 +72,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
     private val bitrateButton = kit.button("") { a.cycleBitrate() }
     private val resButton = kit.button("") { a.setSuperpixel(!a.superpixel) }
     private val sourceButton = kit.button("") { a.cycleSource() }
-    private val ispLookButton = kit.button("") { a.cycleIspLook() }
+    private val ispLookButton = kit.button("") { a.askIspParts() }
     private val aspectButton = kit.button("") { a.cycleAspect() }
     private val audioButton = kit.button("") { a.toggleAudio() }
     private val bakeButton = kit.button("") { a.setBake(!a.bakeLut) }
@@ -308,7 +308,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
         resButton.isEnabled = resButton.isEnabled && (a.fourKOffered() || a.superpixel)
         sourceButton.text = "Source: ${a.source.label}"
         // The ISP source's own setting: nothing to choose while the picture is developed from RAW.
-        ispLookButton.text = "ISP: ${a.ispLook.label}"
+        ispLookButton.text = "Phone's processing…"
         // Only with the ISP source: it says nothing about RAW, and this column is long as it is.
         if (!a.simple && !a.photo) ispLookButton.visibility = if (a.source == CameraActivity.Source.ISP) View.VISIBLE else View.GONE
         audioButton.text = if (a.audioOn) "Audio: on" else "Audio: off"
@@ -322,7 +322,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
         evoButton.text = evoText()
         torchButton.visibility = if (a.torchAvailable()) View.VISIBLE else View.GONE
         torchButton.text = if (a.capture.torch) "Torch: on" else "Torch: off"
-        bakeButton.text = if (a.bakeLut) "Record: Look" else "Record: Log"
+        bakeButton.text = if (a.bakeLut) "Record: Look" else if (a.viewsIsp) "Record: no look" else "Record: Log"
         cleanButton.text = a.cleanupLabel()
         nrButton.text = if (a.nrFast) "NR: Fast" else "NR: Quality"
         // Hidden while recording: Pause takes a row in this column then (and a switch mid-clip
