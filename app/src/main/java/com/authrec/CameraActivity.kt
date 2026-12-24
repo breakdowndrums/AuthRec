@@ -3729,6 +3729,7 @@ class CameraActivity : Activity() {
         val share = from * ratio / at
         val r = Ready(index, at, early)
         ready = r
+        new.leanTo = leanOf(index) // not seen yet
         new.jumpZoom((old.zoom * ratio).coerceIn(1f, 16f))
         old.stab.tiedTo = null
         new.stab.tiedTo = old.stab
@@ -3747,6 +3748,15 @@ class CameraActivity : Activity() {
         val was = usualOffset(from, to, 1f)
         fun mix(old: Float?, new: Float) = if (old == null) new else old + (new - old) * 0.25f
         prefs.edit().putString(usualKey(from, to), "${mix(was?.dx, m.dx / zoom)} ${mix(was?.dy, m.dy / zoom)} ${mix(was?.scale, m.scale)}").apply()
+    }
+
+    /** Renderer.leanTo for the lens at [index]: by how its picture and the next longer one's mostly lie. */
+    private fun leanOf(index: Int): FloatArray? {
+        val back = lensOrder().filter { !lenses[it].front }
+        val next = back.getOrNull(back.indexOf(index).takeIf { it >= 0 }?.plus(1) ?: return null) ?: return null
+        val apart = usualOffset(index, next, 1f) ?: return null
+        val ratio = lenses[next].equivFocalMm / lenses[index].equivFocalMm
+        return floatArrayOf(-apart.dx / (apart.scale * ratio), -apart.dy / (apart.scale * ratio), ratio)
     }
 
     private fun forgetReady() {
@@ -3820,6 +3830,8 @@ class CameraActivity : Activity() {
         val now = SystemClock.elapsedRealtime()
         // Which way: against what is shown, as a new slide's first step has no other to go by.
         val shown = cur.equivFocalMm * zoomWish
+        // Where it makes no difference yet.
+        renderer?.let { if (it.zoom <= 1.05f && !blending()) it.leanTo = leanOf(lensIndex) }
         if (now - zoomMovedMs < 30) {
             if (now - paceMs > 250) headed = false
             if (abs(mm / shown - 1f) > 0.0005f) {
@@ -3980,7 +3992,8 @@ class CameraActivity : Activity() {
         val m = new.lensMatch
         val usual = usualOffset(oldIndex, index, atZoom)
         m?.let { learnOffset(oldIndex, index, atZoom, it) }
-        new.startBlend(usual, gently) { how ->
+        val aside = old.asideNow().also { a -> for (i in a.indices) a[i] *= newMm / oldMm }
+        new.startBlend(usual, gently, aside) { how ->
             old.feed(null)
             EventLog.log("Lens change to ${lenses.getOrNull(index)?.label}: $how")
         }

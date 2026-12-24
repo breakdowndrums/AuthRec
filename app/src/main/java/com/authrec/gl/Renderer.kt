@@ -30,6 +30,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
+import kotlin.math.ln
 import kotlin.math.log2
 import kotlin.math.max
 import kotlin.math.min
@@ -770,9 +771,10 @@ class Renderer internal constructor(
      * Starts with the other lens's picture and goes over to this one's: the old picture bends
      * to the new one's shape as it fades. This lens is shown moved by as much as the two are
      * apart, and glides back to its own middle afterwards. [usual]: how they mostly lie, for where it
-     * can't be seen. [onDone] gets a line about it for the event log.
+     * can't be seen. [onDone] gets a line about it for the event log. [aside]: how far the other's picture was moved on the
+     * screen (its [asideNow]), in shares of this one's image: it goes on from there.
      */
-    internal fun startBlend(usual: LensMatch.Offset?, gently: Boolean = false, onDone: (String) -> Unit) = post {
+    internal fun startBlend(usual: LensMatch.Offset?, gently: Boolean = false, aside: FloatArray? = null, onDone: (String) -> Unit) = post {
         val b = blend
         nudgeT = NUDGE_S
         tintT = TINT_S
@@ -785,11 +787,12 @@ class Renderer internal constructor(
             b.dy = usual.dy
             b.scale = usual.scale
         }
-        nudgeX = b.dx / b.zoom
-        nudgeY = b.dy / b.zoom
-        nudgeT = 0f
         // The lenses enlarge a little differently than their focal lengths say: it starts at the size on the screen, and glides to its own.
         zoom = (zoom / b.scale).coerceAtLeast(if (under) UNDER_LEAST else 1f)
+        nudgeX = b.dx / b.zoom + (aside?.get(0) ?: 0f) * b.scale - lean(0)
+        nudgeY = b.dy / b.zoom + (aside?.get(1) ?: 0f) * b.scale - lean(1)
+        nudgeT = 0f
+        EventLog.log("Lens change: %.1f / %.1f %% left to slide, of %.1f / %.1f %%".format(java.util.Locale.US, nudgeX * 100, nudgeY * 100, b.dx / b.zoom * 100, b.dy / b.zoom * 100))
         // In the old picture's brightness and colours at first, and from there to its own.
         tintFrom.forEach { NO_TINT.copyInto(it) }
         b.tint.forEachIndexed { i, t -> t.copyInto(tintFrom[i]) }
@@ -827,9 +830,31 @@ class Renderer internal constructor(
         return (n * (1f - t * t * (3f - 2f * t))).coerceIn(-room, room)
     }
     private fun nudged(crop: FloatArray?): FloatArray? {
-        if (nudgeT >= NUDGE_S || crop == null) return crop
-        return floatArrayOf(crop[0] + nudge(nudgeX), crop[1] + nudge(nudgeY), crop[2], crop[3])
+        if (nudgeT >= NUDGE_S && leanTo == null || crop == null) return crop
+        return floatArrayOf(crop[0] + aside(0), crop[1] + aside(1), crop[2], crop[3])
     }
+    /**
+     * Where the middle of the next longer lens lies in this one's picture (x, y from this one's own, shares of the image), and
+     * the zoom at which that one takes over. On the way there the picture goes over to it bit by bit, on the way back away from it:
+     * what the lenses lie apart by is gone in the zoom, and not a movement of its own after it. Null: not known.
+     */
+    @Volatile var leanTo: FloatArray? = null
+    private fun lean(axis: Int): Float {
+        val to = leanTo ?: return 0f
+        if (zoom <= LEAN_FROM || to[2] <= LEAN_FROM * 1.05f) return 0f
+        val t = (ln(zoom / LEAN_FROM) / ln(to[2] / LEAN_FROM)).coerceIn(0f, 1f)
+        return to[axis] * t * t * (3f - 2f * t)
+    }
+    /** How far the picture is moved altogether, along [axis] (0: x, 1: y). */
+    private fun aside(axis: Int): Float {
+        val l = lean(axis)
+        val n = nudge(if (axis == 0) nudgeX else nudgeY)
+        if (l == 0f) return n
+        val room = ((1f - 1f / shownZoom) / 2f).coerceAtLeast(0f)
+        return (n + l).coerceIn(-room, room)
+    }
+    /** The same for the lens that takes over from this one ([startBlend]). */
+    fun asideNow() = floatArrayOf(aside(0), aside(1))
 
     /** Per stream (0: with the look, 1: log): what this lens's picture was multiplied by and shifted by as it took over; it wears off until [TINT_S]. */
     private val tintFrom = List(2) { floatArrayOf(1f, 1f, 1f, 0f, 0f, 0f) }
@@ -2275,7 +2300,7 @@ class Renderer internal constructor(
         frameBreak = lastTimestamp == 0L || timestamp - lastTimestamp > 500_000_000L || timestamp < lastTimestamp
         lastTimestamp = timestamp
         if (recording != null) easeZoom(dt) else easeZoomNow()
-        stab.frame(if (meta != null && meta.combinedTimestamp == timestamp && meta.timestamp != 0L) meta.timestamp else timestamp, meta?.exposureNs ?: 0L, meta?.skewNs ?: 0L, zoom, offX = nudge(nudgeX), offY = nudge(nudgeY))
+        stab.frame(if (meta != null && meta.combinedTimestamp == timestamp && meta.timestamp != 0L) meta.timestamp else timestamp, meta?.exposureNs ?: 0L, meta?.skewNs ?: 0L, zoom, offX = aside(0), offY = aside(1))
         updateCompLag(frameExposure, dt)
         updateEvo(meta, dt)
         updateSteady(frameExposure, meta?.isOf(timestamp) == true)
@@ -4894,6 +4919,8 @@ class Renderer internal constructor(
         private val NO_BEND = FloatArray(LensMatch.GX * LensMatch.GY * 2)
         /** How long the new one then takes back to its own middle. */
         private const val NUDGE_S = 0.9f
+        /** The zoom from which on a lens's picture begins to go over to the next one's place ([leanTo]). */
+        private const val LEAN_FROM = 1.05f
         private const val IDLE_EVERY = 4
         /** How softly this lens's picture ends where it doesn't fill the frame (share of it). */
         private const val COVER_EDGE = 0.015f
